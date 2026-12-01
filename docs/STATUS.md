@@ -1,6 +1,6 @@
 # 当前实施状态
 
-M3 的[按档案字段筛选原文](superpowers/plans/2026-11-23-message-relevance.md)已进入单客户试用。下一步优先推进[整理链路改造](superpowers/plans/2026-11-26-organization-reliability.md)，用真实与合成样本验证续跑、调用次数及资料质量。依赖增量、模型提议补证和附件获取与解析仍待开发。
+2026-12-01（北京时间），下一阶段优先重建客户资料整理执行器。[CRM 源码比较](superpowers/specs/2026-12-01-crm-architecture-reference.md)、[产品设计](superpowers/specs/2026-12-01-profile-agent-design.md)和[技术实施计划](superpowers/plans/2026-12-01-profile-agent-rebuild.md)已完成设计，开发与实机验收待执行。
 
 更新：2026-11-26（北京时间）。本页是唯一执行位置入口；依据当前代码、主计划及交付记录核对。
 

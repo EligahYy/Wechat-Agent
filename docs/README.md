@@ -1,8 +1,8 @@
 # 文档索引
 
-M3 文本 workflow-v4 的五项修复已完成云端开发。下一项为[按档案字段筛选原文](superpowers/plans/2026-11-23-message-relevance.md)，随后推进附件获取与解析。[整理链路审查修复计划](superpowers/plans/2026-11-18-organize-review-followup.md)
+2026-12-01（北京时间），下一阶段优先重建客户资料整理执行器。[CRM 源码比较](superpowers/specs/2026-12-01-crm-architecture-reference.md)、[产品设计](superpowers/specs/2026-12-01-profile-agent-design.md)和[技术实施计划](superpowers/plans/2026-12-01-profile-agent-rebuild.md)已完成设计，开发与实机验收待执行。
 
-更新：2026-11-23（北京时间）。当前M2与M3文本长历史／恢复子阶段云端完成；真实商家质量待Mac核对，下一步为 M3 文本相关性筛选。当前实现、目标方案和历史证据分开；只使用仓库重建后讨论及用户最新确认的方案。
+更新：2026-11-23（北京时间）。当前M2与M3文本长历史／恢复子阶段云端完成；真实商家质量待Mac核对，文本相关性筛选已进入单客户试用。当前实现、目标方案和历史证据分开；只使用仓库重建后讨论及用户最新确认的方案。
 
 | 阅读目的 | 入口 |
 | --- | --- |
