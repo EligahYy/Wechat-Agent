@@ -202,7 +202,10 @@ class ModelGateway:
                         if usage and field in usage:counts['model_last_'+field]=usage[field]
                     self.conn.execute('UPDATE operations SET counts_json=? WHERE account_id=? AND id=?',(json.dumps(counts),account,owner[0]))
 
-    async def generate(self,request,cancellation,*,deadline=None):
+    async def generate_once(self, request, cancellation, *, deadline=None):
+        return await self.generate(request, cancellation, deadline=deadline, single_attempt=True)
+
+    async def generate(self,request,cancellation,*,deadline=None,single_attempt=False):
         request=ModelRequest.model_validate(request.model_dump())
         account,contact=self._scope(request,cancellation)
         try:
@@ -236,11 +239,11 @@ class ModelGateway:
         timeout = asyncio.timeout(seconds)
         try:
             async with timeout:
-                return await self._generate(request,cancellation,account,contact,deadline,timeout)
+                return await self._generate(request,cancellation,account,contact,deadline,timeout,single_attempt)
         except TimeoutError:
             raise ModelCallError('model_timeout') from None
 
-    async def _generate(self,request,token,account,contact,deadline,timeout):
+    async def _generate(self,request,token,account,contact,deadline,timeout,single_attempt):
         key=self.credentials.get(self.config.credential_ref)
         repaired=False
         accepted_output=None
@@ -345,6 +348,8 @@ class ModelGateway:
                 self._audit(account,request,attempt,status,reason if reason in ('stop','length') else None,
                             usage,started=started,attempt_kind=attempt_kind,retry_at=cooldown,
                             response_headers_ms=response_headers_ms)
+                if single_attempt:
+                    raise ModelCallError(status)
                 if status=='model_output_limit_rejected' and request.allow_output_growth and not reasoning_retry and accepted_output is not None:
                     self.output_ceiling=min(self.output_ceiling,accepted_output)
                     raise ModelCallError('output_truncated')

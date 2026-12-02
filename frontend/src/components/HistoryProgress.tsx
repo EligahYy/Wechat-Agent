@@ -7,6 +7,7 @@ export function HistoryProgress({counts,state}:{counts:Record<string,number>;sta
  const waiting=(counts.model_requests_started||0)>(counts.model_requests||0);
  const timeoutSplits=counts.analysis_timeout_refinements||0;
  const otherSplits=Math.max(0,(counts.analysis_refinements||0)-timeoutSplits);
+ if(counts.agent_progress) return <p className="muted">已核对 {counts.analysis_material_completed||0} / {counts.analysis_material_total||0} 条相关原文</p>;
  if(total<=1&&!counts.analysis_merge_total&&counts.relevance_total===undefined)return null;
  return <div className="history-progress" role="group" aria-label="长历史整理进度">
    {counts.relevance_total!==undefined&&<p>已筛选 {counts.relevance_total} 条 · 高 {counts.relevance_high||0} · 中 {counts.relevance_medium||0} · 低 {counts.relevance_low||0}</p>}

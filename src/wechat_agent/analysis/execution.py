@@ -9,7 +9,7 @@ from ..model.contracts import ModelCallError
 RESUMABLE_FAILURES = frozenset({
     'model_timeout', 'model_connect_timeout', 'model_temporary_error',
     'rate_limited', 'model_retry_limit', 'model_retry_cooling_down', 'retry_after_exceeds_deadline',
-    'output_invalid', 'completion_not_finished', 'chunk_source_outside_unit',
+    'agent_result_unknown', 'agent_retry_blocked', 'output_invalid', 'completion_not_finished', 'chunk_source_outside_unit',
     'unit_request_limit', 'call_request_limit',
 })
 

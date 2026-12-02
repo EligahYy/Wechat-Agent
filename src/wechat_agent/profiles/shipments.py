@@ -5,9 +5,12 @@ import json
 from uuid import uuid4
 
 
-def save_shipments(conn,key,candidates,restore=None):
+def save_shipments(conn,key,candidates,restore=None,*,order_identity=False):
     issues=[];saved=[];plans=[]
-    def fingerprint(candidate):return hashlib.sha256(json.dumps(sorted({ref.message_id for ref in candidate.sources})).encode()).hexdigest()
+    def fingerprint(candidate):
+        if order_identity:
+            return candidate.candidate_key
+        return hashlib.sha256(json.dumps(sorted({ref.message_id for ref in candidate.sources})).encode()).hexdigest()
     counts=Counter(fingerprint(candidate) for candidate in candidates)
     for candidate in candidates:
         anchor=fingerprint(candidate)

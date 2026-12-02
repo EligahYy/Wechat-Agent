@@ -206,13 +206,14 @@ def _resume_source_checkpoint(conn, operation):
     if not contact or operation.action != 'sync_and_organize':
         return None
     account = operation.scope.account_id
+    run_table = "agent_runs" if operation.options and operation.options.text_strategy == "agent" else "history_runs"
     saved = conn.execute(
-        """SELECT snapshots.manifest_json, source.checkpoint_json, parent.request_json
+        f"""SELECT snapshots.manifest_json, source.checkpoint_json, parent.request_json
            FROM operations o JOIN operations parent ON parent.account_id=o.account_id
              AND o.idempotency_key='resume:'||parent.id AND o.contact_id=parent.contact_id
            JOIN operation_items source ON source.account_id=parent.account_id
              AND source.operation_id=parent.id AND source.item_id='source' AND source.state='succeeded'
-           JOIN history_runs run ON run.account_id=parent.account_id AND run.operation_id=parent.id
+           JOIN {run_table} run ON run.account_id=parent.account_id AND run.operation_id=parent.id
              AND run.contact_id=o.contact_id
            JOIN snapshots ON snapshots.account_id=run.account_id AND snapshots.snapshot_id=run.snapshot_id
            WHERE o.account_id=? AND o.id=? AND parent.action=o.action
@@ -311,7 +312,7 @@ async def run_next(conn, services, *, account_id=None, on_claim=None):
                         conn.execute("UPDATE operations SET phase='analysis',updated_at=? WHERE account_id=? AND id=?",(now(),operation.scope.account_id,operation.id))
                 async with runtime as session:
                     try:
-                        if not reused_source and options.text_strategy != 'relevance':
+                        if not reused_source and (options.text_strategy == 'full' or not operation.scope.contact_id):
                             await discover(conn,operation,owner,session.discovery,sync_result=result)
                     except ModelCallError as error:
                         if error.code != 'analysis_budget_paused':

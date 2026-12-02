@@ -7,8 +7,8 @@ from ..contacts.conversations import CONTACT_CONVERSATIONS_SQL, conversation_par
 from ..source.contracts import ContactKey
 
 
-ProfileStatus = Literal['no_data', 'pending', 'no_findings', 'manual', 'ready', 'incomplete', 'needs_update']
-ProfileFilter = Literal['all', 'no_data', 'pending', 'no_findings', 'manual', 'ready', 'incomplete', 'needs_update']
+ProfileStatus = Literal['no_data', 'pending', 'attempt_failed', 'no_findings', 'manual', 'ready', 'incomplete', 'needs_update']
+ProfileFilter = Literal['all', 'no_data', 'pending', 'attempt_failed', 'no_findings', 'manual', 'ready', 'incomplete', 'needs_update']
 
 
 def material_rows(conn, key, columns):
@@ -65,6 +65,11 @@ def archive_status(conn, key, *, manifest, has_manual, complete, pending,
     if manifest is not None:
         if pending or not current_receipt and not inputs_match(conn, key, manifest, **versions):
             return 'needs_update'
+        if frozen_outcome := conn.execute(
+            'SELECT outcome FROM agent_outcomes WHERE account_id=? AND contact_id=? AND snapshot_id=?',
+            (key.account_id,key.contact_id,json.loads(manifest).get('id')),
+        ).fetchone():
+            if frozen_outcome[0]=='no_findings':return 'manual' if has_manual else 'no_findings'
         return 'ready' if complete else 'incomplete'
     if has_manual:
         return 'manual'
@@ -83,6 +88,13 @@ def archive_status(conn, key, *, manifest, has_manual, complete, pending,
            ORDER BY o.created_at DESC, o.rowid DESC LIMIT 1""",
         ('analysis:' + key.contact_id, key.account_id, key.contact_id),
     ).fetchone()
+    last = conn.execute('''SELECT o.state,i.state FROM operations o LEFT JOIN operation_items i
+        ON i.account_id=o.account_id AND i.operation_id=o.id AND i.item_id=?
+        WHERE o.account_id=? AND (o.contact_id=? OR i.contact_id=?)
+        AND json_extract(o.request_json,'$.text_strategy')='agent' ORDER BY o.rowid DESC LIMIT 1''',
+        ('analysis:'+key.contact_id,key.account_id,key.contact_id,key.contact_id)).fetchone()
+    if last and (last[1] or last[0]) in ('failed','stopped'):
+        return 'attempt_failed'
     return 'no_findings' if empty and inputs_match(conn, key, empty[0], **versions) else 'pending'
 
 

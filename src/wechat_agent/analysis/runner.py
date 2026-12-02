@@ -45,6 +45,9 @@ async def analyze(conn,operation,owner,session,targets):
         workflow = WorkflowV5(conn, workflow.gateway, {
             (ref.message_id, ref.revision) for ref in operation.options.relevance_review_refs
         })
+    if operation.options and operation.options.text_strategy == 'agent':
+        from .profile_agent import ProfileAgent
+        workflow = ProfileAgent(conn, workflow.gateway)
     for contact in targets:
         if not _owned(conn,operation,owner):_stop(conn,operation,owner);return
         code=None;issues=[];skipped=False;incomplete=False;skip_reason=None
@@ -78,10 +81,17 @@ async def analyze(conn,operation,owner,session,targets):
             else:
                 candidate=await workflow.run(snapshot,None,token)
                 publishing = monotonic()
-                result=publish(conn,snapshot,candidate,token)
+                if getattr(workflow,'strategy_version',None) == 'profile-agent-v1':
+                    from ..profiles.projection import publish_projection
+                    result = publish_projection(conn,snapshot,candidate,token)
+                else:
+                    result=publish(conn,snapshot,candidate,token)
                 record_stage(conn, operation.scope.account_id, operation.id, 'publish', publishing)
                 issues=result.issues
-                if result.reason == 'empty_result':
+                if result.reason == 'empty_result' and getattr(workflow,'strategy_version',None) == 'profile-agent-v1' and not candidate.gaps:
+                    skipped = True
+                    skip_reason = 'no_findings'
+                elif result.reason == 'empty_result':
                     from ..profiles.issues import classify_issues
                     if any(issue.severity == 'field_warning' for issue in classify_issues([*issues, *candidate.gaps])):
                         issues = sorted(set(issues) | set(candidate.gaps))
@@ -99,7 +109,10 @@ async def analyze(conn,operation,owner,session,targets):
                 skip_reason = result.outcome
         except asyncio.CancelledError:raise
         except ModelCallError as error:code=error.code
-        except Exception:code='analysis_failed'
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Unexpected profile analysis failure')
+            code='analysis_failed'
         if not _owned(conn,operation,owner):_stop(conn,operation,owner);return
         # The history workflow persists progress while running. Do not overwrite
         # these live counters with the runner's pre-call copy at terminalization.

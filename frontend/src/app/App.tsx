@@ -210,7 +210,7 @@ export function App() {
       ) : <>
         <OperationDetails operation={current} onReview={current.scope.contact_id ? refs => void operations.start(current.scope.contact_id || undefined, "relevance", refs) : undefined} onAction={(action)=>{if(action==='open_model_settings'){setRecordsOpen(false);setManageContacts(false);setPage('settings');}else if(action==='review_contact'){setRecordsOpen(false);setManageContacts(true);setPage('settings');}else if(action==='retry_sync'){void operations.start(current.scope.contact_id || undefined, current.options?.text_strategy === 'relevance' ? 'relevance' : undefined, current.options?.relevance_review_refs);}}} />
         {current.available_actions.includes("resume") && (
-          <button className="button secondary" disabled={operations.submitting} onClick={() => void operations.resume(current)}>继续整理</button>
+          <button className="button secondary" disabled={operations.submitting} onClick={() => void operations.resume(current)}>{current.error_code === "agent_result_unknown" ? "重新提交（可能再次计费）" : "继续整理"}</button>
         )}
         {current.available_actions.includes("stop") && current.id === job?.id && (
           <button className="button secondary" disabled={operations.submitting} onClick={() => void operations.stop()}>停止本次</button>

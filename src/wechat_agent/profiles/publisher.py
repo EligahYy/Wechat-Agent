@@ -67,13 +67,19 @@ def _publish(conn,snapshot,result,cancellation):
             evidence_reader = reader.restrict([
                 row for row in reader.messages() if (row['message_id'], row['revision']) in allowed
             ])
+        rebuilding = snapshot.versions.get('strategy') == 'profile-agent-v1'
+        if rebuilding:
+            from ..analysis.profile_agent import guard
+            guard(conn,snapshot,cancellation)
         validated=validate_result(conn,snapshot,result,reader=evidence_reader)
-        if validated.reason:return PublishResult(reason=validated.reason,issues=validated.issues)
+        empty_agent = rebuilding and validated.reason == 'empty_result' and not validated.issues
+        if validated.reason and not empty_agent:return PublishResult(reason=validated.reason,issues=validated.issues)
         previous=conn.execute('SELECT * FROM profile_versions WHERE account_id=? AND snapshot_id=?',(account,snapshot.id)).fetchone()
         if previous:return PublishResult(version=previous['version'],complete=bool(previous['complete']),pending=bool(previous['pending']),issues=json.loads(previous['issues_json']))
         if (head['version'] if head else 0)!=snapshot.profile_version:return PublishResult(reason='profile_changed')
-        candidate=validated.result;issues=list(validated.issues)
-        if head and head['version']:
+        candidate=result if empty_agent else validated.result
+        issues=list(validated.issues)
+        if head and head['version'] and not rebuilding:
             old=AnalysisResult.model_validate_json(conn.execute('SELECT result_json FROM profile_versions WHERE account_id=? AND contact_id=? AND version=?',(account,contact,head['version'])).fetchone()[0])
             prior=validate_result(conn,snapshot,old,reader=evidence_reader)
             original_old=old
@@ -147,7 +153,7 @@ def _publish(conn,snapshot,result,cancellation):
                         facts=[fact for fact in [*getattr(batch,group),*getattr(old,group)] if fact.value]
                         setattr(batch,group,list({fact.model_dump_json():fact for fact in facts}.values()))
             return batch
-        candidate.shipments,batch_issues=save_shipments(conn,snapshot.key,candidate.shipments,restore_batch);issues.extend(batch_issues)
+        candidate.shipments,batch_issues=save_shipments(conn,snapshot.key,candidate.shipments,None if rebuilding else restore_batch,order_identity=rebuilding);issues.extend(batch_issues)
         if relevance:
             # Keep existing rows available for review. Only candidate evidence
             # validated against this run can update a shipment.
@@ -157,7 +163,7 @@ def _publish(conn,snapshot,result,cancellation):
                     issues.append('prior_shipment_needs_review')
                     break
         meaningful=any(getattr(getattr(candidate,group),name).value for group in ('goods','logistics') for name in type(getattr(candidate,group)).model_fields) or candidate.communication.summary.value
-        if not candidate.shipments and not meaningful:return PublishResult(reason='empty_result',issues=issues)
+        if not rebuilding and not candidate.shipments and not meaningful:return PublishResult(reason='empty_result',issues=issues)
         rooms={row[0] for row in conn.execute('''SELECT conversation_id FROM members WHERE account_id=? AND contact_id=?
             UNION SELECT conversation_id FROM messages WHERE account_id=? AND sender_id=?''',(account,contact,account,contact))}
         refs={ref.message_id for ref in snapshot.material_refs}
@@ -170,4 +176,15 @@ def _publish(conn,snapshot,result,cancellation):
         conn.execute('INSERT INTO profile_heads(account_id,contact_id,version) VALUES(?,?,?) ON CONFLICT(account_id,contact_id) DO UPDATE SET version=excluded.version',(account,contact,version))
         conn.execute('INSERT INTO profile_versions(account_id,contact_id,version,snapshot_id,candidate_json,result_json,issues_json,complete,pending) VALUES(?,?,?,?,?,?,?,?,?)',
             (account,contact,version,snapshot.id,result.model_dump_json() if isinstance(result,AnalysisResult) else json.dumps(result,ensure_ascii=False),candidate.model_dump_json(),json.dumps(gaps,ensure_ascii=False),int(complete),int(pending)))
-        return PublishResult(version=version,complete=complete,pending=pending,issues=gaps)
+        if rebuilding:
+            outcome = 'no_findings' if empty_agent else 'partial' if result.gaps else 'updated'
+            conn.execute('INSERT OR REPLACE INTO agent_outcomes VALUES(?,?,?,?,?)',
+                         (account,contact,snapshot.id,cancellation.operation_id,outcome))
+            if not result.gaps and not batch_issues:
+                live_ids = {batch.existing_id for batch in candidate.shipments}
+                for old in conn.execute("SELECT shipment_id FROM shipments WHERE account_id=? AND contact_id=? AND numbers_origin='model'",(account,contact)).fetchall():
+                    if old[0] not in live_ids:
+                        for table in ('shipment_keys','shipment_anchors','shipments'):
+                            conn.execute(f'DELETE FROM {table} WHERE account_id=? AND contact_id=? AND shipment_id=?',(account,contact,old[0]))
+        return PublishResult(version=version,complete=complete,pending=pending,issues=gaps,
+                             reason='empty_result' if empty_agent else None)

@@ -3,6 +3,7 @@ import type { OrganizationStatus, ProfileStatus } from "../../api/types";
 export const profileStatusLabels: Record<ProfileStatus, string> = {
   no_data: "暂无资料",
   pending: "待整理",
+  attempt_failed: "未完成整理",
   no_findings: "未提取到可发布资料",
   manual: "人工资料",
   ready: "已更新",

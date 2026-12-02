@@ -143,7 +143,7 @@ export function useOperations(account: string | null, onDone: () => void) {
         method: "POST",
         body: JSON.stringify({
           action: action === "refresh_contacts" ? action : "sync_and_organize",
-          ...(action === "relevance" ? {options: {text_strategy: "relevance", relevance_review_refs: reviewRefs ?? []}} : {}),
+          ...(action === "relevance" ? {options: {text_strategy: "relevance", relevance_review_refs: reviewRefs ?? []}} : action === "refresh_contacts" ? {} : {options: {text_strategy: "agent"}}),
           scope: {
             account_id: account,
             ...(contactId ? { contact_id: contactId } : {}),

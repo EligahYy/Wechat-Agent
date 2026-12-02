@@ -1,6 +1,6 @@
 export type Role = "merchant" | "provider" | "platform" | "unknown";
 export type ContactKey = { account_id: string; contact_id: string };
-export type ProfileStatus = "no_data" | "pending" | "no_findings" | "manual" | "ready" | "incomplete" | "needs_update";
+export type ProfileStatus = "no_data" | "pending" | "attempt_failed" | "no_findings" | "manual" | "ready" | "incomplete" | "needs_update";
 export type OrganizationStatus = "queued" | "syncing" | "organizing" | "stop_requested" | "stopped" | "paused"
   | "no_findings" | "source_incomplete" | "failed" | "updated" | "unchanged" | "partial" | "not_applicable";
 export type Contact = {
@@ -76,7 +76,7 @@ export type Operation = {
     | "stopped"
     | "succeeded"
     | "failed";
-  options?: {text_strategy?: "full" | "relevance"; relevance_review_refs?: {message_id:string; revision:number}[] } | null;
+  options?: {text_strategy?: "full" | "relevance" | "agent"; relevance_review_refs?: {message_id:string; revision:number}[] } | null;
   source_state: string | null;
   phase: string;
   counts: Record<string, number>;

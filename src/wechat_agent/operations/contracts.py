@@ -38,7 +38,7 @@ class RelevanceReviewRef(BaseModel):
 
 class SyncOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-    text_strategy: Literal['full', 'relevance'] = 'full'
+    text_strategy: Literal['full', 'relevance', 'agent'] = 'full'
     relevance_review_refs: tuple[RelevanceReviewRef, ...] = Field(default=(), max_length=100)
     sample: StrictBool = False
     from_start: StrictBool = False

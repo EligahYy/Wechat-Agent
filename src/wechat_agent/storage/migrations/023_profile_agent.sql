@@ -36,3 +36,20 @@ CREATE TABLE agent_work (
  generation INTEGER NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','failed','complete','partial')),
  reason TEXT, PRIMARY KEY(account_id,contact_id,work_key)
 );
+CREATE TABLE agent_outcomes (
+ account_id TEXT NOT NULL, contact_id TEXT NOT NULL, snapshot_id TEXT NOT NULL,
+ operation_id TEXT NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(account_id,contact_id),
+ FOREIGN KEY(account_id,snapshot_id) REFERENCES snapshots(account_id,snapshot_id)
+);
+CREATE TABLE agent_runs (
+ account_id TEXT NOT NULL, contact_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+ snapshot_id TEXT NOT NULL, material_keys TEXT NOT NULL CHECK(json_valid(material_keys)),
+ PRIMARY KEY(account_id,operation_id,contact_id),
+ FOREIGN KEY(account_id,operation_id) REFERENCES operations(account_id,id)
+);
+CREATE TABLE agent_attempts (
+ account_id TEXT NOT NULL, contact_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+ work_key TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+ PRIMARY KEY(account_id,contact_id,operation_id,work_key)
+);
+CREATE INDEX agent_attempts_retry ON agent_attempts(account_id,contact_id,work_key,status);
