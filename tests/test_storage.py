@@ -14,7 +14,7 @@ def test_schema_is_repeatable_and_isolated(tmp_path):
         assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert 0 < conn.execute("PRAGMA busy_timeout").fetchone()[0] <= 5000
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 20
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 23
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"accounts", "contacts", "conversations", "members", "messages", "message_revisions",
                 "attachments", "sync_cursors", "sync_attempts", "operations", "operation_items", "settings"} <= tables
@@ -146,11 +146,17 @@ def test_schema15_upgrade_preserves_archive_profiles_and_operations(tmp_path,mon
             patch.setattr(storage,'SCHEMA_VERSION',15)
             patch.setattr(storage,'_MIGRATIONS',tuple(m for m in storage._MIGRATIONS if m[0]<=15))
             storage.migrate(conn)
-        seed_case(conn);seed_profile(conn)
+        # Seed historical fixtures using their original room relation.
+        with monkeypatch.context() as patch:
+            patch.setattr("wechat_agent.contacts.conversations.resolve_contact_conversations",
+                          lambda conn, key: {r[0] for r in conn.execute(
+                              "SELECT conversation_id FROM members WHERE account_id=? AND contact_id=?",
+                              (key.account_id, key.contact_id))})
+            seed_case(conn);seed_profile(conn)
         tables=['messages','message_revisions','profile_heads','profile_versions','operations','operation_items','snapshots']
         before={name:[tuple(r) for r in conn.execute(f'SELECT * FROM {name} ORDER BY rowid')] for name in tables}
         storage.migrate(conn);storage.migrate(conn)
-        assert conn.execute('SELECT version FROM schema_version').fetchone()[0]==20
+        assert conn.execute('SELECT version FROM schema_version').fetchone()[0]==23
         after = {name: [tuple(r) for r in conn.execute(f'SELECT * FROM {name} ORDER BY rowid')] for name in tables}
         assert all(row[-1] is None for row in after['snapshots'])
         after['snapshots'] = [row[:-1] for row in after['snapshots']]
@@ -166,7 +172,13 @@ def test_schema16_upgrade_preserves_checkpoint_request_budget(tmp_path,monkeypat
             patch.setattr(storage,'SCHEMA_VERSION',16)
             patch.setattr(storage,'_MIGRATIONS',tuple(m for m in storage._MIGRATIONS if m[0]<=16))
             storage.migrate(conn)
-        seed_case(conn);seed_profile(conn)
+        # Seed historical fixtures using their original room relation.
+        with monkeypatch.context() as patch:
+            patch.setattr("wechat_agent.contacts.conversations.resolve_contact_conversations",
+                          lambda conn, key: {r[0] for r in conn.execute(
+                              "SELECT conversation_id FROM members WHERE account_id=? AND contact_id=?",
+                              (key.account_id, key.contact_id))})
+            seed_case(conn);seed_profile(conn)
         snapshot=conn.execute('SELECT snapshot_id FROM snapshots LIMIT 1').fetchone()[0]
         operation=conn.execute('SELECT id FROM operations LIMIT 1').fetchone()[0]
         with conn:
