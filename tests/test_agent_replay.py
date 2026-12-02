@@ -132,3 +132,21 @@ async def test_paired_short_history_replay(flow,monkeypatch,strategy):
     warm=await run(client,'warm')
     assert warm.state=='succeeded' and len(calls)==1
     print(f'{strategy} cold_calls=1 warm_calls=0 first_field_ms={durations[0]*1000:.1f} total_ms={elapsed*1000:.1f}')
+
+
+def test_split_output_allowance_respects_remaining_window_and_provider_limit():
+    from wechat_agent.analysis.profile_agent import build_request
+    from wechat_agent.context.tokens import request_budget
+
+    config = SimpleNamespace(version='cfg', model_id='synthetic', endpoint='https://test.invalid/chat/completions',
+                             response_mode='json_object', capabilities=SimpleNamespace(context_tokens=5000, max_output_tokens=4000))
+    material = Material('k', dict(message_id='m', conversation_id='r', sender_id='merchant',
+                                  sent_at='2026-12-02', body='询价'), (), 'high', ())
+    def allowance():
+        req, _ = build_request(snapshot(), CancellationToken(operation_id='op', generation=1),
+                               [material], config, output_floor=4096)
+        assert request_budget(req, config).fits
+        return req.output_tokens
+    assert 480 < allowance() < 4000
+    config.capabilities.max_output_tokens = 500
+    assert allowance() == 500

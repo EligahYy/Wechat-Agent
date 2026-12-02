@@ -14,7 +14,7 @@ from .contracts import ModelConfig,ModelRequest,ModelResponse,ModelCallError,MOD
 from ..source.repository import transaction,cancellation_requested
 from ..context.tokens import request_budget,wire_payload
 from .provider_options import profile_non_thinking
-from ..analysis.execution import RESUMABLE_FAILURES
+from ..analysis.execution import ExecutionBudgetExhausted, RESUMABLE_FAILURES
 
 TEMPORARY_FAILURES = {'rate_limited', 'model_temporary_error'}
 MODEL_DEADLINE_SECONDS = 120
@@ -246,6 +246,13 @@ class ModelGateway:
         try:
             async with timeout:
                 return await self._generate(request,cancellation,account,contact,deadline,timeout,single_attempt)
+        except ExecutionBudgetExhausted as error:
+            # The denied reservation has rolled back. Record only the limiting
+            # budget, without counting another dispatch.
+            with transaction(self.conn):
+                self.conn.execute("UPDATE operations SET counts_json=json_set(counts_json,?,?) WHERE account_id=? AND id=?",
+                                  ('$.' + error.counter, error.limit, account, cancellation.operation_id))
+            raise
         except TimeoutError:
             raise ModelCallError('model_timeout') from None
 

@@ -255,3 +255,101 @@ def test_group_reply_to_another_merchant_excludes_entire_thread():
     reader=SimpleNamespace(messages=lambda:rows,conversations=lambda:{'room':{'kind':'group'}},
                            actors=lambda:{s:{'role':'merchant'} for s in ('another','merchant')})
     assert plan(snapshot(),reader)==[]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_at_limit", [False, True])
+async def test_truncated_batches_finish_remaining_messages_within_operation_budget(flow, monkeypatch, pause_at_limit):
+    from wechat_agent.analysis import runtime
+    from wechat_agent.analysis.execution import ExecutionBudget
+
+    client, _, _ = flow
+    review(client)
+    originals = {f"budget-{i:03}" for i in range(149)}
+    client.app.state.services.source.pages["group-1"] = [make_page([
+        make_message(message_id=identifier, body="货量 55 kg") for identifier in sorted(originals)
+    ])]
+    sent = []
+    verified = set()
+
+    def transport(request):
+        wire = json.loads(request.content)
+        payload = json.loads(wire["messages"][-1]["content"])
+        ids = [row["id"] for row in payload["messages"]]
+        sent.append((len(ids), wire["max_tokens"]))
+        assert not verified.intersection(ids)
+        if len(ids) > 12:
+            choice = {"finish_reason": "length", "message": {"content": "{"}}
+        else:
+            verified.update(ids)
+            items = [{"id": identifier, "status": "no_fact", "reason": "无可发布事实"} for identifier in ids]
+            choice = {"finish_reason": "stop", "message": {"content": json.dumps({"work": payload["work"], "items": items})}}
+        return httpx.Response(200, json={"model": "synthetic", "choices": [choice]})
+
+    client.app.state.services.model_transport = httpx.MockTransport(transport)
+    if pause_at_limit:
+        monkeypatch.setattr(runtime, "ExecutionBudget", lambda: ExecutionBudget(max_calls=5))
+    operation = await organize(client, "truncated-batches")
+    if pause_at_limit:
+        assert operation.error_code == "analysis_budget_paused" and len(sent) == 5
+        assert 0 < operation.counts["analysis_material_completed"] < operation.counts["analysis_material_total"]
+        assert operation.counts["analysis_request_limit"] == 5
+        response = client.post("/api/operations", json={"action": "resume", "account_id": "acct-1", "operation_id": operation.id})
+        assert response.status_code == 202
+        monkeypatch.setattr(runtime, "ExecutionBudget", ExecutionBudget)
+        with closing(open_existing_db(client.app.state.database_path)) as conn:
+            operation = await run_next(conn, client.app.state.services)
+    assert operation.state == "succeeded", (operation.error_code, sent)
+    assert originals <= verified
+    assert operation.counts["analysis_material_completed"] == operation.counts["analysis_material_total"]
+    if not pause_at_limit:
+        assert sum(size > 12 for size, _ in sent) == 2
+        assert sent[2][1] >= sent[0][1]
+        assert len(sent) <= 20
+
+
+@pytest.mark.asyncio
+async def test_elapsed_budget_reports_time_limit_without_a_dispatch(flow, monkeypatch):
+    from wechat_agent.analysis import runtime
+    from wechat_agent.analysis.execution import ExecutionBudget
+
+    client, calls, _ = flow
+    review(client)
+    monkeypatch.setattr(runtime, "ExecutionBudget", lambda: ExecutionBudget(max_elapsed_seconds=0))
+    operation = await organize(client, "elapsed-limit")
+    assert operation.error_code == "analysis_budget_paused" and not calls
+    assert operation.counts["analysis_time_limit_seconds"] == 0
+    assert "analysis_request_limit" not in operation.counts
+
+
+@pytest.mark.asyncio
+async def test_resume_with_one_remaining_original_can_return_a_detailed_result(flow):
+    client, _, _ = flow
+    review(client)
+    attempts = []
+
+    def transport(request):
+        wire = json.loads(request.content)
+        payload = json.loads(wire["messages"][-1]["content"])
+        ids = [row["id"] for row in payload["messages"]]
+        attempts.append(ids)
+        if len(attempts) == 1:
+            assert len(ids) > 1
+            ids = ids[:-1]
+        elif wire["max_tokens"] < 640:
+            return httpx.Response(200, json={"model":"synthetic", "choices":[
+                {"finish_reason":"length","message":{"content":"{"}}]})
+        result = {"work":payload["work"], "items":[
+            {"id":identifier,"status":"no_fact","reason":"无可发布事实"} for identifier in ids]}
+        return httpx.Response(200, json={"model":"synthetic","choices":[
+            {"finish_reason":"stop","message":{"content":json.dumps(result)}}]})
+
+    client.app.state.services.model_transport = httpx.MockTransport(transport)
+    partial = await organize(client, "last-original")
+    assert "resume" in partial.available_actions
+    response = client.post("/api/operations", json={"action":"resume","account_id":"acct-1","operation_id":partial.id})
+    assert response.status_code == 202
+    with closing(open_existing_db(client.app.state.database_path)) as conn:
+        final = await run_next(conn, client.app.state.services)
+    assert final.state == "succeeded", final.error_code
+    assert attempts[1:] == [[attempts[0][-1]]]

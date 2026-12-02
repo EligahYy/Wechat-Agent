@@ -45,6 +45,12 @@ const gapLabels: Record<string, string> = {
   archive_write_failed: "原文归档写入失败。",
 };
 
+function budgetPauseMessage(counts: Operation["counts"]) {
+  if (counts.analysis_request_limit !== undefined) return `已达到本次 ${counts.analysis_request_limit} 次模型请求上限`;
+  if (counts.analysis_time_limit_seconds !== undefined) return `已达到本次 ${counts.analysis_time_limit_seconds} 秒处理时限`;
+  return "本次已到处理预算";
+}
+
 export function OperationDetails({ operation,onAction,onReview }: { operation: Operation;onAction?:(action:string)=>void;onReview?:(refs:ReviewRef[])=>void }) {
   if(operation.action!=='refresh_contacts' && operation.report && !['queued','running','stop_requested'].includes(operation.state)) {
     const report=operation.report;
@@ -68,7 +74,7 @@ export function OperationDetails({ operation,onAction,onReview }: { operation: O
     ].filter(([, key]) => operation.counts[key]);
     return <section className="operation-detail"><h3>{operationTitle(operation)}</h3>
       {!!operation.counts.source_checkpoint_reused&&<p className="muted">本次复用已同步的原文。</p>}
-      {operation.error_code==='analysis_budget_paused'&&<p>本次已到处理预算，继续整理时会复用已验证的分段。</p>}
+      {operation.error_code==='analysis_budget_paused'&&<p>{budgetPauseMessage(operation.counts)}，继续整理时会复用已校验的结果。</p>}
       {!!operation.counts.analysis_material_total&&<p className="muted">已校验 {operation.counts.analysis_material_completed||0} / {operation.counts.analysis_material_total} 条原文</p>}
       {operation.counts.relevance_total !== undefined && operation.counts.relevance_reviewable !== 0 && onReview && (
         <RelevanceReview key={operation.id} operation={operation} onReview={onReview}/>

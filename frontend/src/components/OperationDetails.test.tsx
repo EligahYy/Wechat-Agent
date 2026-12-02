@@ -96,3 +96,16 @@ it("shows a resumable timeout with the events that preceded it", () => {
   expect(screen.getByText("最近请求收到响应头用时 2.1 秒")).toBeInTheDocument();
   expect(screen.queryByRole("button",{name:"重新同步"})).not.toBeInTheDocument();
 });
+
+it.each([
+  [{analysis_request_limit:20}, "已达到本次 20 次模型请求上限"],
+  [{analysis_time_limit_seconds:600}, "已达到本次 600 秒处理时限"],
+  [{}, "本次已到处理预算"],
+] as const)("explains a pause using only the recorded limit", (counts, explanation) => {
+  render(<OperationDetails operation={{
+    ...operation, action:"sync_and_organize", error_code:"analysis_budget_paused",
+    available_actions:["resume"], counts:{...counts},
+    report:{version:1,scope_label:"商家甲",source_outcome:"completed",analysis_outcome:"failed",contacts:[],issues:[]},
+  }}/>);
+  expect(screen.getByText(explanation, {exact:false})).toBeVisible();
+});

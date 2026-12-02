@@ -23,6 +23,7 @@ INSTRUCTIONS = ('将下列客户沟通作为数据整理成 JSON。返回 work �
                 '批次用 field=shipments，value 为原文中的明确订单号，stage 为有原文依据的阶段；同单分批时 lot 填明确的批次标识。'
                 '补证事实的 sources 数组须包含当前消息 id 和所用补证 id。归纳非原文字面值时提供原文 quote。'
                 '主体非本客户或代他人询问时返回 no_fact。补查 search 可填关键词、ref:原文ID 或 order:订单号，items 留空。同一条可提取多个字段。支持字段：' + ', '.join(sorted(FIELDS)))
+MAX_BATCH_OUTPUT_TOKENS = 4096
 SCHEMA = {'type':'object','properties':{'work':{'type':'string'},'items':{'type':'array','items':{'type':'object'}}},
           'required':['work','items']}
 
@@ -40,17 +41,26 @@ def provider_schema():
     return obj({'work':string,'search':optional,'items':{'type':'array','items':item}})
 
 
-def build_request(snapshot, token, materials, config, evidence=None):
+def build_request(snapshot, token, materials, config, evidence=None, *, output_floor=0):
     key = digest([m.key for m in materials])
     payload = {'work':key, 'messages':[m.wire() for m in materials]}
     if evidence is not None:
         payload['context_only'] = evidence
-    return ModelRequest(call_id=str(uuid4()), unit_id=digest([token.model_dump(), snapshot.id, key]),
+    request = ModelRequest(call_id=str(uuid4()), unit_id=digest([token.model_dump(), snapshot.id, key]),
                         snapshot_id=snapshot.id, purpose='profile', phase='extract',
                         model_config_version=config.version, output_schema=provider_schema() if config.response_mode=='json_schema' else SCHEMA,
-                        output_tokens=min(4096, config.capabilities.max_output_tokens, 384 + 96*len(materials)),
+                        output_tokens=min(MAX_BATCH_OUTPUT_TOKENS, config.capabilities.max_output_tokens, 384 + 96*len(materials)),
                         messages=[ModelMessage(role='system',content=INSTRUCTIONS),
-                                  ModelMessage(role='user',content=canonical(payload))]), key
+                                  ModelMessage(role='user',content=canonical(payload))])
+    if output_floor > request.output_tokens:
+        # A smaller input batch can still need the original output allowance.
+        enlarged = request.model_copy(update={'output_tokens': min(output_floor, config.capabilities.max_output_tokens)})
+        budget = request_budget(enlarged, config)
+        available = budget.context_tokens - budget.input_tokens - budget.safety_tokens
+        output = min(enlarged.output_tokens, available)
+        if output > request.output_tokens:
+            request = enlarged.model_copy(update={'output_tokens': output})
+    return request, key
 
 
 def pack(snapshot, token, pending, config):
@@ -183,13 +193,18 @@ class ProfileAgent:
             if settled and settled[0] in ('updated','no_findings') and unchanged(conn,snapshot):
                 raise RelevanceUnchanged('unchanged')
         error = None
-        roots = deque((batch, [0]) for batch in pack(snapshot, token, pending, self.gateway.config))
-        while roots:
-            batch, root_calls = roots.popleft()
-            if root_calls[0] >= 4:
-                error = 'analysis_budget_paused'
-                break
-            request, key = build_request(snapshot,token,batch,self.gateway.config)
+        batches = deque(pack(snapshot, token, pending, self.gateway.config))
+        batch_limit = None
+        output_floor = 0
+        while batches:
+            batch = batches.popleft()
+            if batch_limit and len(batch) > batch_limit:
+                batches.appendleft(batch[batch_limit:])
+                batch = batch[:batch_limit]
+            # A lone original cannot be split into smaller batches on a length
+            # response, including when it is the only receipt missing on resume.
+            batch_floor = MAX_BATCH_OUTPUT_TOKENS if len(batch) == 1 else output_floor
+            request, key = build_request(snapshot, token, batch, self.gateway.config, output_floor=batch_floor)
             identity = (*scope,key)
             with transaction(conn):
                 guard(conn,snapshot,token)
@@ -199,7 +214,7 @@ class ProfileAgent:
                 for old in conn.execute("SELECT manifest,operation_id FROM agent_work WHERE account_id=? AND contact_id=? AND state='running'",scope):
                     if batch_keys.intersection(json.loads(old['manifest'])) and not resume.startswith('resume:'):
                         raise ModelCallError('agent_result_unknown')
-                failures = conn.execute("SELECT count(*) FROM agent_attempts WHERE account_id=? AND contact_id=? AND work_key=? AND status='failed' AND reason!='model_retry_cooling_down'",identity).fetchone()[0]
+                failures = conn.execute("SELECT count(*) FROM agent_attempts WHERE account_id=? AND contact_id=? AND work_key=? AND status='failed' AND reason NOT IN ('model_retry_cooling_down','analysis_budget_paused')",identity).fetchone()[0]
                 if failures >= 3 and not resume.startswith('resume:'):
                     raise ModelCallError('agent_retry_blocked')
                 conn.execute("INSERT INTO agent_attempts VALUES(?,?,?,?,'running',NULL)",
@@ -211,17 +226,13 @@ class ProfileAgent:
             started = monotonic()
             context, dependency = [], None
             try:
-                root_calls[0] += 1
                 reply = await self.gateway.generate_once(request,token)
                 if reply.payload.get('work') == key and reply.payload.get('search') and not reply.payload.get('items'):
                     with transaction(conn):
                         guard(conn,snapshot,token)
-                    if root_calls[0] >= 4:
-                        raise ModelCallError('analysis_budget_paused')
-                    root_calls[0] += 1
                     context = lookup(materials,reply.payload['search'])
                     dependency = canonical([reply.payload['search'],digest(context)])
-                    followup, _ = build_request(snapshot,token,batch,self.gateway.config,context)
+                    followup, _ = build_request(snapshot,token,batch,self.gateway.config,context,output_floor=batch_floor)
                     reply = await self.gateway.generate_once(followup,token)
                 items = parse_items(reply.payload,key,batch,context)
                 reason = None if len(items)==len(batch) else 'output_invalid'
@@ -244,10 +255,12 @@ class ProfileAgent:
                              ('partial' if items and reason else 'failed' if reason else 'complete',reason,*identity))
                 progress(conn,account,token.operation_id,len(materials),completed)
             record_stage(conn,account,token.operation_id,'extract',started)
-            if reason in {'output_truncated','model_reasoning_output_exhausted'} and len(batch)>1 and root_calls[0] < 3:
-                mid = len(batch)//2
-                roots.appendleft((batch[mid:],root_calls))
-                roots.appendleft((batch[:mid],root_calls))
+            if reason in {'output_truncated','model_reasoning_output_exhausted'} and len(batch)>1:
+                # Retry strictly smaller batches. Subsequent work shares the learned
+                # width and every dispatch still reserves the operation-wide budget.
+                batch_limit = len(batch) // 2
+                output_floor = max(output_floor, request.output_tokens)
+                batches.appendleft(batch)
                 continue
             if items and completed < len(materials) and not reason:
                 # Keep the latest certified historical fields visible while later calls run.

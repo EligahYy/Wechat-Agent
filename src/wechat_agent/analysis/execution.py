@@ -14,6 +14,13 @@ RESUMABLE_FAILURES = frozenset({
 })
 
 
+class ExecutionBudgetExhausted(ModelCallError):
+    def __init__(self, counter: str, limit: int):
+        super().__init__('analysis_budget_paused')
+        self.counter = counter
+        self.limit = limit
+
+
 @dataclass(frozen=True)
 class ExecutionBudget:
     max_calls: int = 20
@@ -32,4 +39,8 @@ class ExecutionBudget:
             (account_id, operation_id, self.max_calls, now-self.max_elapsed_seconds),
         )
         if not updated.rowcount:
-            raise ModelCallError('analysis_budget_paused')
+            requests = conn.execute('SELECT requests FROM analysis_execution WHERE account_id=? AND operation_id=?',
+                                    (account_id, operation_id)).fetchone()[0]
+            if requests >= self.max_calls:
+                raise ExecutionBudgetExhausted('analysis_request_limit', self.max_calls)
+            raise ExecutionBudgetExhausted('analysis_time_limit_seconds', self.max_elapsed_seconds)
