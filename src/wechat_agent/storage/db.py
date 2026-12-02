@@ -6,8 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 23
-_MIGRATIONS = ((1, "001_archive.sql"), (2, "002_source_sync.sql"), (3, "003_operations.sql"), (4, "004_identity_integrity.sql"), (5, "005_contact_names.sql"), (6, "006_import_previews.sql"), (7, "007_context_snapshots.sql"), (8, "008_model_calls.sql"), (9, "009_model_settings.sql"), (10, "010_business_scope.sql"), (11, "011_message_query_indexes.sql"), (12, "012_profile_publication.sql"), (13, "013_manual_profiles.sql"), (14, "014_model_budget_reviews.sql"), (15, "015_operation_reports.sql"), (16, "016_history_checkpoints.sql"), (17, "017_output_refinements.sql"), (18, "018_analysis_execution.sql"), (19, "019_organization_recovery.sql"), (20, "020_message_relevance.sql"), (21, "021_fact_ledger.sql"), (22, "022_phase1_purity_and_batches.sql"), (23, "023_profile_agent.sql"))
+SCHEMA_VERSION = 24
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -51,6 +50,64 @@ def _execute_script(conn: sqlite3.Connection, script: str) -> None:
         raise ValueError("incomplete_migration_statement")
 
 
+def _run_sql_migration(conn: sqlite3.Connection, name: str) -> None:
+    path = files("wechat_agent.storage").joinpath("migrations", name)
+    _execute_script(conn, path.read_text(encoding="utf-8"))
+
+
+def _reconcile_profile_agent_v23(conn: sqlite3.Connection) -> None:
+    # Two incompatible layouts used version 23. The cutover in 023 clears generated
+    # profiles, so only replay it on a positively identified pre-Agent layout.
+    objects = {row[0]: row[1] for row in conn.execute("SELECT name, type FROM sqlite_master")}
+    agent_objects = {
+        "archive_changes": "table", "agent_receipts": "table", "agent_work": "table",
+        "agent_outcomes": "table", "agent_runs": "table", "agent_attempts": "table",
+        "agent_snapshot_sources": "table", "agent_provider_backoff": "table",
+        "agent_field_changes": "table", "resolved_snapshots": "view",
+        "agent_message_created": "trigger", "agent_message_changed": "trigger",
+        "agent_message_deleted": "trigger", "agent_attachment_created": "trigger",
+        "archive_changes_scope": "index", "archive_changes_material": "index",
+        "archive_revoke_target": "index", "agent_attempts_retry": "index",
+    }
+    if all(objects.get(name) == kind for name, kind in agent_objects.items()):
+        if "lookup_json" in {row[1] for row in conn.execute("PRAGMA table_info(agent_receipts)")}:
+            return
+    legacy_tables = ("analysis_watermarks", "customer_fact_ledger",
+                     "fact_conflicts", "contact_conversation_exclusions")
+    if agent_objects.keys().isdisjoint(objects) and all(objects.get(t) == "table" for t in legacy_tables):
+        _run_sql_migration(conn, "023_profile_agent.sql")
+        return
+    raise RuntimeError("database_schema_23_unrecognized: incomplete or mixed profile Agent schema")
+
+
+_MIGRATIONS = (
+    (1, "001_archive.sql"),
+    (2, "002_source_sync.sql"),
+    (3, "003_operations.sql"),
+    (4, "004_identity_integrity.sql"),
+    (5, "005_contact_names.sql"),
+    (6, "006_import_previews.sql"),
+    (7, "007_context_snapshots.sql"),
+    (8, "008_model_calls.sql"),
+    (9, "009_model_settings.sql"),
+    (10, "010_business_scope.sql"),
+    (11, "011_message_query_indexes.sql"),
+    (12, "012_profile_publication.sql"),
+    (13, "013_manual_profiles.sql"),
+    (14, "014_model_budget_reviews.sql"),
+    (15, "015_operation_reports.sql"),
+    (16, "016_history_checkpoints.sql"),
+    (17, "017_output_refinements.sql"),
+    (18, "018_analysis_execution.sql"),
+    (19, "019_organization_recovery.sql"),
+    (20, "020_message_relevance.sql"),
+    (21, "021_fact_ledger.sql"),
+    (22, "022_phase1_purity_and_batches.sql"),
+    (23, "023_profile_agent.sql"),
+    (24, _reconcile_profile_agent_v23),
+)
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     if conn.in_transaction:
         raise RuntimeError("migration_requires_idle_connection")
@@ -64,11 +121,13 @@ def migrate(conn: sqlite3.Connection) -> None:
         current = row[0] if row else 0
         if current > SCHEMA_VERSION:
             raise RuntimeError("database_schema_newer_than_app")
-        for version, name in _MIGRATIONS:
+        for version, migration in _MIGRATIONS:
             if version <= current:
                 continue
-            script = files("wechat_agent.storage").joinpath("migrations", name).read_text(encoding="utf-8")
-            _execute_script(conn, script)
+            if callable(migration):
+                migration(conn)
+            else:
+                _run_sql_migration(conn, migration)
             conn.execute("""INSERT INTO schema_version(singleton, version) VALUES (1, ?)
                             ON CONFLICT(singleton) DO UPDATE SET version=excluded.version""", (version,))
         conn.commit()

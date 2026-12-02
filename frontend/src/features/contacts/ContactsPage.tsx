@@ -47,13 +47,6 @@ const profileFilters = [
   ...Object.entries(profileStatusLabels).map(([value, label]) => ({value, label})),
 ];
 
-const initialCounts = {
-  all: 0,
-  merchant: 0,
-  provider: 0,
-  platform: 0,
-  unknown: 0,
-};
 export function ContactsPage({
   settings,
   revision,
@@ -92,7 +85,7 @@ export function ContactsPage({
   const [membership,setMembership]=useState("all");
   const [scopeBusy,setScopeBusy]=useState(false);
   const [data, setData] = useState<ContactPage | null>(null),
-    [counts, setCounts] = useState(initialCounts),
+    [counts, setCounts] = useState<ContactPage["role_counts"] | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [refresh, setRefresh] = useState(0);
@@ -345,8 +338,8 @@ export function ContactsPage({
           label="工作台视图"
           onChange={switchView}
           options={[
-            { value: "merchants", label: "商家档案", count: counts.merchant },
-            { value: "all", label: "业务活跃联系人", count: counts.all },
+            { value: "merchants", label: "商家档案", count: counts?.merchant },
+            { value: "all", label: "业务活跃联系人", count: counts?.all },
           ]}
         />
       </div>}
@@ -411,7 +404,7 @@ export function ContactsPage({
                 ).map((value) => ({
                   value,
                   label: value === "all" ? "全部" : roleNames[value],
-                  count: data?.role_counts[value] || 0,
+                  count: data?.role_counts[value],
                 }))}
               />
             ) : (
@@ -426,13 +419,13 @@ export function ContactsPage({
               />
             )}
           </div>
-          <div className="table-meta" aria-live="polite">
+          {data && <div className="table-meta" aria-live="polite">
             <span>
-              {data?.total || 0} 位{view === "all" ? "联系人" : "商家"}
+              {data.total} 位{view === "all" ? "联系人" : "商家"}
               {busy ? " · 更新中" : ""}
             </span>
             <span title="包含来源联系人资料和已有沟通人物；历史归档不代表当前微信好友">归档范围 · 每页 20 位</span>
-          </div>
+          </div>}
           <div
             className={`batch-collapse ${selected.size ? "is-open" : ""}`}
             aria-hidden={!selected.size}
@@ -681,7 +674,7 @@ export function ContactsPage({
                   ))}
                 </tbody>
               </table>
-              {rows.length === 0 && (
+              {rows.length === 0 && !error && (busy || data) && (
                 <div className="empty-state">
                   <div className="empty-icon">
                     <Users size={24} />
@@ -708,7 +701,7 @@ export function ContactsPage({
               )}
             </div>
           </div>
-          <footer className="pagination">
+          {data && <footer className="pagination">
             <button
               className="icon-button"
               aria-label="上一页"
@@ -718,17 +711,17 @@ export function ContactsPage({
               <ChevronLeft size={18} />
             </button>
             <span>
-              第 {page} / {Math.max(1, Math.ceil((data?.total || 0) / 20))} 页
+              第 {page} / {Math.max(1, Math.ceil(data.total / 20))} 页
             </span>
             <button
               className="icon-button"
               aria-label="下一页"
-              disabled={busy || page * 20 >= (data?.total || 0)}
+              disabled={busy || page * 20 >= data.total}
               onClick={() => setPage((value) => value + 1)}
             >
               <ChevronRight size={18} />
             </button>
-          </footer>
+          </footer>}
         </section>
       )}
       <Dialog

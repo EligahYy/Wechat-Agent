@@ -42,3 +42,65 @@ def test_archive_events_follow_transaction(db):
         db.execute("UPDATE messages SET revision=2,body='changed'")
         raise RuntimeError()
     assert [r[0] for r in db.execute("SELECT revision FROM archive_changes")] == [1]
+
+
+@pytest.mark.parametrize("layout", ["legacy", "main", "mixed", "interrupted"])
+def test_version_23_collision(tmp_path, monkeypatch, layout):
+    import sqlite3
+    from contextlib import closing
+    from fastapi.testclient import TestClient
+    from wechat_agent.api.app import create_app
+    from wechat_agent.config import Settings
+    from wechat_agent.profiles.manual import save_manual
+    from wechat_agent.services import Services
+    from tests.factories import seed_case
+    from tests.profile_seed import seed_profile
+
+    with closing(storage.open_db(tmp_path / "archive.sqlite3")) as conn:
+        limit = 23 if layout == "main" else 22
+        with monkeypatch.context() as patch:
+            patch.setattr(storage, "_MIGRATIONS", tuple(m for m in storage._MIGRATIONS if m[0] <= limit))
+            storage.migrate(conn)
+        seed_case(conn)
+        seed_profile(conn)
+        save_manual(conn, {"account_id": "acct-1", "contact_id": "merchant-a"},
+                    {"fields": {"goods.volume": "15方"}, "notes": {"goods": "需拍照"}}, 0)
+        conn.execute("UPDATE schema_version SET version=23")
+        if layout == "mixed":
+            conn.execute("CREATE TABLE agent_receipts(marker INTEGER)")
+        if layout == "interrupted":
+            conn.execute("""CREATE TRIGGER simulate_failure BEFORE DELETE ON profile_versions
+                            BEGIN SELECT RAISE(ABORT,'simulated failure'); END""")
+        conn.commit()
+        protected = ("messages", "message_revisions", "operations", "profile_manual", "profile_manual_events")
+        def rows(table):
+            return list(conn.execute(f"SELECT * FROM {table} ORDER BY rowid"))
+        before = {table: rows(table) for table in protected}
+        versions = rows("profile_versions")
+        assert all(before.values()) and versions
+
+        if layout in ("mixed", "interrupted"):
+            error, pattern = ((RuntimeError, "schema_23") if layout == "mixed"
+                              else (sqlite3.IntegrityError, "simulated failure"))
+            with pytest.raises(error, match=pattern):
+                storage.migrate(conn)
+            assert rows("profile_versions") == versions
+            assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 23
+            assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='archive_changes'").fetchone()
+            if layout == "mixed":
+                return
+            conn.execute("DROP TRIGGER simulate_failure")
+            conn.commit()
+
+        with TestClient(create_app(Settings(data_dir=tmp_path), Services(auto_run=False))) as client:
+            assert client.get("/api/health").json() == {"status": "ok", "schema_version": 24}
+            response = client.get("/api/contacts?account_id=acct-1&scope=business&role=merchant")
+            assert response.status_code == 200
+            assert response.json()["items"] and response.json()["total"] > 0
+        changes = rows("archive_changes")
+        assert changes
+        storage.migrate(conn)
+        assert rows("archive_changes") == changes
+        assert {table: rows(table) for table in protected} == before
+        assert rows("profile_versions") == (versions if layout == "main" else [])
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()

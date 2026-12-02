@@ -435,3 +435,21 @@ test("资料状态筛选与商家列表主标签一致", async ({ page }) => {
   await page.getByRole("option", {name: "全部资料", exact: true}).click();
   await expect(filter).toHaveText("全部资料");
 });
+
+test("unavailable merchant list shows retry without empty counts, then recovers", async ({page}) => {
+  await page.route("**/api/contacts?**", route => route.fulfill({
+    status: 503,
+    json: {code: "database_unavailable", message: "本地数据库不可用", details: {}},
+  }));
+  await page.reload();
+  await expect(page.getByRole("alert")).toContainText("本地数据库不可用");
+  await expect(page.getByText("尚无已确认商家")).toHaveCount(0);
+  await expect(page.getByText("0 位商家", {exact: true})).toHaveCount(0);
+  await expect(page.getByRole("tab", {name: "商家档案", exact: true})).toBeVisible();
+  await expect(page.getByRole("button", {name: "下一页"})).toHaveCount(0);
+
+  await page.unroute("**/api/contacts?**");
+  await page.getByRole("button", {name: "重试"}).click();
+  await expect(page.locator("tbody tr[data-contact]")).toHaveCount(6);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});

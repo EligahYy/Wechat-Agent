@@ -16,7 +16,9 @@ git status --short --branch
 git switch main && git pull --ff-only origin main
 ```
 
-已有安装可以沿用来源服务和配置，直接执行下面的构建和启动步骤。首次从旧版升级到 schema 23 时，旧自动档案和批次会被清空；原文、修订、人工备注、字段和人工单号保留。首次整理由用户发起。
+已有安装可以沿用来源服务和配置，直接执行下面的构建和启动步骤。应用启动时自动升级到 schema 24。此前有两种数据库结构都标记为 23。如果商家列表曾返回 503，且日志显示缺少 `agent_outcomes`，本次启动会识别旧结构，补全 Agent 表并为已有原文建立索引。
+
+从旧整理流程升级时，原文、修订、人工备注、人工字段、人工单号和整理记录都会保留，旧流程生成的档案和批次会清空。更新后可以从原文重新整理。已经使用 Agent 的数据库保留现有档案。若检测到两种结构混合，应用会中止升级并报告 `database_schema_23_unrecognized`。
 
 ## 首次安装
 
@@ -73,7 +75,7 @@ curl -fsS http://127.0.0.1:9100/api/v1/health
   --host 127.0.0.1 --port 8766
 ```
 
-浏览器打开 <http://127.0.0.1:8766>。在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，当前版本返回 `status=ok` 和 `schema_version=23`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`；设置过 `WECHAT_AGENT_DATA_DIR` 时使用指定目录。
+浏览器打开 <http://127.0.0.1:8766>。在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，当前版本返回 `status=ok` 和 `schema_version=24`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`；设置过 `WECHAT_AGENT_DATA_DIR` 时使用指定目录。
 
 ## 配置模型与验证整理
 
