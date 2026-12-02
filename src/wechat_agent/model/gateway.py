@@ -203,6 +203,12 @@ class ModelGateway:
                     self.conn.execute('UPDATE operations SET counts_json=? WHERE account_id=? AND id=?',(json.dumps(counts),account,owner[0]))
 
     async def generate_once(self, request, cancellation, *, deadline=None):
+        account, _ = self._scope(request,cancellation)
+        backoff = self.conn.execute(
+            'SELECT retry_at FROM agent_provider_backoff WHERE account_id=? AND config_version=?',
+            (account,self.config.version)).fetchone()
+        if backoff and backoff[0] > time():
+            raise ModelCallError('model_retry_cooling_down')
         return await self.generate(request, cancellation, deadline=deadline, single_attempt=True)
 
     async def generate(self,request,cancellation,*,deadline=None,single_attempt=False):
@@ -349,6 +355,11 @@ class ModelGateway:
                             usage,started=started,attempt_kind=attempt_kind,retry_at=cooldown,
                             response_headers_ms=response_headers_ms)
                 if single_attempt:
+                    if cooldown is not None:
+                        with transaction(self.conn):
+                            self.conn.execute("""INSERT INTO agent_provider_backoff VALUES(?,?,?)
+                                ON CONFLICT(account_id,config_version) DO UPDATE SET
+                                retry_at=max(retry_at,excluded.retry_at)""",(account,self.config.version,cooldown))
                     raise ModelCallError(status)
                 if status=='model_output_limit_rejected' and request.allow_output_growth and not reasoning_retry and accepted_output is not None:
                     self.output_ceiling=min(self.output_ceiling,accepted_output)

@@ -90,6 +90,9 @@ def finalize_report(conn,account_id,operation_id):
         if item.error_code == 'no_relevant_material':
             outcome.analysis_outcome = 'not_applicable'
             continue
+        if any(gap.startswith('agent_remaining:') for gap in item.gaps):
+            outcome.analysis_outcome = 'partial'
+            continue
         outcome.analysis_outcome='not_started' if item.error_code=='source_not_complete' else 'failed' if item.state=='failed' else 'stopped' if item.state=='stopped' else 'unchanged' if item.counts.get('skipped') else 'partial' if item.state=='succeeded' and field_incomplete else 'updated' if item.state=='succeeded' else 'running'
     report.contacts=list(contacts.values())
     if any(c.failed_conversation_ids or c.reason=='source_not_complete' for c in report.contacts):report.source_outcome='partial'

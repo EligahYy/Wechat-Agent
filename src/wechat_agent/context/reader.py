@@ -7,7 +7,8 @@ from ..profiles.contracts import SourceRef
 class ContextReader:
     def __init__(self,conn,snapshot:ContextSnapshot):
         snapshot=ContextSnapshot.model_validate(snapshot)
-        saved=conn.execute('SELECT manifest_json,payload_json FROM snapshots WHERE account_id=? AND snapshot_id=? AND contact_id=?',
+        source='resolved_snapshots' if snapshot.versions.get('strategy')=='profile-agent-v1' else 'snapshots'
+        saved=conn.execute(f'SELECT manifest_json,payload_json FROM {source} WHERE account_id=? AND snapshot_id=? AND contact_id=?',
             (snapshot.key.account_id,snapshot.id,snapshot.key.contact_id)).fetchone()
         if saved is None or ContextSnapshot.model_validate_json(saved['manifest_json'])!=snapshot:
             raise SnapshotError('snapshot_not_authorized')

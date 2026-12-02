@@ -27,7 +27,7 @@ def unchanged(conn,snapshot):
     for field in ('role_version','scope_version','manual_version','versions','gaps','coverage'):
         if manifest.get(field)!=current_manifest.get(field):return False
     current=ContextReader(conn,snapshot)
-    payload=json.loads(conn.execute('SELECT payload_json FROM snapshots WHERE account_id=? AND snapshot_id=?', (snapshot.key.account_id, previous['snapshot_id'])).fetchone()[0])
+    payload=json.loads(conn.execute('SELECT payload_json FROM resolved_snapshots WHERE account_id=? AND snapshot_id=?', (snapshot.key.account_id, previous['snapshot_id'])).fetchone()[0])
     return payload['messages']==current.messages() and payload['actors']==current.actors() and payload['conversations']==current.conversations() and payload.get('manual',{'fields':{},'notes':{}})==current.manual()
 
 
@@ -69,7 +69,7 @@ async def analyze(conn,operation,owner,session,targets):
                     if i.code == NUMBERLESS_MESSAGE and i.severity == 'warning' and i.conversation_id
                 ),
             ) if item else None
-            snapshot=build_snapshot(conn,ContactKey(account_id=operation.scope.account_id,contact_id=contact),datetime.now(timezone.utc),coverage=coverage,reuse_published=workflow is session.workflow,versions={'template':'profile-v1','strategy':getattr(workflow,'strategy_version','workflow-v1'),'output_schema':'1','model_config':session.config.version})
+            snapshot=build_snapshot(conn,ContactKey(account_id=operation.scope.account_id,contact_id=contact),datetime.now(timezone.utc),coverage=coverage,reuse_published=workflow is session.workflow or getattr(workflow,"strategy_version",None)=="profile-agent-v1",versions={'template':'profile-v1','strategy':getattr(workflow,'strategy_version','workflow-v1'),'output_schema':'1','model_config':session.config.version})
             same_input = workflow is session.workflow and unchanged(conn, snapshot)
             if not same_input and coverage and (set(coverage.required_conversation_ids)!=set(ContextReader(conn,snapshot).conversations()) or any(gap.split(':',1)[0] in {'source_not_complete','source_gap','source_issue','message_time_invalid','message_author_unverified'} for gap in snapshot.gaps)):
                 raise ModelCallError('source_not_complete')
@@ -103,15 +103,19 @@ async def analyze(conn,operation,owner,session,targets):
                 else:
                     incomplete = not result.complete
                     issues = result.issues
+                    remainder = next((gap.partition(':')[2] for gap in candidate.gaps if gap.startswith('agent_remaining:')),None)
+                    if remainder:
+                        code = remainder
+                        counts['analysis_partial_published'] = counts.get('analysis_partial_published',0)+1
         except RelevanceUnchanged as result:
             skipped = True
             if result.outcome == 'no_relevant_material':
                 skip_reason = result.outcome
         except asyncio.CancelledError:raise
         except ModelCallError as error:code=error.code
-        except Exception:
+        except Exception as error:
             import logging
-            logging.getLogger(__name__).exception('Unexpected profile analysis failure')
+            logging.getLogger(__name__).error('Unexpected profile analysis failure (%s)', type(error).__name__)
             code='analysis_failed'
         if not _owned(conn,operation,owner):_stop(conn,operation,owner);return
         # The history workflow persists progress while running. Do not overwrite

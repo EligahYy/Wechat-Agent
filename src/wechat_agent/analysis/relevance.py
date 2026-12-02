@@ -61,7 +61,7 @@ class RelevanceUnchanged(Exception):
 def retained_review_refs(conn, snapshot):
     key = snapshot.key
     row = conn.execute(
-        """SELECT s.manifest_json,r.manifest_json FROM message_relevance r JOIN snapshots s
+        """SELECT s.manifest_json,r.manifest_json FROM message_relevance r JOIN resolved_snapshots s
            ON s.account_id=r.account_id AND s.snapshot_id=r.snapshot_id
            JOIN operations o ON o.account_id=r.account_id AND o.id=r.operation_id
            WHERE r.account_id=? AND r.contact_id=? AND r.snapshot_id<>?
@@ -98,7 +98,7 @@ def finish_without_model(conn, snapshot, token, manifest):
         elif snapshot.profile_version and head and head['version'] == snapshot.profile_version:
             prior = conn.execute(
                 """SELECT s.manifest_json,r.manifest_json,s.payload_json FROM profile_versions p
-                   JOIN snapshots s ON s.account_id=p.account_id AND s.snapshot_id=p.snapshot_id
+                   JOIN resolved_snapshots s ON s.account_id=p.account_id AND s.snapshot_id=p.snapshot_id
                    JOIN message_relevance r ON r.account_id=p.account_id AND r.snapshot_id=p.snapshot_id
                    WHERE p.account_id=? AND p.contact_id=? AND p.version=? AND p.pending=0""",
                 (key.account_id, key.contact_id, snapshot.profile_version),

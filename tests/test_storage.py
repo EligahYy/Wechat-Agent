@@ -137,7 +137,7 @@ def test_search_tracks_message_edits_deletes_and_rollbacks(db):
         db.execute("DELETE FROM messages")
     assert db.execute("SELECT COUNT(*) FROM message_search WHERE message_search MATCH '备货完成'").fetchone()[0] == 0
 
-def test_schema15_upgrade_preserves_archive_profiles_and_operations(tmp_path,monkeypatch):
+def test_schema15_upgrade_preserves_originals_and_history_and_resets_auto_profiles(tmp_path,monkeypatch):
     from wechat_agent.storage import db as storage
     from tests.factories import seed_case
     from tests.profile_seed import seed_profile
@@ -160,6 +160,9 @@ def test_schema15_upgrade_preserves_archive_profiles_and_operations(tmp_path,mon
         after = {name: [tuple(r) for r in conn.execute(f'SELECT * FROM {name} ORDER BY rowid')] for name in tables}
         assert all(row[-1] is None for row in after['snapshots'])
         after['snapshots'] = [row[:-1] for row in after['snapshots']]
+        assert before['profile_versions'] and after.pop('profile_versions') == []
+        before.pop('profile_versions')
+        assert after.pop('profile_heads') == [(account,contact,0,manual) for account,contact,_,manual in before.pop('profile_heads')]
         assert after == before
         assert conn.execute('SELECT COUNT(*) FROM history_checkpoints').fetchone()[0]==0
 

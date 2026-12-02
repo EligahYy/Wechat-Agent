@@ -1,6 +1,6 @@
 # 客户资料整理 Agent 重建实施计划
 
-> 按项目约定使用 superpowers:executing-plans 逐项开发。以下均为待办。每项先写指定回归、运行并确认命中旧问题，再实现、复跑、审查和提交。
+> 按项目约定使用 superpowers:executing-plans 逐项开发。12 月 2 日已实施七项任务的主链路。下文保留原设计清单，实际交付及与设计的差异见[验证记录](../../verification/profile-agent.md)。每项先写指定回归、运行并确认命中旧问题，再实现、复跑、审查和提交。
 
 **目标**　一次同步后尽早展示有证据的字段。新增与修订只处理相关原文，失败后能准确找回尚未完成的工作。
 
@@ -25,56 +25,70 @@
 
 SQLite 使用短写事务和条件更新。一个连接只归一个工作线程，模型等待期间释放事务。领取任务时写 owner、generation 与到期时间，续租或提交须三个条件匹配。每次 stop 使运行 generation 失效。超时回收后的旧响应不能发布。请求送达供应商后本机崩溃，可能重复产生远端费用；恢复保证本地接受与发布幂等，记录这类尝试的结果未知。可查询时先查询；无法查询或幂等恢复时暂停该单元，显示可能重复计费，由用户显式重发。
 
+## 交付对照
+
+| 任务 | 当前实现 |
+| --- | --- |
+| 1 升级 | schema 20、22 迁移到 23。旧自动档案清空，人工输入独立保留 |
+| 2 归档与范围 | SQLite 触发器记录变更序号，接入客户群排除、撤回和来源修订检查 |
+| 3 规划与恢复 | 复用既有账号操作租约，在客户与原文级冻结工作身份和凭证。超长原文分片，进度按完整原文结算 |
+| 4 网关与校验 | 单次非流式 JSON 请求、显式限流和超时、按项校验；拆分和补查由执行器调度 |
+| 5 事实与发布 | 凭证持有事实，按证据生成字段和批次；中间及最终发布、字段变更日志和条件撤销可用 |
+| 6 入口与状态 | 默认使用 Agent，支持只读补证与恢复。停止、无事实、部分成功、错误、结果未知分别反馈 |
+| 7 开关与验证 | 可按账号限定，合成样本及全栈回归在云端验证。真实模型配对验收仍待执行 |
+
+以下保留设计时的任务明细供追溯。实际实现复用了现有操作租约，采用凭证加重算发布；没有单独的消息队列服务。接口、验收数据和限制以上述验证记录为准。
+
 ## 实施次序
 
 以下命令在仓库根目录执行。新模块和测试路径均标为“新增”。每项通过专项测试后提交该项，最终做跨模块回归。
 
 ### 1. 固定样本与数据库升级
 
-- [ ] 新增 `tests/test_agent_migrations.py` 和 `tests/fixtures/profile-agent/`。准备 schema 20、22 的合成库、人工覆盖、旧批次、V6 水位及带空结果的工作，锁定迁移前可见值。
-- [ ] 从固定的 V6 提交原样引入迁移 021、022；修改 `src/wechat_agent/storage/db.py` 注册。新增 `023_profile_agent.sql` 定义上述对象、待发布表、索引、唯一性和租约。给旧工作标 legacy，保留历史，只有新凭证能证明新引擎覆盖。
-- [ ] 重复迁移、模拟中断和外键检查，核对 20→目标和 22→目标结果。验收升级不调用模型、不丢人工或批次。执行 `.venv/bin/pytest -q tests/test_agent_migrations.py tests/test_storage.py`。
+- 新增 `tests/test_agent_migrations.py` 和 `tests/fixtures/profile-agent/`。准备 schema 20、22 的合成库、人工覆盖、旧批次、V6 水位及带空结果的工作，锁定迁移前原文及人工输入。
+- 从固定的 V6 提交原样引入迁移 021、022；修改 `src/wechat_agent/storage/db.py` 注册。新增 `023_profile_agent.sql` 定义上述对象、待发布表、索引、唯一性和租约。给旧工作标 legacy，保留历史，只有新凭证能证明新引擎覆盖。
+- 重复迁移、模拟中断和外键检查，核对 20→目标和 22→目标结果。验收升级不调用模型、保留人工输入、清除旧自动批次。执行 `.venv/bin/pytest -q tests/test_agent_migrations.py tests/test_storage.py`。
 
 ### 2. 归档变更与范围
 
-- [ ] 修改 `source/repository.py`（以下 Python 路径相对 `src/wechat_agent/`）及导入的实际落库入口。在消息修订同一事务追加变更，只为真正变化发事件；旧库在本地分批从当前修订构建发现索引。以 seq 为发现游标，按缺凭证索引补查。
-- [ ] 统一 `contacts/conversations.py`、`profiles/status.py` 与 `context/builder.py` 的范围计算。成员身份、群排除有版本号。修订、撤回、归属改变同时标记依赖的凭证和自动事实失效，读取时即时排除失效事实。
-- [ ] 新增 `tests/test_agent_changes.py`。验证晚入库旧消息、相同发送时间、旧消息第二版、群移除、无 ID 的隔离消息与正常消息共存。运行该文件及 `tests/test_source_sync.py`。
+- 修改 `source/repository.py`（以下 Python 路径相对 `src/wechat_agent/`）及导入的实际落库入口。在消息修订同一事务追加变更，只为真正变化发事件；旧库在本地分批从当前修订构建发现索引。以 seq 为发现游标，按缺凭证索引补查。
+- 统一 `contacts/conversations.py`、`profiles/status.py` 与 `context/builder.py` 的范围计算。成员身份、群排除有版本号。修订、撤回、归属改变同时标记依赖的凭证和自动事实失效，读取时即时排除失效事实。
+- 新增 `tests/test_agent_changes.py`。验证晚入库旧消息、相同发送时间、旧消息第二版、群移除、无 ID 的隔离消息与正常消息共存。运行该文件及 `tests/test_source_sync.py`。
 
 ### 3. 冻结清单与持久工作调度
 
-- [ ] 新增 `analysis/work.py`、`analysis/planner.py`。实现 `plan(snapshot, changes) -> WorkManifest`、`claim_work(run, owner)`、`finish_work(lease, outcome)`。恢复时读取原清单；依赖变更则将旧工作标 superseded 并规划受影响原文。
-- [ ] 接入 `context/relevance.py`。先校验主体，再分级，展开引用、回复、更正和取消。将中价值但可能改变字段的消息提升为待提取，其余仅作上下文或留下有依据的本地凭证。因容量拆工作时继承同一根预算。
-- [ ] 修改 `operations/service.py`、`operations/worker.py`。批量和单客户入口竞争同一客户租约，失败清单可以跨 operation 恢复，继续不会重新执行已核验原文。
-- [ ] 新增 `tests/test_agent_work.py`。令早期窗口超时、后期窗口先成功，再插入旧原文并重启；早期工作恢复、后期零调用、分母稳定。再测两次点击、租约过期与迟到写入。
+- 新增 `analysis/work.py`、`analysis/planner.py`。实现 `plan(snapshot, changes) -> WorkManifest`、`claim_work(run, owner)`、`finish_work(lease, outcome)`。恢复时读取原清单；依赖变更则将旧工作标 superseded 并规划受影响原文。
+- 接入 `context/relevance.py`。先校验主体，再分级，展开引用、回复、更正和取消。将中价值但可能改变字段的消息提升为待提取，其余仅作上下文或留下有依据的本地凭证。因容量拆工作时继承同一根预算。
+- 修改 `operations/service.py`、`operations/worker.py`。批量和单客户入口竞争同一客户租约，失败清单可以跨 operation 恢复，继续不会重新执行已核验原文。
+- 新增 `tests/test_agent_work.py`。令早期窗口超时、后期窗口先成功，再插入旧原文并重启；早期工作恢复、后期零调用、分母稳定。再测两次点击、租约过期与迟到写入。
 
 ### 4. 单次网关与候选校验
 
-- [ ] 在 `model/gateway.py` 定义正式 `generate_once(request, cancellation)`。区分连接、首字节、流空闲、整体截止、429、鉴权、截断、用户停止。连续数据流也受总截止约束。输出请求量按字段数量与输入规模估算，并取配置及剩余窗口允许的较小值。
-- [ ] 新增 `analysis/candidates.py` 和 `model/prompts/profile-delta.md`。输入使用清单局部引用，返回 `facts[]` 与主原文的 `dispositions[]`。校验工作身份、原文唯一归属、字段类型、证据组、数值单位与引用；允许完整独立项入账。单条事实无效则关联原文仍待处理。明确无事实也须有匹配主原文的处置理由。
-- [ ] 新增 `tests/test_agent_extraction.py`。覆盖空对象、全部非法、合法无事实、重复和越界引用、推理耗尽输出、断流、截断、鉴权和限流。验证 1M 上下文不导致百万输出请求，复用 work ID 时两次 attempt 身份仍不同。
+- 在 `model/gateway.py` 定义正式 `generate_once(request, cancellation)`。区分连接、首字节、流空闲、整体截止、429、鉴权、截断、用户停止。连续数据流也受总截止约束。输出请求量按字段数量与输入规模估算，并取配置及剩余窗口允许的较小值。
+- 新增 `analysis/candidates.py` 和 `model/prompts/profile-delta.md`。输入使用清单局部引用，返回 `facts[]` 与主原文的 `dispositions[]`。校验工作身份、原文唯一归属、字段类型、证据组、数值单位与引用；允许完整独立项入账。单条事实无效则关联原文仍待处理。明确无事实也须有匹配主原文的处置理由。
+- 新增 `tests/test_agent_extraction.py`。覆盖空对象、全部非法、合法无事实、重复和越界引用、推理耗尽输出、断流、截断、鉴权和限流。验证 1M 上下文不导致百万输出请求，复用 work ID 时两次 attempt 身份仍不同。
 
 ### 5. 事实、批次、投影与部分发布
 
-- [ ] 新增 `analysis/fact_ledger.py` 和 `profiles/projection.py`。将校验结果、receipt、工作状态和待发布事件一次提交。修订失效按证据组计算，完整替代证据可保留。
-- [ ] 修改 `profiles/publisher.py`、`profiles/manual.py`、`profiles/shipments.py`。历史字段按证据增补，当前字段仅在相关变更链完整后更新。发布事务内校验账号、角色、参与方、范围、人工及资料头版本。版本冲突后只重算投影；证据失效才重提取。
-- [ ] 现有 `profile_versions` 对同快照有唯一约束。为每次发布冻结独立的发布快照，关联原工作快照、账本代次及发布键。资料版本、批次变更、字段 old/new/source 和发布去重标志一次写完。撤销需匹配字段版本和本次写入值。
-- [ ] 新增 `tests/test_agent_projection.py`。覆盖落账后崩溃、发布后重复消费、不同订单相同邮编、同一单号多批次、部分完成时不得提前关闭批次、校验期间人工编辑或来源撤回。
+- 新增 `analysis/fact_ledger.py` 和 `profiles/projection.py`。将校验结果、receipt、工作状态和待发布事件一次提交。修订失效按证据组计算，完整替代证据可保留。
+- 修改 `profiles/publisher.py`、`profiles/manual.py`、`profiles/shipments.py`。历史字段按证据增补，当前字段仅在相关变更链完整后更新。发布事务内校验账号、角色、参与方、范围、人工及资料头版本。版本冲突后只重算投影；证据失效才重提取。
+- 现有 `profile_versions` 对同快照有唯一约束。为每次发布冻结独立的发布快照，关联原工作快照、账本代次及发布键。资料版本、批次变更、字段 old/new/source 和发布去重标志一次写完。撤销需匹配字段版本和本次写入值。
+- 新增 `tests/test_agent_projection.py`。覆盖落账后崩溃、发布后重复消费、不同订单相同邮编、同一单号多批次、部分完成时不得提前关闭批次、校验期间人工编辑或来源撤回。
 
 ### 6. 单一执行入口、有限补证与状态展示
 
-- [ ] 修改 `analysis/runner.py`、`analysis/runtime.py`。新路径由运行器规划、分配预算、调用、验证和触发发布。独立标记来源覆盖与资料发布结果。现有“策略返回整份 AnalysisResult”的旧接口通过兼容入口保留给旧运行，禁止两个运行器同时为同一客户发布。
-- [ ] 新增 `analysis/evidence_tools.py`。按冻结账号、客户、范围与修订实现只读上下文、消息搜索和批次查询。每轮至多返回 8 条、合计 8 KiB，至多 2 轮补证，所有模型调用计入同一根工作预算。工具结果带授权引用；歧义仅在会改变字段时产生人工冲突项。
-- [ ] 修改 `operations/reports.py`、`api/operations.py`、`profiles/status.py`，返回已结算主原文、未完成原因、当前可见资料和下一步操作。错误输出、有效无事实、无变化、部分发布、停止和暂停各有独立结果。记录请求数、首字节、各阶段耗时及实际用量。
-- [ ] 修改 `frontend/src/components/CustomerSyncStatus.tsx`、`OperationHistory.tsx`、`OperationDetails.tsx` 与 `frontend/src/features/profile/statusLabels.ts`。同一操作从档案入口和历史入口看到相同结果；进度卡只有一个内容滚动区。历史查询不触发模型；“继续整理”恢复持久工作。业务记忆入口留待有后端契约时接入。
-- [ ] 新增 `tests/test_agent_flow.py`。测试群内重名和代转没有明确归属时工具零泄露、供应商收到请求而本机崩溃时不自动重发、无法定位批次的数量更正阻止可能受影响的当前数量更新、权限中途撤回、三次相同错误无进展、终止后迟到响应和资料仍可用。增加 `frontend/e2e/operation-history.spec.ts` 对详情切换、刷新恢复及正确操作按钮的回归。
+- 修改 `analysis/runner.py`、`analysis/runtime.py`。新路径由运行器规划、分配预算、调用、验证和触发发布。独立标记来源覆盖与资料发布结果。现有“策略返回整份 AnalysisResult”的旧接口通过兼容入口保留给旧运行，禁止两个运行器同时为同一客户发布。
+- 新增 `analysis/evidence_tools.py`。按冻结账号、客户、范围与修订实现只读上下文、消息搜索和批次查询。每轮至多返回 8 条、合计 8 KiB，至多 2 轮补证，所有模型调用计入同一根工作预算。工具结果带授权引用；歧义仅在会改变字段时产生人工冲突项。
+- 修改 `operations/reports.py`、`api/operations.py`、`profiles/status.py`，返回已结算主原文、未完成原因、当前可见资料和下一步操作。错误输出、有效无事实、无变化、部分发布、停止和暂停各有独立结果。记录请求数、首字节、各阶段耗时及实际用量。
+- 修改 `frontend/src/components/CustomerSyncStatus.tsx`、`OperationHistory.tsx`、`OperationDetails.tsx` 与 `frontend/src/features/profile/statusLabels.ts`。同一操作从档案入口和历史入口看到相同结果；进度卡只有一个内容滚动区。历史查询不触发模型；“继续整理”恢复持久工作。业务记忆入口留待有后端契约时接入。
+- 新增 `tests/test_agent_flow.py`。测试群内重名和代转没有明确归属时工具零泄露、供应商收到请求而本机崩溃时不自动重发、无法定位批次的数量更正阻止可能受影响的当前数量更新、权限中途撤回、三次相同错误无进展、终止后迟到响应和资料仍可用。增加 `frontend/e2e/operation-history.spec.ts` 对详情切换、刷新恢复及正确操作按钮的回归。
 
 ### 7. 启用、性能与质量对照
 
-- [ ] 先用兼容版本内的开关按账号选择新执行器；旧操作仍可读。第一次整理前显示待处理范围。启用期间单客户只有一个发布者；若回退，停发新工作、撤销租约并切回同 schema 的旧路径。数据库升级前做可还原备份，禁止直接用 schema 20 二进制打开已升级库。
-- [ ] 新增 `tests/test_agent_replay.py`。对同一固定模型回放分别计算当前 main、新引擎的每客户模型调用、首次可用资料时间、完全耗时、字段精确率与召回率。必测纯噪声零调用、短业务消息 1 次提取、1,000 条混合样本、微小增量、停止后继续和超长单条输入。精确率、召回率按人工标注的客户／批次／字段／值对齐，错客户和错误合批须为零。
-- [ ] 执行 `.venv/bin/pytest -q`；在 frontend 运行 `npm run test:unit -- --run`、`npm run test:e2e`、`npm run build`。Mac 用同一供应商、模型、同一批脱敏原文及冷／热缓存条件做配对，记录 P50/P95、成功率以及首个可用字段延迟。按设计门槛报告真实数据。
-- [ ] 把合成证据、真实证据、未通过项分别写入 `docs/verification/profile-agent.md`；通过后才切换默认入口、清除不再使用的运行代码，并同步 `docs/STATUS.md`。附件、团队部署及业务记忆各自另行验收。
+- 先用兼容版本内的开关按账号选择新执行器；旧操作仍可读。第一次整理前显示待处理范围。启用期间单客户只有一个发布者；若回退，停发新工作、撤销租约并切回同 schema 的旧路径。数据库升级前做可还原备份，禁止直接用 schema 20 二进制打开已升级库。
+- 新增 `tests/test_agent_replay.py`。对同一固定模型回放分别计算当前 main、新引擎的每客户模型调用、首次可用资料时间、完全耗时、字段精确率与召回率。必测纯噪声零调用、短业务消息 1 次提取、1,000 条混合样本、微小增量、停止后继续和超长单条输入。精确率、召回率按人工标注的客户／批次／字段／值对齐，错客户和错误合批须为零。
+- 执行 `.venv/bin/pytest -q`；在 frontend 运行 `npm run test:unit -- --run`、`npm run test:e2e`、`npm run build`。Mac 用同一供应商、模型、同一批脱敏原文及冷／热缓存条件做配对，记录 P50/P95、成功率以及首个可用字段延迟。按设计门槛报告真实数据。
+- 把合成证据、真实证据、未通过项分别写入 `docs/verification/profile-agent.md`；通过后才切换默认入口、清除不再使用的运行代码，并同步 `docs/STATUS.md`。附件、团队部署及业务记忆各自另行验收。
 
 ## 代码审查重点
 

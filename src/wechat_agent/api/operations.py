@@ -3,6 +3,7 @@ from ..operations.service import OPERATION_QUERY
 
 from contextlib import closing
 import sqlite3
+import os
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Query, Request
@@ -44,7 +45,13 @@ async def submit(request: Request, body: Annotated[CreateRequest | StopRequest |
         with closing(open_existing_db(request.app.state.database_path)) as conn:
             authorize_account(request, conn, account_id)
             if isinstance(body, CreateRequest):
-                result = create_operation(conn, body.action, body.scope, body.idempotency_key, options=body.options)
+                options = body.options
+                if body.action=='sync_and_organize':
+                    accounts = {value.strip() for value in os.getenv('WECHAT_PROFILE_AGENT_ACCOUNTS','*').split(',')}
+                    enabled = '*' in accounts or account_id in accounts
+                    if 'text_strategy' not in options.model_fields_set or options.text_strategy=='agent' and not enabled:
+                        options = options.model_copy(update={'text_strategy':'agent' if enabled else 'full'})
+                result = create_operation(conn, body.action, body.scope, body.idempotency_key, options=options)
             elif isinstance(body, ResumeRequest):
                 result = resume_operation(conn, account_id, body.operation_id)
             else:

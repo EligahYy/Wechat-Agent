@@ -738,12 +738,6 @@ export function ContactsPage({
         onClose={() => setDetailOpen(false)}
         headerActions={
           detail && (<>
-            {detail.role === "merchant" && (
-              <button className="button secondary" disabled={syncSubmitting || active(operation)}
-                onClick={() => void onSync(detail.key.contact_id, "relevance")}>
-                高价值整理
-              </button>
-            )}
             <button
               className="button secondary"
               disabled={syncSubmitting||active(operation)}

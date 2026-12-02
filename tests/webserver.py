@@ -58,6 +58,14 @@ def app_factory():
         else:
             payload=json.loads(content)
             result=json.loads((Path(__file__).parent/'fixtures/profile-ready.json').read_text())
+            if 'work' in payload:
+                items = []
+                for row in payload['messages']:
+                    if '12' in row['body']:
+                        items.append({'id':row['id'], 'status':'extracted','facts':[{'field':'goods.volume','value':'约12方','quote':row['body']}]})
+                    else:
+                        items.append({'id':row['id'], 'status':'no_fact','reason':'无独立资料'})
+                return httpx.Response(200,json={'model':'synthetic','choices':[{'finish_reason':'stop','message':{'content':json.dumps({'work':payload['work'],'items':items})}}]})
             result['contact_id']=payload['contact_id']
             if app.state.history_bad_citation:
                 app.state.history_bad_citation=False

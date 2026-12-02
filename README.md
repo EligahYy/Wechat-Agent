@@ -2,7 +2,7 @@
 
 从本机微信私信与群聊归档资料，管理业务联系人，并逐步生成有来源、可纠正的商家档案。
 
-**M3 下一项是按档案字段筛选原文，随后推进附件获取与解析。** 文本 workflow-v4 已交付，当前数据库为 schema 19。真实商家质量与时延待 Mac 核对。[分级整理计划](docs/superpowers/plans/2026-11-23-message-relevance.md) · [整理链路验收](docs/verification/organize-review-followup.md)
+**当前版本使用 schema 23 的客户资料整理 Agent。** 升级后从归档原文重建自动字段和批次。实现、迁移范围和测试见[整理链路验证](docs/verification/profile-agent.md)。
 
 最新反馈修复见[单次额度与引用纠正](docs/verification/output-allocation.md)，避免把1M上下文直接当作单次输出。
 

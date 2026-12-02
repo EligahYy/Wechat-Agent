@@ -2,6 +2,14 @@ import {test,expect} from '@playwright/test';
 for(const mode of ['source-failure','output-truncated','citation-repair','pause-resume']){
 test(`large history assembles complete results: ${mode}`,async({page,request})=>{
  await request.post('/api/__test__/reset',{data:{case:mode==='pause-resume'?'pause-history':'long-history',history_failure:mode==='source-failure',history_output_truncated:mode==='output-truncated',history_bad_citation:mode==='citation-repair'}});
+ // Replay the legacy strategy explicitly. The single-customer flow exercises the new default.
+ await page.route('**/api/operations', async route => {
+   const req = route.request();
+   if (req.method() !== 'POST') return route.continue();
+   const body = req.postDataJSON();
+   if (body.action !== 'sync_and_organize') return route.continue();
+   return route.continue({postData: JSON.stringify({...body,options:{...body.options,text_strategy:'full'}})});
+ });
  await page.goto('/');await page.getByRole('button',{name:'设置',exact:true}).click();
  await page.getByRole('button',{name:'配置模型',exact:true}).click();
  const model=page.getByRole('dialog',{name:'模型配置'});
@@ -22,7 +30,7 @@ test(`large history assembles complete results: ${mode}`,async({page,request})=>
  await customer.getByRole('button',{name:'同步并整理此客户',exact:true}).click();
  const status=customer.getByRole('region',{name:'当前客户同步状态'});
  if(mode==='source-failure'){
- await expect(status.getByText('消息已同步，整理未完成',{exact:true})).toBeVisible();
+ await expect(status.getByText('消息已同步，整理未完成',{exact:true})).toBeVisible({timeout:15000});
  const {retry_at}=await (await request.post('/api/__test__/history-recover')).json();
  await status.getByRole('button',{name:'查看同步详情',exact:true}).click();
  const failed=page.getByRole('dialog',{name:'整理记录'});

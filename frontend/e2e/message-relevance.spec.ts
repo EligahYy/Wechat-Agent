@@ -26,7 +26,7 @@ test("客户卡片只显示校验进度，记录页可提交选中的业务原�
   });
   await page.goto("/");
   await page.getByRole("button",{name:"查看 商家甲",exact:true}).click();
-  await page.getByRole("button",{name:"高价值整理",exact:true}).click();
+  await page.getByRole("button",{name:"同步并整理此客户",exact:true}).click();
   const status = page.getByRole("region",{name:"当前客户同步状态"});
   await expect(status.getByText("已校验 18 / 48 条原文")).toBeVisible();
   await expect(status.getByText(/已筛选/)).toHaveCount(0);
@@ -36,6 +36,6 @@ test("客户卡片只显示校验进度，记录页可提交选中的业务原�
   await history.getByRole("checkbox",{name:/这个先别发/}).check();
   await history.getByRole("button",{name:"整理所选原文（1）"}).click();
   await expect.poll(()=>submissions.length).toBe(2);
-  expect(submissions[0].options.text_strategy).toBe("relevance");
+  expect(submissions[0].options.text_strategy).toBe("agent");
   expect(submissions[1].options.relevance_review_refs).toEqual([{message_id:"selected-msg",revision:2}]);
 });

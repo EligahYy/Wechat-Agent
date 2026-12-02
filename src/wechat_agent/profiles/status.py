@@ -102,7 +102,7 @@ def latest_organization(conn, row):
     contact_id = row['contact_id']
     attempt = conn.execute(
         """SELECT o.id, o.state AS operation_state, o.phase AS operation_phase,
-                  o.error_code AS operation_error, i.state AS item_state, i.error_code AS item_error,
+                  o.error_code AS operation_error, i.state AS item_state, i.error_code AS item_error,i.gaps_json AS item_gaps,
                   json_extract(i.counts_json,'$.skipped') AS skipped
            FROM operations o LEFT JOIN operation_items i
              ON i.account_id=o.account_id AND i.operation_id=o.id AND i.item_id=?
@@ -129,6 +129,8 @@ def latest_organization(conn, row):
             status = 'unchanged'
         else:
             status = 'partial' if reason == 'analysis_incomplete' else 'updated'
+    elif any(gap.startswith('agent_remaining:') for gap in json.loads(attempt['item_gaps'] or '[]')):
+        status='partial'
     elif reason in {'analysis_budget_paused', 'operation_interrupted'}:
         status = 'paused'
     elif reason == 'empty_result':

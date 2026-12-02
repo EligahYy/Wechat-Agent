@@ -37,9 +37,11 @@ def check_inputs(conn,snapshot,cancellation):
     for actor,old in reader.actors().items():
         current=conn.execute('SELECT role_version,is_self,identity_state FROM contacts WHERE account_id=? AND contact_id=?',(account,actor)).fetchone()
         if not current or current['identity_state']!='active' or current['role_version']!=old['role_version'] or bool(current['is_self'])!=old['is_self']:return None,None,'participants_changed'
-    for ref in snapshot.material_refs:
-        current=conn.execute('SELECT revision FROM messages WHERE account_id=? AND message_id=?',(account,ref.message_id)).fetchone()
-        if not current or current[0]!=ref.revision:return None,None,'material_changed'
+    stale = conn.execute("""SELECT 1 FROM snapshots s, json_each(s.manifest_json,'$.material_refs') ref
+        LEFT JOIN messages m ON m.account_id=s.account_id AND m.message_id=json_extract(ref.value,'$.message_id')
+        WHERE s.account_id=? AND s.snapshot_id=? AND m.revision IS NOT json_extract(ref.value,'$.revision')
+        LIMIT 1""",(account,snapshot.id)).fetchone()
+    if stale:return None,None,'material_changed'
     return reader,head,None
 
 
@@ -164,8 +166,8 @@ def _publish(conn,snapshot,result,cancellation):
                     break
         meaningful=any(getattr(getattr(candidate,group),name).value for group in ('goods','logistics') for name in type(getattr(candidate,group)).model_fields) or candidate.communication.summary.value
         if not rebuilding and not candidate.shipments and not meaningful:return PublishResult(reason='empty_result',issues=issues)
-        rooms={row[0] for row in conn.execute('''SELECT conversation_id FROM members WHERE account_id=? AND contact_id=?
-            UNION SELECT conversation_id FROM messages WHERE account_id=? AND sender_id=?''',(account,contact,account,contact))}
+        from ..contacts.conversations import resolve_contact_conversations
+        rooms=resolve_contact_conversations(conn,snapshot.key)
         refs={ref.message_id for ref in snapshot.material_refs}
         pending=any(row[0] not in refs for room in rooms for row in conn.execute('SELECT message_id FROM messages WHERE account_id=? AND conversation_id=?',(account,room)))
         # Source coverage notices come from the archive, never model output.
@@ -177,6 +179,8 @@ def _publish(conn,snapshot,result,cancellation):
         conn.execute('INSERT INTO profile_versions(account_id,contact_id,version,snapshot_id,candidate_json,result_json,issues_json,complete,pending) VALUES(?,?,?,?,?,?,?,?,?)',
             (account,contact,version,snapshot.id,result.model_dump_json() if isinstance(result,AnalysisResult) else json.dumps(result,ensure_ascii=False),candidate.model_dump_json(),json.dumps(gaps,ensure_ascii=False),int(complete),int(pending)))
         if rebuilding:
+            from .field_changes import record
+            record(conn,snapshot.key,version-1,version,snapshot.manual_version,candidate)
             outcome = 'no_findings' if empty_agent else 'partial' if result.gaps else 'updated'
             conn.execute('INSERT OR REPLACE INTO agent_outcomes VALUES(?,?,?,?,?)',
                          (account,contact,snapshot.id,cancellation.operation_id,outcome))

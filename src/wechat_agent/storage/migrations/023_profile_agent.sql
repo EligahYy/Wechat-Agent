@@ -53,3 +53,49 @@ CREATE TABLE agent_attempts (
  PRIMARY KEY(account_id,contact_id,operation_id,work_key)
 );
 CREATE INDEX agent_attempts_retry ON agent_attempts(account_id,contact_id,work_key,status);
+ALTER TABLE agent_receipts ADD COLUMN lookup_json TEXT CHECK(lookup_json IS NULL OR json_valid(lookup_json));
+CREATE INDEX archive_changes_material ON archive_changes(account_id,message_id,seq);
+CREATE INDEX archive_revoke_target ON messages(account_id,conversation_id,reply_to) WHERE kind='revoke';
+
+-- Start the rebuilt organizer with an empty generated profile for every customer.
+-- Keep archived originals, manual contributions, account settings and operation history.
+DELETE FROM shipment_anchors;
+DELETE FROM shipment_keys;
+DELETE FROM shipments WHERE numbers_origin='model';
+-- A hand-entered waybill is a source input. Detach it from all old model conclusions.
+UPDATE shipments SET stage='沟通',payload_json=json_object(
+ 'existing_id',shipment_id,'candidate_key','manual-only:'||shipment_id,'goods',json('[]'),
+ 'logistics',json('[]'),'sources',json('[]'),'stage','沟通')
+ WHERE numbers_origin='manual';
+DELETE FROM profile_versions;
+UPDATE profile_heads SET version=0;
+DELETE FROM relevance_receipts;
+DELETE FROM customer_fact_ledger;
+DELETE FROM fact_conflicts;
+DELETE FROM analysis_watermarks;
+
+-- Each publication has its own manifest, but shares its run's immutable message payload.
+CREATE TABLE agent_snapshot_sources (
+ account_id TEXT NOT NULL, snapshot_id TEXT NOT NULL, source_id TEXT NOT NULL,
+ PRIMARY KEY(account_id,snapshot_id),
+ FOREIGN KEY(account_id,snapshot_id) REFERENCES snapshots(account_id,snapshot_id),
+ FOREIGN KEY(account_id,source_id) REFERENCES snapshots(account_id,snapshot_id)
+);
+CREATE VIEW resolved_snapshots AS
+ SELECT s.account_id,s.contact_id,s.snapshot_id,s.manifest_json,
+ COALESCE(original.payload_json,s.payload_json) AS payload_json
+ FROM snapshots s LEFT JOIN agent_snapshot_sources link
+ ON link.account_id=s.account_id AND link.snapshot_id=s.snapshot_id
+ LEFT JOIN snapshots original ON original.account_id=link.account_id AND original.snapshot_id=link.source_id
+ AND original.contact_id=s.contact_id;
+CREATE TABLE agent_provider_backoff (
+ account_id TEXT NOT NULL, config_version TEXT NOT NULL, retry_at REAL NOT NULL,
+ PRIMARY KEY(account_id,config_version)
+);
+CREATE TABLE agent_field_changes (
+ account_id TEXT NOT NULL, contact_id TEXT NOT NULL, path TEXT NOT NULL, version INTEGER NOT NULL,
+ manual_version INTEGER NOT NULL, before_json TEXT NOT NULL CHECK(json_valid(before_json)),
+ after_json TEXT NOT NULL CHECK(json_valid(after_json)), reverted INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(account_id,contact_id,path,version),
+ FOREIGN KEY(account_id,contact_id,version) REFERENCES profile_versions(account_id,contact_id,version)
+);

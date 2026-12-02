@@ -37,7 +37,7 @@ def review(client):
     assert response.json()['connection']['capacity_verified'] is False
 
 async def sync(client,key='first',contact='merchant-a'):
-    response=client.post('/api/operations',json={'action':'sync_and_organize','scope':{'account_id':'acct-1',**({'contact_id':contact} if contact else {})},'idempotency_key':key})
+    response=client.post('/api/operations',json={'action':'sync_and_organize','options':{'text_strategy':'full'},'scope':{'account_id':'acct-1',**({'contact_id':contact} if contact else {})},'idempotency_key':key})
     assert response.status_code==202,response.text
     with closing(open_existing_db(client.app.state.database_path)) as db:return await run_next(db,client.app.state.services)
 

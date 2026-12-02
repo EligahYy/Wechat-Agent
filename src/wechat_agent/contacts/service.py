@@ -135,7 +135,9 @@ def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, s
             pv.pending AS profile_pending, ps.manifest_json AS profile_manifest,
             COALESCE(ph.manual_version,0) AS profile_manual_version,
             (EXISTS(SELECT 1 FROM json_each(pm.value_json,'$.fields'))
-                OR EXISTS(SELECT 1 FROM json_each(pm.value_json,'$.notes'))) AS profile_has_manual,
+                OR EXISTS(SELECT 1 FROM json_each(pm.value_json,'$.notes'))
+                OR EXISTS(SELECT 1 FROM shipments b WHERE b.account_id=c.account_id AND b.contact_id=c.contact_id
+                AND b.numbers_origin='manual' AND json_array_length(b.numbers_json)>0)) AS profile_has_manual,
             COALESCE(json_extract(pm.value_json,'$.fields."communication.last_business_at"'),json_extract(pv.result_json,'$.communication.last_business_at')) AS business_at
         FROM eligible c LEFT JOIN profile_heads ph ON ph.account_id=c.account_id AND ph.contact_id=c.contact_id
         LEFT JOIN profile_versions pv ON pv.account_id=c.account_id AND pv.contact_id=c.contact_id AND pv.version=ph.version

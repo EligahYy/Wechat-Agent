@@ -1,6 +1,6 @@
 # 当前实施状态
 
-2026-12-01（北京时间），下一阶段优先重建客户资料整理执行器。[CRM 源码比较](superpowers/specs/2026-12-01-crm-architecture-reference.md)、[产品设计](superpowers/specs/2026-12-01-profile-agent-design.md)和[技术实施计划](superpowers/plans/2026-12-01-profile-agent-rebuild.md)已完成设计，开发与实机验收待执行。
+2026-12-02（北京时间），工作台和客户详情已接入新的资料整理 Agent。schema 23 从原文重建自动档案，保留人工输入。真实供应商质量及 P50/P95 待 Mac 配对验证。见[本版实现与验收](verification/profile-agent.md)。
 
 更新：2026-11-26（北京时间）。本页是唯一执行位置入口；依据当前代码、主计划及交付记录核对。
 

@@ -94,6 +94,12 @@ def read_profile(conn,key:ContactKey,*,known_status=None):
     version=head['version'] if head else 0;manual_version=head['manual_version'] if head else 0
     published=conn.execute('SELECT * FROM profile_versions WHERE account_id=? AND contact_id=? AND version=?',(key.account_id,key.contact_id,version)).fetchone() if version else None
     model=json.loads(published['result_json']) if published else None
+    rebuilt = published and conn.execute(
+        'SELECT 1 FROM agent_outcomes WHERE account_id=? AND contact_id=? AND snapshot_id=?',
+        (key.account_id,key.contact_id,published['snapshot_id'])).fetchone()
+    if rebuilt:
+        from .projection import visible_model
+        model = visible_model(conn,key,model)
     effective=copy.deepcopy(model) if model else AnalysisResult(contact_id=key.contact_id).model_dump(mode='json')
     for group in ('goods','logistics'):
         for fact in effective[group].values():fact['origin']='model' if fact['state']!='not_mentioned' else None
@@ -114,8 +120,16 @@ def read_profile(conn,key:ContactKey,*,known_status=None):
         else:effective[group][name]={'value':value,'state':'known','sources':[],'event_time':None,'batch_ref':None,'origin':'manual','manual_version':manual_version}
         origins[path]='manual'
     shipments=[]
+    published_ids={b['existing_id'] for b in model['shipments']} if rebuilt else set()
     for row in conn.execute('SELECT * FROM shipments WHERE account_id=? AND contact_id=? ORDER BY shipment_id',(key.account_id,key.contact_id)):
-        shipments.append({'shipment_id':row['shipment_id'],'stage':row['stage'],'details':json.loads(row['payload_json']),'numbers':json.loads(row['numbers_json']),'numbers_origin':row['numbers_origin'],'version':row['version']})
+        details=json.loads(row['payload_json'])
+        detached = details.get('candidate_key','').startswith('manual-only:') or rebuilt and row['shipment_id'] not in published_ids
+        if detached:
+            if row['numbers_origin']=='manual':
+                shipments.append({'shipment_id':row['shipment_id'],'stage':'阶段待确认','details':{'goods':[],'logistics':[],'sources':[]},
+                                  'numbers':json.loads(row['numbers_json']),'numbers_origin':'manual','version':row['version']})
+            continue
+        shipments.append({'shipment_id':row['shipment_id'],'stage':row['stage'],'details':details,'numbers':json.loads(row['numbers_json']),'numbers_origin':row['numbers_origin'],'version':row['version']})
     effective['shipments']=shipments
     status = known_status
     if person['role'] == 'merchant' and status is None:
@@ -129,7 +143,7 @@ def read_profile(conn,key:ContactKey,*,known_status=None):
             (key.account_id, key.contact_id),
         ).fetchone()
         status = archive_status(
-            conn, key, manifest=manifest[0] if manifest else None, has_manual=bool(manual['fields'] or manual['notes']),
+            conn, key, manifest=manifest[0] if manifest else None, has_manual=bool(manual['fields'] or manual['notes'] or any(r['numbers_origin']=='manual' and r['numbers'] for r in shipments)),
             complete=bool(published and published['complete']), pending=bool(published and published['pending']),
             role_version=person['role_version'], manual_version=manual_version, scope_version=scope[0] if scope else 0,
         )
@@ -158,4 +172,4 @@ def save_numbers(conn,key:ContactKey,shipment_id:str,numbers:list[str],expected_
             conn.execute("UPDATE shipments SET numbers_json=?,numbers_origin='manual',version=version+1 WHERE account_id=? AND shipment_id=?",(json.dumps(numbers,ensure_ascii=False),key.account_id,shipment_id))
             _event(conn,key,version,'numbers',{'numbers':previous,'origin':row['numbers_origin']},{'numbers':numbers,'origin':'manual'},shipment_id)
         row=conn.execute('SELECT * FROM shipments WHERE account_id=? AND shipment_id=?',(key.account_id,shipment_id)).fetchone()
-        return {'shipment_id':shipment_id,'contact_id':key.contact_id,'account_id':key.account_id,'numbers':json.loads(row['numbers_json']),'origin':row['numbers_origin'],'version':row['version'],'stage':row['stage']}
+        return {'shipment_id':shipment_id,'contact_id':key.contact_id,'account_id':key.account_id,'numbers':json.loads(row['numbers_json']),'origin':row['numbers_origin'],'version':row['version'],'stage':'阶段待确认' if json.loads(row['payload_json']).get('candidate_key','').startswith('manual-only:') else row['stage']}

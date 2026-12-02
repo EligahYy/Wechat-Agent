@@ -29,9 +29,21 @@ def build_snapshot(conn,key:ContactKey,cutoff:datetime,*,versions:dict[str,str]|
         rooms={room:dict(conn.execute('SELECT conversation_id,kind,title FROM conversations WHERE account_id=? AND conversation_id=?',(account,room)).fetchone()) for room in sorted(linked)}
         attachment_rows = {}
         material = []
+        incremental = reuse_published and selected_versions['strategy']=='profile-agent-v1'
+        archive_state = {}
+        participants = {contact}
+        past_cutoff = True
         for room in sorted(linked):
             params = (account, room)
-            if reuse_published:
+            if incremental:
+                archive_state[room] = conn.execute('SELECT max(seq) FROM archive_changes WHERE account_id=? AND conversation_id=?',params).fetchone()[0]
+                participants.update(row[0] for row in conn.execute(
+                    'SELECT DISTINCT sender_id FROM messages WHERE account_id=? AND conversation_id=?',params))
+                future = conn.execute("""SELECT 1 FROM messages WHERE account_id=? AND conversation_id=?
+                    AND (julianday(sent_at) IS NULL OR julianday(sent_at)>julianday(?)) LIMIT 1""",
+                    (*params,cutoff.isoformat())).fetchone()
+                past_cutoff = past_cutoff and future is None
+            elif reuse_published:
                 material.extend(tuple(row) for row in conn.execute(
                     'SELECT message_id,revision,sent_at,sender_id FROM messages WHERE account_id=? AND conversation_id=? ORDER BY message_id',
                     params,
@@ -69,8 +81,8 @@ def build_snapshot(conn,key:ContactKey,cutoff:datetime,*,versions:dict[str,str]|
                 past = all(datetime.fromisoformat(row[2].replace('Z', '+00:00')) <= cutoff for row in material)
             except (TypeError, ValueError, OverflowError):
                 past = False
-            if past:
-                actor_ids = {row[3] for row in material} | {contact}
+            if past and past_cutoff:
+                actor_ids = participants if incremental else {row[3] for row in material} | {contact}
                 signature = [
                     rooms, material, attachment_rows, source, manual, selected_versions,
                     coverage.model_dump(mode='json') if coverage else None,
@@ -80,13 +92,18 @@ def build_snapshot(conn,key:ContactKey,cutoff:datetime,*,versions:dict[str,str]|
                         'remark_state', 'nickname_state',
                     ))) for identifier, person in people.items() if identifier in actor_ids),
                 ]
+                if incremental:
+                    signature.append(archive_state)
                 fingerprint = sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
                 saved = conn.execute(
                     """SELECT s.manifest_json FROM profile_heads h JOIN profile_versions p
                        ON p.account_id=h.account_id AND p.contact_id=h.contact_id AND p.version=h.version
                        JOIN snapshots s ON s.account_id=p.account_id AND s.snapshot_id=p.snapshot_id
-                       WHERE h.account_id=? AND h.contact_id=? AND s.material_fingerprint=?""",
-                    (account, contact, fingerprint),
+                       WHERE h.account_id=? AND h.contact_id=? AND s.material_fingerprint=?
+                       AND (? != 'profile-agent-v1' OR EXISTS(SELECT 1 FROM agent_outcomes o
+                       WHERE o.account_id=h.account_id AND o.contact_id=h.contact_id AND o.snapshot_id=s.snapshot_id
+                       AND o.outcome IN ('updated','no_findings')))""",
+                    (account, contact, fingerprint, selected_versions['strategy']),
                 ).fetchone()
                 if saved:
                     return ContextSnapshot.model_validate_json(saved[0])
