@@ -84,9 +84,7 @@ Job 也是独立实体。源码中的状态为 `Pending → Ready → Running �
 | 基于 Twenty/Frappe CRM 二次开发 | 获得成熟的权限、对象管理、多用户视图和 CRM 扩展体系 | 微信本地接入、证据账本、批次识别仍需开发；部署和迁移成本增加 | 若产品目标转为团队共享 CRM，再单独评估 |
 | 自建 FastAPI + PostgreSQL + Redis 任务系统 | 延续 Python，同时支持多 worker 与集中数据库 | 增加 Mac 安装、备份、维护负担；单机模型耗时未必改善 | 团队部署或实测数据库争用形成瓶颈后采用 |
 
-不要仅因为其他产品使用 PostgreSQL、NestJS 或 Redis 就替换现有组件。前次 V6 检查发现的跳过失败窗口、重用请求身份、空响应算成功、批次误合并和流式响应误判，均需要业务契约修复，替换数据库不能自动解决。
-
-本轮不引入通用低代码对象编辑器、微服务集群或自治多 Agent。先完成资料整理的持久任务、事实账本、确定性发布和最小补证闭环。完整目标见[重建设计](2026-12-01-profile-agent-design.md)，技术任务见[开发计划](../plans/2026-12-01-profile-agent-rebuild.md)。
+本项目采用 Python、FastAPI、SQLite 和 React。当前持久工作、证据校验和字段发布的实现见[整理链路与验证](verification/profile-agent.md)。
 
 ## 源码索引
 

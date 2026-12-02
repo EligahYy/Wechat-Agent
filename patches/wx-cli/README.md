@@ -15,10 +15,10 @@
 
 本项目根目录运行`bash scripts/install-wx-cli.sh`；GitHub使用SSH时加`--transport ssh`。需要已安装Git、Rust／Cargo及平台C编译工具；在Mac这些是依赖安装，不需要修改源码。工具安装到`.local/tools/wx-cli/0.7.4+wechat-agent.2/bin/wx-cli`，不覆盖原全局wx-cli，不启动或停止真实服务。
 
-安装器验证固定基线与补丁哈希，拒绝覆盖非预期checkout、额外本地修改或符号链接；再次运行同一补丁幂等。`--prepare-only`只准备可审查源码。Mac来源服务切换与回滚见主项目Mac指南的本次修复章节。
+安装器验证固定基线与补丁哈希，拒绝覆盖非预期checkout、额外本地修改或符号链接；再次运行同一补丁幂等。`--prepare-only`只准备可审查源码。启动服务、绑定账号与核对 health 见[Mac 运行指南](../../docs/MAC_SETUP.md)。
 
-## 云端验证
+## 验证补丁
 
 Python安装器测试位于tests/test_wx_cli_installer.py；Rust回归随patch一并交付。在固定上游应用patch后执行`cargo test --locked --workspace --no-fail-fast`。Linux云端若bindgen缺少float.h，可在该构建命令中用`BINDGEN_EXTRA_CLANG_ARGS="-I$(cc -print-file-name=include)"`引用已安装编译器头文件，不修改系统或平台源码。
 
-本次完整Rust回归的3个server_manager_cli失败已在干净上游同commit复现：进程已退出但云端PID1未回收为僵尸，kill(0)仍报告存在。它们不是本补丁绿灯证据，Mac生命周期仍需实测。其他失败须先定位，不能据此忽略。本次完整工作区：800通过、3个上述既有失败、11忽略；Linux release构建及干净源码安装／重复完整性检查通过。Mac实际来源验证仍待用户执行。
+服务启停与账号切换需在实际 Mac 来源环境中核对。

@@ -1,8 +1,6 @@
 # Local skills and generated artifacts; active instructions are in docs/DEVELOPMENT_WORKFLOW.md.
 .agents/skills/
 .agents/vendor/
-ui-prototype/.taste-skill/
-ui-prototype/artifacts/
 __pycache__/
 .venv/
 .local/
@@ -17,6 +15,3 @@ frontend/test-results/
 frontend/playwright-report/
 frontend/.taste-skill/
 *.tsbuildinfo
-
-docs/archive/ui-prototype/.taste-skill/
-docs/archive/ui-prototype/artifacts/
