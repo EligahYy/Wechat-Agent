@@ -6,7 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -105,6 +105,7 @@ _MIGRATIONS = (
     (22, "022_phase1_purity_and_batches.sql"),
     (23, "023_profile_agent.sql"),
     (24, _reconcile_profile_agent_v23),
+    (25, "024_merchant_cards.sql"),
 )
 
 

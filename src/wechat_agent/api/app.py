@@ -27,6 +27,7 @@ from .shipments import router as shipments_router
 from .contacts import router as contacts_router
 from .operations import router as operations_router
 from .settings import router as settings_router
+from .v2_workspace import router as v2_workspace_router
 
 
 def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
@@ -76,6 +77,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
     app.include_router(operations_router)
     app.include_router(settings_router)
     app.include_router(model_router)
+    app.include_router(v2_workspace_router)
 
     @app.exception_handler(AccountError)
     async def account_error(request, error):
