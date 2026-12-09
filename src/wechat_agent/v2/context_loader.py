@@ -1,14 +1,21 @@
-"""v2 极简上下文加载器：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 必催信号。"""
+"""v2 极简上下文加载器：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 必催信号（过滤礼貌结束语）。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import re
 import sqlite3
 
 from ..contacts.conversations import CONTACT_CONVERSATIONS_SQL, conversation_params
 from ..source.contracts import ContactKey
 
-GROUP_REPLY_WINDOW_SECONDS = 600  # 群聊中商家发言后 10 分钟内的我方回复自动归属
+GROUP_REPLY_WINDOW_SECONDS = 600
+
+# 商家最后一句只是礼貌收尾/确认词时，不判定为“紧急待回复”
+CLOSING_ACK_RE = re.compile(
+    r"^(?:好的|好|好嘞|好的呢|收到|谢谢|多谢|感谢|辛苦|辛苦了|嗯|嗯嗯|哦|行|可以|明白|了解|ok|okay|thx|thanks|\[.+\]|[🙏👌👍🤝😊😄]+)[。！!~.～\s]*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,13 @@ def _format_body(kind: str, body: str, mime: str | None, local_path: str | None)
     return f"[发送了{kind}附件: {hint}]" + (f" {text}" if text else "")
 
 
+def is_closing_ack(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned or len(cleaned) > 16:
+        return False
+    return bool(CLOSING_ACK_RE.match(cleaned))
+
+
 def load_merchant_context(
     conn: sqlite3.Connection,
     key: ContactKey,
@@ -89,10 +103,8 @@ def load_merchant_context(
         (key.account_id, *conversation_params(key)),
     ).fetchall()
 
-    # 1. 过滤已撤回消息
     revoked_ids = {r["reply_to"] for r in rows if r["kind"] == "revoke" and r["reply_to"]}
 
-    # 2. 按房间维护归属状态（解决群聊不点“引用回复”丢失我方报价的问题）
     kept_ids_by_room: dict[str, set[str]] = {}
     last_merchant_dt_by_room: dict[str, datetime | None] = {}
     other_merchant_spoke: dict[str, bool] = {}
@@ -120,11 +132,9 @@ def load_merchant_context(
             last_merchant_dt_by_room[room] = sent_dt
             other_merchant_spoke[room] = False
         elif is_other_merchant:
-            # 群里其他商家插话了，截断之前的自动归属窗口
             other_merchant_spoke[room] = True
             include = False
         else:
-            # 群里我方或服务方发言：满足“引用回复该商家”或“10 分钟内无他人插话”即纳入
             replied_to_target = r["reply_to"] in kept_ids_by_room.get(room, set())
             prev_dt = last_merchant_dt_by_room.get(room)
             in_window = (
@@ -165,12 +175,14 @@ def load_merchant_context(
     if last and (last_dt := _parse_iso(last.sent_at)):
         silent_hours = round(max(0.0, (ref_now - last_dt).total_seconds()) / 3600, 1)
 
+    awaiting = bool(last and last.sender_label == "商家" and not is_closing_ack(last.text))
+
     return MerchantContext(
         merchant_name=merchant_name,
         lines=recent,
         last_message_id=last.message_id if last else None,
         last_message_at=last.sent_at if last else None,
-        awaiting_reply=bool(last and last.sender_label == "商家"),
+        awaiting_reply=awaiting,
         silent_hours=silent_hours,
     )
 

@@ -1,13 +1,9 @@
-# 文档索引
+# 文档导航
 
-| 文档 | 适用场景 |
+| 文档 | 内容 |
 | --- | --- |
-| [Mac 运行指南](MAC_SETUP.md) | 首次接入、日常更新、来源与应用排障 |
-| [产品设计（v2）](PRODUCT_DESIGN.md) | 转化漏斗、今日必催排序、卡片字段与话术草稿 |
-| [交互设计（v2）](INTERACTION_DESIGN.md) | 主战斗台、话术浮层与商家详情交互规范 |
-| [项目状态](STATUS.md) | schema 25 交付范围、实机验收与旧模块清理计划 |
-| [开发工作流](DEVELOPMENT_WORKFLOW.md) | 在 main 开发、验证和交付 |
-| [前端开发](../frontend/README.md) | 开发服务器、生产构建与浏览器测试 |
-| [wx-cli 来源补丁](../patches/wx-cli/README.md) | 核对来源契约、编译与补丁版本 |
-| [旧版整理链路与验证（已废弃）](verification/profile-agent.md) | 历史参考：v1 多轮 ProfileAgent 架构记录 |
-| [旧版 CRM 架构参考（历史）](CRM_ARCHITECTURE.md) | 历史参考：开源 CRM 选型调研记录 |
+| [产品设计（v2）](PRODUCT_DESIGN.md) | 7 阶段转化漏斗、今日必跟排序、卡片字段与跟进排期/流水模型 |
+| [交互设计（v2）](INTERACTION_DESIGN.md) | Antigravity 左右分栏控制台、可视化阶段推进条、跟进时间轴与设置页 Bento 布局 |
+| [Mac 安装与运行指南](MAC_SETUP.md) | wx-cli 来源服务配置、Schema 27 迁移、前后端构建与启动步骤 |
+| [项目状态（v2）](STATUS.md) | 当前改造进度、Schema 版本与本地验收清单 |
+| [开发工作流](DEVELOPMENT_WORKFLOW.md) | 分支约定与 Superpowers 项目级技能恢复命令 |

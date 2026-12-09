@@ -2,7 +2,8 @@
 import asyncio
 import httpx
 from .probe import ModelProbeConfig,ModelProbeError,_request,_validate_response
-from .gateway import MODEL_DEADLINE_SECONDS, MODEL_HTTP_TIMEOUT
+MODEL_DEADLINE_SECONDS = 120
+MODEL_HTTP_TIMEOUT = httpx.Timeout(90, connect=15)
 
 async def check_connection(saved,credentials,transport=None):
     key=credentials.get(saved['credential_ref'])

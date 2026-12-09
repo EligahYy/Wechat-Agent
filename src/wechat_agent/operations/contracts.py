@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field, model_validator
 
 from ..source.contracts import ContactKey
-from ..analysis.execution import RESUMABLE_FAILURES
+RESUMABLE_FAILURES = {'rate_limited', 'model_temporary_error', 'model_timeout', 'model_connect_timeout', 'analysis_budget_paused', 'operation_interrupted'}
 
 
 class OperationScope(BaseModel):

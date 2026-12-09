@@ -108,3 +108,47 @@ export type ImportPreview = {
   sample_messages?:{row:number;sender_id:string|null;conversation_id:string;sent_at:string;body:string;status:string}[];
 };
 export type ImportResult = {status:string;preview_id:string;already_committed:boolean;counts:{inserted:number;unchanged:number;rejected:number;total:number};issues:{row:number;code:string}[]};
+
+export type V2Stage = "待破冰" | "需求沟通" | "询价中" | "方案对接" | "备货中" | "暂缓" | "无效";
+export type V2MerchantCard = {
+  contact_id: string;
+  role: Role;
+  role_version: number;
+  suggested_role: Role;
+  role_reason: string;
+  display_name: string;
+  copy_name: string;
+  stage: V2Stage;
+  stage_locked: boolean;
+  goods_summary: string;
+  route_quote: string;
+  blocker: string;
+  summary: string;
+  evidence_msg_ids: string[];
+  manual_note: string;
+  tracking_numbers: string;
+  next_follow_up_at: string | null;
+  next_action: string;
+  last_followed_at: string | null;
+  last_message_at: string | null;
+  awaiting_reply: boolean;
+  silent_hours: number | null;
+  follow_up_priority: number;
+  follow_up_badge: string;
+  last_analyzed_at: string | null;
+};
+export type V2MerchantList = {
+  funnel_counts: Record<V2Stage, number>;
+  due_count: number;
+  total: number;
+  items: V2MerchantCard[];
+};
+export type V2FollowUpLog = {
+  id: number;
+  action_type: "check_in" | "stage_change" | "note";
+  stage_before: string;
+  stage_after: string;
+  note: string;
+  next_follow_up_at: string | null;
+  created_at: string;
+};

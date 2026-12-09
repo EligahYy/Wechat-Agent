@@ -1,16 +1,15 @@
-# 项目状态
+# 项目状态（v2）
 
-当前数据库为 **schema 25**（在 schema 24 基础上新增 `merchant_cards` 表，完全兼容旧库升级并保留所有归档原文、联系人与模型配置）。
+| 模块 | 当前状态 |
+| --- | --- |
+| 数据库 Schema | Schema 27（`024_merchant_cards.sql` + `025_v2_stage_and_role_hint.sql` + `026_follow_up_management.sql`） |
+| v2 AI 整理引擎（`v2/context_loader.py`、`v2/summarizer.py`） | 已交付：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 单次 LLM 刷新 + AI 身份辅助判断（已兼容 DeepSeek/OpenAI 网关与 400 自动降级） |
+| v2 工作台 API（`api/v2_workspace.py`） | 已交付：7 阶段漏斗计数、今日必跟队列、逾期/到期置顶与未来排期延后、单/批量刷新、阶段变更自动记流水、跟进打卡与时间轴查询 |
+| 前端工作台与设置页（`V2WorkspacePage.tsx`、`SettingsPage.tsx`） | 已交付：Antigravity 左右分栏、5 步可视化阶段进度条、快捷排期与跟进打卡、跟进时间轴、AI 身份纠正横幅、设置页对称 3 行 Bento 布局 |
+| 旧版 v1 与废弃项清理 | 已彻底移除 `analysis/`、`profiles/`、`context/`、`discovery/`、`model/prompts/`、`api/profiles.py`、`api/shipments.py`、话术功能、旧版前端档案组件、失效旧测试及过时 CRM 调研文档 |
 
-| 能力 | 当前状态 |
-| :--- | :--- |
-| 联系人与沟通原文（`source/`、`messages/`） | 稳定保留：支持来源账号绑定、私聊/群聊归档、CSV/JSON 导入及原文检索 |
-| v2 促单引擎（`v2/context_loader.py`、`v2/summarizer.py`） | 已交付：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 单次 LLM 刷新 + 实时催单话术生成 |
-| v2 工作台 API（`api/v2_workspace.py`） | 已挂载至 `/api/v2/*`：漏斗计数、今日必催排序、单客户刷新、人工锁阶段、话术草稿 |
-| 前端工作台迁移 | 待切换：后端 `/api/v2/*` 已就绪，下一步将 `ContactsPage.tsx` 切换对接 v2 接口并清理旧版前端弹窗 |
-| 旧版多轮引擎（`analysis/`、`profiles/`） | 已标记废弃（Deprecated），保留至前端完成 v2 切换后统一删除 |
+## 本地验收与同步清单
 
-## 实机验收与下一步
-
-1. **优先实机验证 v2 引擎**：在 Mac 上应用补丁、启动应用完成 schema 25 自动迁移后，挑选 5–10 个此前容易失真的群聊/私聊商家调用 `/api/v2/merchants/{id}/refresh` 与 `/api/v2/merchants/{id}/draft`，核对群聊 10 分钟窗口是否完整捞出报价、卡点提取是否准确以及话术自然度。
-2. **前端切换与旧代码清理**：确认 v2 接口在真实数据上跑通后，将前端工作台切换至 `/api/v2/*`，并删除废弃的 `analysis/`、`profiles/`、`context/` 模块及旧版回归用例。
+1. 执行 `.venv/bin/pytest tests/test_v2_workspace.py -q` 与 `cd frontend && npm run build` 确认前后端通过。
+2. 启动服务自动完成 Schema 27 迁移，验证 `GET /api/health` 返回 `schema_version=27`。
+3. 在本地确认无误后执行 `git add -A && git commit && git push origin main` 同步至 GitHub 私有仓库。

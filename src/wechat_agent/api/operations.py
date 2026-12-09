@@ -107,7 +107,7 @@ def relevance_detail(request: Request, operation_id: str, account_id: str = Quer
 
     from ..contacts.scope import business_scope_allows_analysis
     from ..source.contracts import ContactKey
-    from ..context.relevance import RelevanceManifest, reviewable
+    raise OperationError('legacy_relevance_removed', 410)
 
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute('BEGIN')

@@ -1,7 +1,6 @@
 import {OperationHistory} from '../components/OperationHistory';
 import {Toast} from "../components/Toast";
 import { ContactManager } from "../features/settings/ContactManager";
-import { metadataSummary } from "./operationPresentation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
@@ -9,20 +8,16 @@ import {
   Sun,
   Moon,
   RefreshCw,
-  ChevronRight,
-  Check,
-  Clock3,
-  AlertCircle,
   Inbox,
 } from "lucide-react";
 import { MotionConfig, motion } from "motion/react";
 import { request, messageFor } from "../api/client";
 import type { AppSettings, Preferences, Operation } from "../api/types";
-import { ContactsPage } from "../features/contacts/ContactsPage";
+import { V2WorkspacePage } from "../features/v2/V2WorkspacePage";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { Dialog } from "../components/Dialog";
 import { OperationDetails } from "../components/OperationDetails";
-import { active, operationTitle, useOperations } from "./useOperations";
+import { active, useOperations } from "./useOperations";
 export function App() {
   const [manageContacts,setManageContacts]=useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null),
@@ -224,13 +219,26 @@ export function App() {
     >
       <div className="app-shell">
         <aside className="sidebar">
-          <div className="brand">
-            <span className="brand-mark">EU</span>
-            <span>
-              半托管欧区
-              <br />
-              备货用户助手
+          <div className="brand ag-brand">
+            <span className="ag-logo-mark" aria-hidden="true">
+              <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+                <defs>
+                  <linearGradient id="agLogoGrad" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stopColor="currentColor" stopOpacity="1" />
+                    <stop offset="100%" stopColor="#60a5fa" stopOpacity="0.95" />
+                  </linearGradient>
+                </defs>
+                <path d="M16 4L26 24.5H20.8L16 14.2L11.2 24.5H6L16 4Z" fill="url(#agLogoGrad)" />
+                <circle cx="16" cy="24.5" r="2.6" fill="currentColor" />
+              </svg>
             </span>
+            <div className="ag-brand-copy">
+              <div className="ag-brand-title">
+                <strong>EU Desk</strong>
+                <span className="ag-ver-tag">v2</span>
+              </div>
+              <small>半托欧区促单助手</small>
+            </div>
           </div>
           <nav aria-label="主导航">
             {(
@@ -260,7 +268,11 @@ export function App() {
               </button>
             ))}
           </nav>
-          <div className="sidebar-bottom">
+          <div className="sidebar-bottom ag-sidebar-bottom">
+            <div className="ag-sidebar-status" title={settings.account_id || "未绑定工作微信"}>
+              <span className={`ag-status-dot${settings.account_id ? " online" : ""}`} />
+              <span>{settings.account_id ? "本机微信已连接" : "未绑定微信"}</span>
+            </div>
             <div className="theme-toggle" aria-label="快速切换外观">
               {(
                 [
@@ -344,55 +356,9 @@ export function App() {
             hidden={page !== "workspace"}
             className={page === "workspace" ? "page-enter" : undefined}
           >
-            <ContactsPage
-              onScopeChanged={()=>setRevision(value=>value+1)}
-              banner={
-                <>
-                  <div className="status-banner" role="status">
-                    <span className="status-icon">
-                      {active(job) ? (
-                        <RefreshCw size={18} className="spin" />
-                      ) : job?.state === "succeeded" ? (
-                        <Check size={18} />
-                      ) : job?.state === "failed" ? (
-                        <AlertCircle size={18} />
-                      ) : (
-                        <Clock3 size={18} />
-                      )}
-                    </span>
-                    <div>
-                      <strong>{operationTitle(job)}</strong>
-                      {job && (
-                        job.action === "refresh_contacts" ? <p>{metadataSummary(job)}</p> : <p>
-                          已归档 {job.counts.inserted || 0} 条新增 ·{" "}
-                          {job.counts.unchanged || 0} 条不变 ·{" "}
-                          {job.counts.completed_conversations || 0} 个会话完成
-                        </p>
-                      )}
-                    </div>
-                    <button
-                      className="text-button"
-                      onClick={() => void showRecords()}
-                    >
-                      查看记录 <ChevronRight size={17} />
-                    </button>
-                  </div>
-                  {operations.error && (
-                    <div className="error-banner" role="alert">
-                      {operations.error}
-                    </div>
-                  )}
-                </>
-              }
+            <V2WorkspacePage
               settings={settings}
               revision={revision}
-              onSync={operations.start}
-              operation={job}
-              syncSubmitting={operations.submitting}
-              syncError={operations.error}
-              syncErrorScope={operations.errorScope}
-              onStop={()=>void operations.stop()}
-              onShowOperation={showOperation}
               notify={setToast}
             />
           </div>

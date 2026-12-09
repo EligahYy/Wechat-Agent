@@ -31,9 +31,8 @@ def save_report(conn,account_id,operation_id,report):
 def analysis_issue(raw,contact):
     # Model gap strings may contain customer text: persist fixed codes only.
     import re
-    from ..profiles.contracts import Goods,Logistics
     path=raw.split(':',1)[0]
-    fields={*(f'goods.{n}' for n in Goods.model_fields),*(f'logistics.{n}' for n in Logistics.model_fields),'communication.summary','communication.tags','communication.last_business_at'}
+    fields={'communication.summary','communication.tags','communication.last_business_at'}
     coverage={'history_complete_unverified','attachment_not_processed','reply_unavailable'}
     if path in coverage:code,stage,field=path,'context',None
     elif path in fields:code,stage,field='profile_field_invalid','publication',path
@@ -71,8 +70,7 @@ def finalize_report(conn,account_id,operation_id):
             f'{i.code}:{i.conversation_id}' for i in outcome.issues
             if i.code == NUMBERLESS_MESSAGE and i.conversation_id and i.severity == 'warning'
         }
-        from ..profiles.issues import classify_issues
-        optional_gaps = {i.detail for i in classify_issues(item.gaps) if i.severity == 'business_uncertainty'}
+        optional_gaps = set()
         normalized = [analysis_issue(gap, item.contact_id) for gap in item.gaps if gap not in verified_source_gaps | optional_gaps]
         for issue in normalized:
             if not any(i.code==issue.code and i.field_path==issue.field_path for i in outcome.issues):outcome.issues.append(issue)

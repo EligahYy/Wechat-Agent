@@ -202,58 +202,7 @@ def _complete_source(conn, operation, owner, result, *, ready=False, error_code=
 
 
 def _resume_source_checkpoint(conn, operation):
-    contact = operation.scope.contact_id
-    if not contact or operation.action != 'sync_and_organize':
-        return None
-    account = operation.scope.account_id
-    run_table = "agent_runs" if operation.options and operation.options.text_strategy == "agent" else "history_runs"
-    saved = conn.execute(
-        f"""SELECT snapshots.manifest_json, source.checkpoint_json, parent.request_json
-           FROM operations o JOIN operations parent ON parent.account_id=o.account_id
-             AND o.idempotency_key='resume:'||parent.id AND o.contact_id=parent.contact_id
-           JOIN operation_items source ON source.account_id=parent.account_id
-             AND source.operation_id=parent.id AND source.item_id='source' AND source.state='succeeded'
-           JOIN {run_table} run ON run.account_id=parent.account_id AND run.operation_id=parent.id
-             AND run.contact_id=o.contact_id
-           JOIN snapshots ON snapshots.account_id=run.account_id AND snapshots.snapshot_id=run.snapshot_id
-           WHERE o.account_id=? AND o.id=? AND parent.action=o.action
-             AND parent.state IN ('failed','stopped')
-           ORDER BY run.rowid DESC LIMIT 1""",
-        (account, operation.id),
-    ).fetchone()
-    if not saved:
-        return None
-    from ..context.contracts import ContextSnapshot
-    from ..profiles.publisher import check_inputs
-    from ..profiles.status import inputs_match
-    try:
-        if SyncOptions.model_validate_json(saved['request_json']) != operation.options:
-            return None
-        snapshot = ContextSnapshot.model_validate_json(saved['manifest_json'])
-        result = SyncResult.model_validate(json.loads(saved['checkpoint_json'])['source_result'])
-    except (ValueError, TypeError, KeyError):
-        return None
-    with transaction(conn):
-        token = CancellationToken(operation_id=operation.id, generation=operation.generation)
-        reader, head, reason = check_inputs(conn, snapshot, token)
-        if reason or (head['version'] if head else 0) != snapshot.profile_version:
-            return None
-        if not inputs_match(conn, snapshot.key, saved['manifest_json'],
-                            manual_version=snapshot.manual_version, role_version=snapshot.role_version,
-                            scope_version=snapshot.scope_version):
-            return None
-        coverage = assess_sync(conn, account, {contact}, result).contacts[contact]
-        if not coverage.can_analyze or set(coverage.required_conversation_ids) != set(reader.conversations()):
-            return None
-        for room in coverage.required_conversation_ids:
-            cursor = conn.execute(
-                'SELECT complete,gaps_json FROM sync_cursors WHERE account_id=? AND conversation_id=?',
-                (account, room),
-            ).fetchone()
-            if not cursor or not cursor['complete'] or json.loads(cursor['gaps_json']):
-                return None
-    return result.model_copy(update={'inserted':0, 'revised':0, 'unchanged':0, 'pages_processed':0, 'elapsed_ms':0})
-
+    return None
 
 async def run_next(conn, services, *, account_id=None, on_claim=None):
     if account_id is None and services.source is not None:
@@ -304,31 +253,9 @@ async def run_next(conn, services, *, account_id=None, on_claim=None):
             if not _fail_source(conn, operation, owner, code, result.gaps):
                 _stop(conn, operation, owner)
         else:
-            if runtime is not None:
-                from ..analysis.runner import discover,analyze
-                with transaction(conn):
-                    if _owned(conn,operation,owner):
-                        conn.execute("UPDATE operation_items SET state='succeeded',error_code=NULL,gaps_json='[]' WHERE account_id=? AND operation_id=? AND item_id='source'",(operation.scope.account_id,operation.id))
-                        conn.execute("UPDATE operations SET phase='analysis',updated_at=? WHERE account_id=? AND id=?",(now(),operation.scope.account_id,operation.id))
-                async with runtime as session:
-                    try:
-                        if not reused_source and (options.text_strategy == 'full' or not operation.scope.contact_id):
-                            await discover(conn,operation,owner,session.discovery,sync_result=result)
-                    except ModelCallError as error:
-                        if error.code != 'analysis_budget_paused':
-                            raise
-                        if not _fail_analysis(conn, operation, owner, error.code):
-                            _stop(conn, operation, owner)
-                        from .reports import finalize_report
-                        with transaction(conn):
-                            finalize_report(conn, operation.scope.account_id, operation.id)
-                        return get_operation(conn, operation.scope.account_id, operation.id)
-                    targets=_complete_source(conn,operation,owner,result,ready=True)
-                    if targets:await analyze(conn,operation,owner,session,targets)
-                    elif targets is False:_stop(conn,operation,owner)
-            else:
-                targets=_complete_source(conn,operation,owner,result,error_code=runtime_error)
-                if targets is False:_stop(conn,operation,owner)
+            targets = _complete_source(conn, operation, owner, result, ready=True)
+            if targets is False:
+                _stop(conn, operation, owner)
     except asyncio.CancelledError:
         _stop(conn, operation, owner)
     except SourceError as error:

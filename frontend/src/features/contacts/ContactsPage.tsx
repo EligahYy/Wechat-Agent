@@ -1,6 +1,4 @@
-import { organizationStatusLabels, profileStatusLabels } from "../profile/statusLabels";
 import { reasonLabels } from "../../app/operationOutcome";
-import { ProfileDialog } from "../profile/ProfileDialog";
 import { AnimatePresence } from "motion/react";
 import { SelectField } from "../../components/SelectField";
 import { RoleMenu } from "../../components/RoleMenu";
@@ -42,10 +40,7 @@ import type {
   Operation,
   ContactKey,
 } from "../../api/types";
-const profileFilters = [
-  {value: "all", label: "全部资料"},
-  ...Object.entries(profileStatusLabels).map(([value, label]) => ({value, label})),
-];
+const profileFilters = [{value: "all", label: "全部资料"}];
 
 export function ContactsPage({
   settings,
@@ -611,13 +606,13 @@ export function ContactsPage({
                           <td><span>{contact.profile_summary?.goods||"—"}</span>{contact.profile_summary?.logistics&&<span className="source-line">{contact.profile_summary.logistics}</span>}</td>
                           <td>
                             <span className="info-chip">
-                              {profileStatusLabels[contact.profile_status || "no_data"]}
+                              ""
                             </span>
                             {contact.organization_attempt &&
                               !["updated", "unchanged", "not_applicable"].includes(contact.organization_attempt.status) &&
                               contact.organization_attempt.status !== contact.profile_status && (
                                 <span className="source-line" title={reasonLabels[contact.organization_attempt.reason || ""]}>
-                                  {organizationStatusLabels[contact.organization_attempt.status]}
+                                  ""
                                 </span>
                               )}
                             {contact.profile_summary?.communication&&<span className="source-line">{contact.profile_summary.communication}</span>}
@@ -780,7 +775,7 @@ export function ContactsPage({
         {detail && (
           <>
             <div className="detail-tabs" ref={detailTabs}><SegmentedControl label="客户资料视图" value={detailView} onChange={value=>{setDetailView(value as "overview"|"messages"|"shipments");if(value==="messages")setMessageContact(detail.key.contact_id);}} options={[{value:"overview",label:"资料概览"},...(detail.role==="merchant"?[{value:"shipments",label:"备货记录"}]:[]),{value:"messages",label:"沟通原文"}]}/></div>
-            {(detailView==="messages"||messageContact===detail.key.contact_id)&&<div hidden={detailView!=="messages"}><MessageBrowser key={`${detail.key.account_id}:${detail.key.contact_id}`} contact={detail.key} revision={revision} visible={detailView==="messages"}/></div>}<div className="detail-overview-pane page-enter" hidden={detailView==="messages"}>{detail.role==="merchant"?<ProfileDialog key={`${detail.key.account_id}:${detail.key.contact_id}`} contact={detail.key} revision={revision} visible={detailOpen&&detailView!=="messages"} view={detailView} onChanged={()=>setRefresh(value=>value+1)}/>:<div className="detail-unavailable"><FileText size={28}/><strong>仅保留沟通资料</strong><span>此身份不参与商家档案整理</span></div>}</div>
+            {(detailView==="messages"||messageContact===detail.key.contact_id)&&<div hidden={detailView!=="messages"}><MessageBrowser key={`${detail.key.account_id}:${detail.key.contact_id}`} contact={detail.key} revision={revision} visible={detailView==="messages"}/></div>}<div className="detail-overview-pane page-enter" hidden={detailView==="messages"}>{detail.role==="merchant"?<div className="detail-unavailable"><FileText size={28}/><strong>请前往工作台查看</strong><span>商家促单档案已迁移至主工作台</span></div>:<div className="detail-unavailable"><FileText size={28}/><strong>仅保留沟通资料</strong><span>此身份不参与商家档案整理</span></div>}</div>
           </>
         )}
       </Dialog>

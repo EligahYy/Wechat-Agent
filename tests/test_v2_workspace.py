@@ -1,12 +1,13 @@
-"""Unit tests for v2 simplified merchant cards, context loader, and summarizer."""
+"""Unit tests for v2 simplified merchant cards, follow-up state management, and summarizer."""
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
+from wechat_agent.api.v2_workspace import compute_follow_up_priority
 from wechat_agent.source.contracts import ContactKey
 from wechat_agent.storage.db import SCHEMA_VERSION, migrate, open_db
 from wechat_agent.v2.context_loader import format_transcript, load_merchant_context
-from wechat_agent.v2.summarizer import extract_json, generate_follow_up_draft, refresh_merchant_card
+from wechat_agent.v2.summarizer import extract_json, refresh_merchant_card
 
 
 def _seed_base(conn):
@@ -20,10 +21,14 @@ def _seed_base(conn):
     conn.commit()
 
 
-def test_schema_25_and_group_10min_window(tmp_path):
+def test_schema_27_and_group_10min_window(tmp_path):
     conn = open_db(tmp_path / "test.sqlite3")
     migrate(conn)
     assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(merchant_cards)")}
+    assert {"next_follow_up_at", "next_action", "last_followed_at"}.issubset(cols)
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "follow_up_logs" in tables
     _seed_base(conn)
 
     # 商家1在群里提问，我方3分钟后未点引用直接回复报价 -> 应归属商家1
@@ -60,7 +65,7 @@ def test_schema_25_and_group_10min_window(tmp_path):
     conn.close()
 
 
-def test_summarizer_stage_lock_and_draft(tmp_path):
+def test_summarizer_stage_lock_preserves_follow_up_plan(tmp_path):
     conn = open_db(tmp_path / "test2.sqlite3")
     migrate(conn)
     _seed_base(conn)
@@ -68,10 +73,10 @@ def test_summarizer_stage_lock_and_draft(tmp_path):
         "INSERT INTO messages(account_id,message_id,conversation_id,sender_id,sent_at,kind,body,source_revision,raw_json) "
         "VALUES ('acc1','m10','room_eu@chatroom','wxid_m1','2026-12-01T10:00:00Z','text','海运太慢了，怕赶不上圣诞','r1','{}')"
     )
-    # 人工锁定阶段为“方案对接”并写入人工备注
+    # 人工锁定阶段为“方案对接”并写入人工备注与排期
     conn.execute(
-        "INSERT INTO merchant_cards(account_id,contact_id,stage,stage_locked,manual_note) "
-        "VALUES ('acc1','wxid_m1','方案对接',1,'老客户，重点跟进')"
+        "INSERT INTO merchant_cards(account_id,contact_id,stage,stage_locked,manual_note,next_follow_up_at,next_action) "
+        "VALUES ('acc1','wxid_m1','方案对接',1,'老客户，重点跟进','2026-12-10','核对德国快船截单')"
     )
     conn.commit()
 
@@ -89,13 +94,41 @@ def test_summarizer_stage_lock_and_draft(tmp_path):
     card = asyncio.run(refresh_merchant_card(conn, key, None, caller=fake_caller))
     assert card["stage"] == "方案对接"
     assert card["manual_note"] == "老客户，重点跟进"
+    assert card["next_follow_up_at"] == "2026-12-10"
+    assert card["next_action"] == "核对德国快船截单"
     assert card["blocker"] == "嫌海运慢怕赶不上圣诞"
     assert json.loads(card["evidence_msg_ids"]) == ["m10"]
-
-    async def fake_draft_caller(_conn, _acc, _creds, _sys, _user, **_kw):
-        return {"angle": "快船/空派替代方案", "draft": "张总，刚核了下这周有美森级别快船仓位，圣诞前能上架，要不先发一小批试下？"}
-
-    draft = asyncio.run(generate_follow_up_draft(conn, key, None, caller=fake_draft_caller))
-    assert "张总" in draft["draft"]
     assert extract_json('```json\n{"ok": 1}\n```') == {"ok": 1}
     conn.close()
+
+
+def test_follow_up_priority_with_due_and_snooze():
+    today = date(2026, 12, 8)
+    # 已逾期应排最前（P0）
+    p_overdue, badge_overdue, sort_overdue = compute_follow_up_priority(
+        stage="询价中", awaiting_reply=False, silent_hours=80.0,
+        has_messages=True, next_follow_up_at="2026-12-06", today=today,
+    )
+    assert p_overdue == 0 and "已逾期 2天" in badge_overdue
+
+    # 今日到期也是 P0，排在逾期之后
+    p_today, badge_today, sort_today = compute_follow_up_priority(
+        stage="询价中", awaiting_reply=False, silent_hours=80.0,
+        has_messages=True, next_follow_up_at="2026-12-08", today=today,
+    )
+    assert p_today == 0 and badge_today == "今日必跟"
+    assert sort_overdue < sort_today
+
+    # 排期到未来 3 天后（且没有 72h 内新待回复消息），应自动延后出今日紧急队列
+    p_future, badge_future, _ = compute_follow_up_priority(
+        stage="询价中", awaiting_reply=False, silent_hours=80.0,
+        has_messages=True, next_follow_up_at="2026-12-11", today=today,
+    )
+    assert p_future == 4 and badge_future == "3天后跟进"
+
+    # 暂缓/无效即使有排期也保持沉底
+    p_paused, _, _ = compute_follow_up_priority(
+        stage="暂缓", awaiting_reply=True, silent_hours=2.0,
+        has_messages=True, next_follow_up_at="2026-12-01", today=today,
+    )
+    assert p_paused == 5

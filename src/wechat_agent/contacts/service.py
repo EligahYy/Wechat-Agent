@@ -78,7 +78,6 @@ def _source_gaps(conn, account_id, contact_id):
 
 def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, scope="all", membership="all", profile_status="all"):
     from .scope import decisions
-    from ..profiles.status import latest_organization, profile_status_for_row
     if scope not in ("all", "business") or membership not in ("all", "included", "excluded"):
         raise ContactError("invalid_contact_query", 422)
     if role not in ("all", *ROLES) or not 1 <= page_size <= 20 or page < 1:
@@ -148,7 +147,7 @@ def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, s
         ORDER BY julianday(COALESCE(business_at,r.sent_at)) DESC,
             COALESCE(NULLIF(trim(c.remark),''),NULLIF(trim(c.nickname),''),'') COLLATE NOCASE,c.contact_id
         {limit}""", [*params, account_id, *paging]).fetchall()
-    results = [(row, profile_status_for_row(conn, row, scope_decisions[row['contact_id']].version)) for row in rows]
+    results = [(row, None) for row in rows]
     if profile_status != 'all':
         results = [(row, status) for row, status in results if status == profile_status]
         total = len(results)
@@ -165,22 +164,14 @@ def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, s
         for source in sources:
             source['title'] = present_source_title(source['title'], source['conversation_id'])
             source['has_messages'] = bool(source['has_messages'])
-        profile=None
-        if row['role']=='merchant':
-            from ..profiles.manual import read_profile
-            profile=read_profile(conn,ContactKey(account_id=account_id,contact_id=row['contact_id']), known_status=status)
         summary={'goods':None,'logistics':None,'communication':None,'tags':[]}
-        if profile:
-            effective=profile['effective']
-            summary={group:' · '.join(fact['value'] for fact in effective[group].values() if fact.get('value')) or None for group in ('goods','logistics')}
-            summary.update(communication=effective['communication']['summary']['value'],tags=effective['communication']['tags'])
         items.append({"key": {"account_id": account_id, "contact_id": row["contact_id"]},
                       **presentation, "business_scope": scope_decisions[row["contact_id"]].model_dump(),
                       "role": row["role"], "role_version": row["role_version"], "sources": sources,
                       "last_message_at": row["last_message_at"], "last_business_at": row["business_at"], "profile_summary":summary,
                       "profile_status": status,
-                      "organization_attempt": latest_organization(conn, row) if profile else None,
-                      "profile_updated_at": row['profile_updated_at'] if profile else None, "source_gaps": _source_gaps(conn, account_id, row["contact_id"])})
+                      "organization_attempt": None,
+                      "profile_updated_at": None, "source_gaps": _source_gaps(conn, account_id, row["contact_id"])})
     quality = identity_quality(conn, account_id, catalog, presentations)
     return {"items": items, "total": total, "page": page, "page_size": page_size,
             "scope_totals": scope_totals, "role_counts": {"all": sum(counts.values()), **counts}, "identity_quality": quality,
