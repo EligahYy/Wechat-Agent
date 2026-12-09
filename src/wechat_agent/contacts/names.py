@@ -123,3 +123,55 @@ def metadata_status(conn, account_id):
         **{field: row[field] if type(row[field]) is int and row[field] >= 0 else None
            for field in ('generation','resolver_generation','people_seen','name_read_errors','groups_unreadable')},
     }
+
+
+def fallback_group_titles(conn, account_id: str, conversation_ids: list[str] | set[str]) -> dict[str, str]:
+    """为未设置群名的群聊生成类似微信的成员拼接标题（如：张三、李四等(5人)）。"""
+    ids = [cid for cid in dict.fromkeys(conversation_ids) if cid]
+    if not ids:
+        return {}
+    titles: dict[str, str] = {}
+    for i in range(0, len(ids), 200):
+        chunk = ids[i : i + 200]
+        placeholders = ",".join("?" for _ in chunk)
+        by_room: dict[str, list[tuple[bool, str]]] = {}
+        for row in conn.execute(
+            f"""
+            SELECT s.conversation_id,
+                   COALESCE(c.is_self, 0) AS is_self,
+                   COALESCE(NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), '') AS name
+            FROM members s
+            LEFT JOIN contacts c
+              ON c.account_id = s.account_id AND c.contact_id = s.contact_id
+            WHERE s.account_id = ? AND s.conversation_id IN ({placeholders})
+            ORDER BY COALESCE(c.is_self, 0) ASC,
+                     CASE WHEN trim(COALESCE(c.remark, c.nickname, '')) != '' THEN 0 ELSE 1 END,
+                     s.contact_id ASC
+            """,
+            [account_id, *chunk],
+        ):
+            by_room.setdefault(row[0], []).append((bool(row[1]), row[2]))
+
+        for cid, entries in by_room.items():
+            total = len(entries)
+            if total == 0:
+                continue
+            names: list[str] = []
+            for is_self, name in entries:
+                if is_self:
+                    continue
+                if name and name not in names:
+                    names.append(name[:12])
+                if len(names) >= 3:
+                    break
+            if not names:
+                for _is_self, name in entries:
+                    if name and name not in names:
+                        names.append(name[:12])
+                    if len(names) >= 3:
+                        break
+            if not names:
+                continue
+            joined = "、".join(names)
+            titles[cid] = f"{joined}等({total}人)" if total > len(names) else f"{joined}({total}人)"
+    return titles

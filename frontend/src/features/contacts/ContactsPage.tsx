@@ -375,7 +375,7 @@ export function ContactsPage({
           ]}
         />
       </div>}
-      {management&&<div className="table-toolbar"><span className="muted">保留全部归档；人工修改身份或移出业务范围均自动锁定，不会被 AI 或同步覆盖。</span><div style={{display:"flex",alignItems:"center",gap:"10px"}}><button type="button" className="button secondary" disabled={!account} onClick={()=>void runAutoClassify()}><RefreshCw size={14} className={classifyBusy?"spin":undefined}/>{classifyBusy?(classifyProgress||"AI 识别中…"):"AI 自动识别全部"}</button><SelectField label="业务范围筛选" value={membership} onValueChange={value=>{setMembership(value);setPage(1);setSelected(new Map());}} options={[{value:"all",label:"全部归档"},{value:"included",label:"业务范围内"},{value:"excluded",label:"未在业务范围内"}]}/></div></div>}
+      {management&&<div className="table-toolbar"><span className="muted">保留全部归档；人工修改身份或移出业务范围均自动锁定，不会被 AI 或同步覆盖。</span><div style={{display:"flex",alignItems:"flex-end",gap:"12px"}}><button type="button" className="button secondary" style={{minHeight:"46px",whiteSpace:"nowrap"}} disabled={!account} onClick={()=>void runAutoClassify()}><RefreshCw size={14} className={classifyBusy?"spin":undefined}/>{classifyBusy?(classifyProgress||"AI 识别中…"):"AI 自动识别全部"}</button><SelectField label="业务范围筛选" value={membership} onValueChange={value=>{setMembership(value);setPage(1);setSelected(new Map());}} options={[{value:"all",label:"全部归档"},{value:"included",label:"业务范围内"},{value:"excluded",label:"未在业务范围内"}]}/></div></div>}
       {banner}
       {!account ? (
         <div className="panel empty-state">

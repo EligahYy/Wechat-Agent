@@ -8,6 +8,7 @@ import sqlite3
 
 from ..contacts.classifier import is_bot_name
 from ..contacts.conversations import CONTACT_CONVERSATIONS_SQL, conversation_params
+from ..contacts.names import fallback_group_titles
 from ..source.contracts import ContactKey
 
 GROUP_REPLY_WINDOW_SECONDS = 600
@@ -195,6 +196,26 @@ def load_merchant_context(
         )
 
     recent = lines[-limit:] if limit > 0 else lines
+    missing_rooms = {line.conversation_id for line in recent if line.room_kind == "group" and not line.room_title.strip()}
+    if missing_rooms:
+        fb_rooms = fallback_group_titles(conn, key.account_id, missing_rooms)
+        if fb_rooms:
+            recent = [
+                ChatLine(
+                    message_id=line.message_id,
+                    conversation_id=line.conversation_id,
+                    room_kind=line.room_kind,
+                    room_title=fb_rooms.get(line.conversation_id, line.room_title),
+                    sender_id=line.sender_id,
+                    sender_label=line.sender_label,
+                    is_self=line.is_self,
+                    sent_at=line.sent_at,
+                    text=line.text,
+                )
+                if line.room_kind == "group" and not line.room_title.strip()
+                else line
+                for line in recent
+            ]
     last = recent[-1] if recent else None
     silent_hours: float | None = None
     ref_now = now or datetime.now(timezone.utc)

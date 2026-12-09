@@ -22,13 +22,14 @@ export function SelectField({label,options,id,value,onValueChange,disabled=false
     if(!open)return;
     const position=()=>{
       const box=trigger.current?.getBoundingClientRect();if(!box)return;
-      const width=Math.min(box.width,window.innerWidth-16);
+      const width=Math.min(Math.max(box.width,184),window.innerWidth-16);
       const below=window.innerHeight-box.bottom-12,above=box.top-12;
-      const desired=Math.min(288,options.length*40+12);
+      const desired=Math.min(288,options.length*42+14);
       const upward=below<desired&&above>below;
       const height=Math.min(desired,Math.max(80,upward?above:below));
+      const left=box.left+width>window.innerWidth-8?Math.max(8,box.right-width):Math.max(8,box.left);
       const next={top:upward?Math.max(8,box.top-height-6):box.bottom+6,
-        left:Math.max(8,Math.min(box.left,window.innerWidth-width-8)),width,maxHeight:height};
+        left,width,maxHeight:height};
       setPlacement(previous=>Object.keys(next).every(key=>Math.abs(previous[key as keyof typeof next]-next[key as keyof typeof next])<.5)?previous:next);
     };
     position();

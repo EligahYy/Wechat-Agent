@@ -1,6 +1,6 @@
 """Author-indexed browse scopes; membership alone never proves group speech."""
 from ..operations.service import OperationError
-from ..contacts.names import present_source_title
+from ..contacts.names import fallback_group_titles, present_source_title
 
 ORDER='julianday(m.sent_at)'
 
@@ -23,7 +23,14 @@ def timeline_sources(conn,account_id,contact_id,conversation_id=None):
         AND NOT EXISTS(SELECT 1 FROM messages other WHERE other.account_id=v.account_id AND other.conversation_id=v.conversation_id AND other.kind NOT IN ('system','revoke') AND (other.sender_id IS NULL OR (other.sender_id NOT IN (?,?) AND NOT EXISTS(SELECT 1 FROM contacts person WHERE person.account_id=other.account_id AND person.contact_id=other.sender_id AND person.is_self=1))))
         """,(account_id,contact_id,contact_id,account_id,contact_id,account_id)).fetchall()
     sources=sorted((dict(row) for row in [*groups,*private]),key=lambda row:(row['kind'],row['conversation_id']))
-    for source in sources:source['title']=present_source_title(source['title'],source['conversation_id'])
+    missing_groups=[]
+    for source in sources:
+        source['title']=present_source_title(source['title'],source['conversation_id'])
+        if source['kind']=='group' and not source['title']:missing_groups.append(source['conversation_id'])
+    if missing_groups:
+        fb=fallback_group_titles(conn,account_id,missing_groups)
+        for source in sources:
+            if source['kind']=='group' and not source['title'] and source['conversation_id'] in fb:source['title']=fb[source['conversation_id']]
     if conversation_id is not None and conversation_id not in {row['conversation_id'] for row in sources}:raise OperationError('messages_not_found',404)
     return sources
 

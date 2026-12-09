@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from ..source.contracts import ContactKey
-from .names import load_catalog, resolve_name, identity_quality, metadata_status, present_source_title, match_contact_names
+from .names import load_catalog, resolve_name, identity_quality, metadata_status, present_source_title, match_contact_names, fallback_group_titles
 
 
 Role = Literal["merchant", "provider", "platform", "unknown"]
@@ -170,9 +170,17 @@ def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, s
                       JOIN conversations v ON v.account_id=s.account_id AND v.conversation_id=s.conversation_id
                       WHERE s.account_id=? AND s.contact_id=? ORDER BY v.kind,v.conversation_id""",
                     (account_id, row["contact_id"]))]
+        missing_group_ids = []
         for source in sources:
             source['title'] = present_source_title(source['title'], source['conversation_id'])
             source['has_messages'] = bool(source['has_messages'])
+            if source['kind'] == 'group' and not source['title'] and source.get('title_state') != 'unreadable':
+                missing_group_ids.append(source['conversation_id'])
+        if missing_group_ids:
+            fb_titles = fallback_group_titles(conn, account_id, missing_group_ids)
+            for source in sources:
+                if source['kind'] == 'group' and not source['title'] and source['conversation_id'] in fb_titles:
+                    source['title'] = fb_titles[source['conversation_id']]
         summary={'goods':None,'logistics':None,'communication':None,'tags':[]}
         items.append({"key": {"account_id": account_id, "contact_id": row["contact_id"]},
                       **presentation, "business_scope": scope_decisions[row["contact_id"]].model_dump(),
