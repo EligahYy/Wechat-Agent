@@ -18,17 +18,21 @@ function date(value:string,day=false) {
 }
 export function MessageTimeline({contact,revision,visible=true,scrollBookmark=null,day,latestVersion=0,onSourceChange}:{contact:ContactKey;revision:number;visible?:boolean;scrollBookmark?:number|null;day?:string;latestVersion?:number;onSourceChange?:(value:string)=>void}) {
   const [query,setQuery]=useState("");const [source,setSource]=useState("");const [reload,setReload]=useState(0);
+  const contactKey=`${contact.account_id}:${contact.contact_id}`;
   const scopeKey=JSON.stringify([contact.account_id,contact.contact_id,day,query,source,revision,reload]);
-  const [dataState,setDataState]=useState<{scope:string;value:TimelinePage}|null>(null);
-  const data=dataState?.scope===scopeKey?dataState.value:null;
+  const [dataState,setDataState]=useState<{contact:string;scope:string;value:TimelinePage}|null>(null);
+  const isScopeCurrent=dataState?.scope===scopeKey;
+  const data=isScopeCurrent?dataState.value:null;
+  const displayData=dataState?.contact===contactKey?dataState.value:null;
   const cache=useRef(new ReadCache<{page:TimelinePage;top:number}>());
   const setData=(value:TimelinePage,fresh=false)=>{
     const entry={page:value,top:scrollRef.current?.scrollTop||0};
     if(fresh)cache.current.set(scopeKey,entry);else cache.current.update(scopeKey,entry);
-    setDataState({scope:scopeKey,value});
+    setDataState({contact:contactKey,scope:scopeKey,value});
   };const [loading,setLoading]=useState(false);const [loadingMore,setLoadingMore]=useState(false);
   const [resultVersion,setResultVersion]=useState(0);
   const [error,setError]=useState("");const [stale,setStale]=useState(false);const [downloadError,setDownloadError]=useState("");
+  const pending=loading||(!isScopeCurrent&&!error);
   const position=useRef<'start'|'latest'|'speech'|'restore'>('start');
   const scrollRef=useRef<HTMLDivElement>(null),ownScroll=useRef(0);
   const wasVisible=useRef(visible);
@@ -52,7 +56,7 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
       }
       position.current=latestAction?'latest':'restore';restoreTop.current=cached.top;setData(page);setResultVersion(value=>value+1);setLoading(false);setStale(false);setError("");return;
     }
-    setLoading(true);setStale(false);setError("");if(scrollRef.current)scrollRef.current.scrollTop=0;
+    setLoading(true);setStale(false);setError("");
     const timer=setTimeout(()=>{request<TimelinePage>(path(),{signal:controller.signal}).then(result=>{
       if(id===generation.current){position.current=day?(latestVersion?'latest':'start'):'speech';setData(result,true);setResultVersion(version=>version+1);setError("");}
     }).catch(reason=>{if(!controller.signal.aborted&&id===generation.current)setError(messageFor(reason));})
@@ -85,20 +89,21 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
     const returning=visible&&!wasVisible.current;wasVisible.current=visible;
     if(!visible)return;
     if(!data)return;
+    const scroll=scrollRef.current;
+    if(returning&&scroll){scroll.scrollTop=scrollBookmark??ownScroll.current;return;}
+    if(position.current==='restore'&&scroll){scroll.scrollTop=restoreTop.current;return;}
+    if(position.current==='start'&&scroll){scroll.scrollTop=0;return;}
+    if(position.current==='latest'&&scroll){scroll.scrollTop=scroll.scrollHeight;return;}
     const frame=requestAnimationFrame(()=>{
       const node=Array.from(root.current?.querySelectorAll<HTMLElement>('[data-message]')||[]).find(item=>item.dataset.message===data.speech?.current_id);
-      const scroll=scrollRef.current;
-      if(returning&&scroll){scroll.scrollTo({top:scrollBookmark??ownScroll.current,behavior:'instant'});return;}
-      if(position.current==='restore'&&scroll){scroll.scrollTo({top:restoreTop.current,behavior:'instant'});return;}
-      if(position.current==='start'&&scroll){scroll.scrollTo({top:0,behavior:'instant'});return;}
-      if(position.current==='latest'&&scroll){scroll.scrollTo({top:scroll.scrollHeight,behavior:'instant'});return;}
-      if(node&&scroll&&node.getBoundingClientRect().height){
+      const currentScroll=scrollRef.current;
+      if(node&&currentScroll&&node.getBoundingClientRect().height){
         const reduce=document.documentElement.dataset.reduceMotion==='true'||window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        scroll.scrollTo({top:scroll.scrollTop+node.getBoundingClientRect().top-scroll.getBoundingClientRect().top-scroll.clientHeight/2+Math.min(node.offsetHeight,scroll.clientHeight/2)/2,behavior:reduce?'instant':'smooth'});
+        currentScroll.scrollTo({top:currentScroll.scrollTop+node.getBoundingClientRect().top-currentScroll.getBoundingClientRect().top-currentScroll.clientHeight/2+Math.min(node.offsetHeight,currentScroll.clientHeight/2)/2,behavior:reduce?'instant':'smooth'});
       }
     });return()=>cancelAnimationFrame(frame);
   },[data?.speech?.current_id,visible,resultVersion]);
-  useMessageEdges(scrollRef,data?.items,data?.previous_cursor,data?.next_cursor,loading||loadingMore||jumping||stale||!!error||!visible,more,`${day}:${query}:${source}:${revision}:${latestVersion}:${data?.speech?.current_id}`);
+  useMessageEdges(scrollRef,data?.items,data?.previous_cursor,data?.next_cursor,pending||loadingMore||jumping||stale||!!error||!visible,more,`${day}:${query}:${source}:${revision}:${latestVersion}:${data?.speech?.current_id}`);
   const download=async(attachment:TimelineItem["attachments"][number])=>{
     setDownloadError("");
     try {const response=await fetch(`/api/attachments/${encodeURIComponent(attachment.id)}?${new URLSearchParams({account_id:contact.account_id})}`,{credentials:"same-origin"});
@@ -109,32 +114,30 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
   return <section ref={root} className="timeline" aria-label="沟通原文">
     <div className="timeline-tools">
       <FormField label="搜索沟通原文" type="search" placeholder="搜索原文内容" value={query} leading={<Search size={17}/>} onChange={event=>setQuery(event.target.value)} trailing={query?<button type="button" className="icon-button" aria-label="清空原文搜索" onClick={()=>setQuery("")}><X size={15}/></button>:undefined}/>
-      <SelectField label="消息来源" value={source} onValueChange={value=>{setSource(value);onSourceChange?.(value);}} options={[{value:"",label:"全部来源"},...(data?.sources||dataState?.value.sources||[]).map(item=>({value:item.conversation_id,label:item.title|| (item.kind==="group"?"群名称缺失":"私聊")}))]}/>
+      <SelectField label="消息来源" value={source} onValueChange={value=>{setSource(value);onSourceChange?.(value);}} options={[{value:"",label:"全部来源"},...(displayData?.sources||[]).map(item=>({value:item.conversation_id,label:item.title|| (item.kind==="group"?"群名称缺失":"私聊")}))]}/>
     </div>
     <div className="timeline-scroll" ref={scrollRef} onScroll={()=>{if(visible&&scrollRef.current){ownScroll.current=scrollRef.current.scrollTop;if(data)cache.current.update(scopeKey,{page:data,top:ownScroll.current});}}} tabIndex={0} aria-label="消息原文滚动区">
-    <div className="table-meta" aria-live="polite"><span>{data?.total||0} 条原文{loading?" · 更新中":""}</span><span>北京时间 · 不含系统通知</span></div>
-    {!!data?.items.length&&<div className="timeline-day">{date(data.items[0].sent_at,true)}</div>}
+    <div className="table-meta" aria-live="polite"><span>{displayData?.total||0} 条原文{pending?" · 更新中":""}</span><span>北京时间 · 不含系统通知</span></div>
+    {!!displayData?.items.length&&<div className="timeline-day">{date(displayData.items[0].sent_at,true)}</div>}
     <div className="speech-navigation-slot">
       <div className="speech-navigation" aria-busy={jumping} role="group" aria-label="当前联系人发言定位">
-        <span role="status" className="speech-count" title={data?.speech?.total?'当前联系人发言位置':data?.total?'当天仅有会话上下文，无本人发言':'当前范围内无他的发言'} aria-label={loading?'正在读取发言':jumping?'正在定位':data?.speech?.total?`当前联系人发言 ${data.speech.index} / ${data.speech.total}`:'当前范围内无他的发言'}>{loading?'…':`${data?.speech?.index||0} / ${data?.speech?.total||0}`}</span>
-        <button type="button" className="icon-button" aria-label="上一条" title="上一条发言" disabled={loading||loadingMore||jumping||!data?.speech?.previous_id} onClick={()=>void jump(data?.speech?.previous_id)}><ArrowUp size={16}/></button>
-        <button type="button" className="icon-button" aria-label="下一条" title="下一条发言" disabled={loading||loadingMore||jumping||!data?.speech?.next_id} onClick={()=>void jump(data?.speech?.next_id)}><ArrowDown size={16}/></button>
+        <span role="status" className="speech-count" title={displayData?.speech?.total?'当前联系人发言位置':displayData?.total?'当天仅有会话上下文，无本人发言':'当前范围内无他的发言'} aria-label={pending?'正在读取发言':jumping?'正在定位':displayData?.speech?.total?`当前联系人发言 ${displayData.speech.index} / ${displayData.speech.total}`:'当前范围内无他的发言'}>{pending?'…':`${displayData?.speech?.index||0} / ${displayData?.speech?.total||0}`}</span>
+        <button type="button" className="icon-button" aria-label="上一条" title="上一条发言" disabled={pending||loadingMore||jumping||!data?.speech?.previous_id} onClick={()=>void jump(data?.speech?.previous_id)}><ArrowUp size={16}/></button>
+        <button type="button" className="icon-button" aria-label="下一条" title="下一条发言" disabled={pending||loadingMore||jumping||!data?.speech?.next_id} onClick={()=>void jump(data?.speech?.next_id)}><ArrowDown size={16}/></button>
       </div>
     </div>
     {error&&<div className="error-banner" role="alert"><span>{error}</span><button className="text-button" onClick={()=>setReload(value=>value+1)}><RotateCcw size={14}/>{stale?"重新加载原文":"重试"}</button></div>}
     {downloadError&&<p className="error-banner" role="alert">{downloadError}</p>}
-    <div className="timeline-items" aria-busy={loading}>
-      <div key={`${day}:${query}:${source}`} className="timeline-result-enter">
-      {!data&&loading?<p className="muted">正在读取原文…</p>:!data?.items.length&&!error?<div className="empty-state"><FileText size={26}/><strong>{query||source?"没有匹配的原文":day?"当天暂无已同步消息":"尚无可展示的聊天原文"}</strong><span>{day?"可选择其他日期，或回到最新记录":"可先同步此客户，或在设置中导入消息"}</span></div>:data?.items.map((item,index)=><div key={item.message_id}>
-        {(index>0&&date(item.sent_at,true)!==date(data.items[index-1].sent_at,true))&&<div className="timeline-day">{date(item.sent_at,true)}</div>}
-        <article className={`timeline-message ${item.sender.is_self?"is-self":""} ${item.sender.contact_id===contact.contact_id?"is-contact":""} ${item.message_id===data.speech?.current_id?"is-current-speech":""}`} data-message={item.message_id}>
+    <div className="timeline-items" aria-busy={pending}>
+      {displayData?.items.length ? displayData.items.map((item,index)=><div key={item.message_id}>
+        {(index>0&&date(item.sent_at,true)!==date(displayData.items[index-1].sent_at,true))&&<div className="timeline-day">{date(item.sent_at,true)}</div>}
+        <article className={`timeline-message ${item.sender.is_self?"is-self":""} ${item.sender.contact_id===contact.contact_id?"is-contact":""} ${item.message_id===displayData.speech?.current_id?"is-current-speech":""}`} data-message={item.message_id}>
           <div className="timeline-meta"><strong className={item.sender.is_self?"self-speaker":""}>{item.sender.display_name}</strong>{item.sender.role&&<RoleTag role={item.sender.role}/>}<time dateTime={item.sent_at}>{date(item.sent_at)}</time>{item.origin==="import"&&<span>手动导入</span>}</div>
           <p className="original-body">{item.body||`${kinds[item.kind]||"消息"}（暂无文本）`}</p>
           {!!item.attachments.length&&<div className="message-attachments">{item.attachments.map(attachment=><span className="info-chip" key={attachment.id}><FileText size={13}/>{attachment.mime?.startsWith("image/")?"图片":"附件"} · {stateNames[attachment.state]||"状态待核实"}{attachment.downloadable&&<button className="text-button" aria-label="下载附件" onClick={()=>void download(attachment)}><Download size={13}/></button>}</span>)}</div>}
           <span className="source-line">{item.source_title|| (item.source_kind==="group"?"群名称缺失":"私聊")}</span>
         </article>
-      </div>)}
-      </div>
+      </div>) : pending ? <p className="muted">正在读取原文…</p> : !error ? <div className="empty-state"><FileText size={26}/><strong>{query||source?"没有匹配的原文":day?"当天暂无已同步消息":"尚无可展示的聊天原文"}</strong><span>{day?"可选择其他日期，或回到最新记录":"可先同步此客户，或在设置中导入消息"}</span></div> : null}
     </div>
     </div>
   </section>;

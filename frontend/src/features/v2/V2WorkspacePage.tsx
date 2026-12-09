@@ -101,6 +101,7 @@ export function V2WorkspacePage({
 
   const [activeId, setActiveId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"action" | "messages" | "notes">("action");
+  const [messagesMountedFor, setMessagesMountedFor] = useState<string | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
 
@@ -188,6 +189,11 @@ export function V2WorkspacePage({
   }, [items]);
 
   const selected = items.find((item) => item.contact_id === activeId) || null;
+  useEffect(() => {
+    if (inspectorTab === "messages" && selected) {
+      setMessagesMountedFor(selected.contact_id);
+    }
+  }, [inspectorTab, selected?.contact_id]);
 
   useEffect(() => {
     setLogNoteInput("");
@@ -708,7 +714,12 @@ export function V2WorkspacePage({
                         role="tab"
                         aria-selected={active}
                         className={active ? "active" : ""}
-                        onClick={() => setInspectorTab(t.value)}
+                        onClick={() => {
+                          setInspectorTab(t.value);
+                          if (t.value === "messages" && selected) {
+                            setMessagesMountedFor(selected.contact_id);
+                          }
+                        }}
                       >
                         {active && (
                           <motion.span
@@ -934,9 +945,14 @@ export function V2WorkspacePage({
                   </div>
                 )}
 
-                {inspectorTab === "messages" && (
-                  <div className="ag-inspector-messages">
+                {(inspectorTab === "messages" ||
+                  messagesMountedFor === selected.contact_id) && (
+                  <div
+                    className="ag-inspector-messages"
+                    hidden={inspectorTab !== "messages"}
+                  >
                     <MessageBrowser
+                      key={`${account}:${selected.contact_id}`}
                       contact={{
                         account_id: account,
                         contact_id: selected.contact_id,
