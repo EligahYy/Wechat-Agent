@@ -1,4 +1,4 @@
-"""联系人角色自动识别引擎：0-Token 硬规则过滤机器人 + 20 人打包短连接并发 LLM 分类。"""
+"""联系人角色自动识别引擎：0-Token 硬规则/无信号快速跳过 + 20 人打包短连接并发 LLM 分类 + 断点续扫。"""
 from __future__ import annotations
 
 import asyncio
@@ -79,14 +79,34 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _count_remaining(conn: sqlite3.Connection, account_id: str) -> int:
+    row = conn.execute(
+        """
+        SELECT COUNT(*)
+        FROM contacts
+        WHERE account_id = ?
+          AND is_self = 0
+          AND identity_state = 'active'
+          AND role = 'unknown'
+          AND role_locked = 0
+          AND role_classified_at IS NULL
+        """,
+        (account_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
 def _load_candidates(
     conn: sqlite3.Connection,
     account_id: str,
     limit: int,
+    *,
+    rescan: bool = False,
 ) -> list[dict]:
-    """按最近发言时间倒序挑选最多 limit 位未加锁的 unknown 活跃联系人及其紧凑画像。"""
+    """按最近发言时间倒序挑选最多 limit 位未加锁且未扫描的 unknown 联系人及其紧凑画像。"""
+    classified_clause = "" if rescan else "AND c.role_classified_at IS NULL"
     rows = conn.execute(
-        """
+        f"""
         SELECT
             c.contact_id,
             COALESCE(NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name,
@@ -98,6 +118,7 @@ def _load_candidates(
           AND c.identity_state = 'active'
           AND c.role = 'unknown'
           AND c.role_locked = 0
+          {classified_clause}
         """,
         (account_id,),
     ).fetchall()
@@ -114,6 +135,7 @@ def _load_candidates(
         key=lambda r: (
             r["contact_id"] in sender_last,
             sender_last.get(r["contact_id"], ""),
+            r["contact_id"],
         ),
         reverse=True,
     )
@@ -155,12 +177,16 @@ def _load_candidates(
             text = (msg_row[0] or "").strip().replace("\n", " ")
             if text:
                 samples.append(text[:100])
+        has_remark = bool((r["remark"] or "").strip())
+        has_nickname = bool((r["nickname"] or "").strip())
         candidates.append(
             {
                 "contact_id": cid,
                 "display_name": r["display_name"],
                 "groups": rooms_by_contact.get(cid, []),
                 "samples": samples,
+                "_has_remark": has_remark,
+                "_has_nickname": has_nickname,
             }
         )
     return candidates
@@ -174,12 +200,13 @@ async def classify_unknown_contacts_short_conn(
     limit: int = 100,
     batch_size: int = 20,
     auto_exclude_bots: bool = True,
+    rescan: bool = False,
     caller=None,
 ) -> dict:
-    """短连接批量识别未加锁 unknown 联系人角色（硬规则优先 + 20 人打包 3 路并发 LLM）。"""
+    """短连接批量识别未加锁 unknown 联系人角色（硬规则 + 无信号跳过 + 20 人打包 3 路并发 LLM + 断点续扫）。"""
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        candidates = _load_candidates(conn, account_id, max(1, min(limit, 500)))
+        candidates = _load_candidates(conn, account_id, max(1, min(limit, 500)), rescan=rescan)
         if not candidates:
             return {
                 "scanned": 0,
@@ -188,26 +215,40 @@ async def classify_unknown_contacts_short_conn(
                 "auto_excluded": 0,
                 "skipped": 0,
                 "failed_batches": 0,
+                "remaining": _count_remaining(conn, account_id),
             }
 
         rule_hits: list[tuple[str, RuleDecision]] = []
+        no_signal_ids: list[str] = []
         llm_queue: list[dict] = []
         for item in candidates:
             decision = classify_by_rules(item["display_name"], item["samples"])
             if decision is not None:
                 rule_hits.append((item["contact_id"], decision))
+            elif not item["samples"] and not item["_has_remark"] and not item["_has_nickname"] and not item["groups"]:
+                # 既无发言、又无备注、又无群聊名称的静默归档人，0-Token 直接标记已扫描
+                no_signal_ids.append(item["contact_id"])
             else:
-                llm_queue.append(item)
+                llm_queue.append(
+                    {
+                        "contact_id": item["contact_id"],
+                        "display_name": item["display_name"],
+                        "groups": item["groups"],
+                        "samples": item["samples"],
+                    }
+                )
 
         model_cfg = None
         if llm_queue and caller is None:
             from ..v2.summarizer import _load_model_request_config
+
             model_cfg = _load_model_request_config(
                 conn, account_id, credentials or CredentialStore()
             )
 
     # Phase 2: 释放数据库连接后并发执行打包 LLM 分类
     ai_hits: list[tuple[str, str, str, bool]] = []  # (cid, role, reason, exclude_scope)
+    checked_unknown_ids: list[tuple[str, str]] = []  # (cid, reason) 已扫描但置信度不足/仍为 unknown
     failed_batches = 0
     if llm_queue:
         size = max(1, min(batch_size, 30))
@@ -224,6 +265,7 @@ async def classify_unknown_contacts_short_conn(
                         raw = await caller(CLASSIFY_PROMPT, user_payload)
                     else:
                         from ..v2.summarizer import _post_chat_json
+
                         raw = await _post_chat_json(
                             model_cfg, CLASSIFY_PROMPT, user_payload, max_tokens=2048
                         )
@@ -240,7 +282,10 @@ async def classify_unknown_contacts_short_conn(
             if not isinstance(raw_items, list):
                 failed_batches += 1
                 return
+
+            applied_cids: set[str] = set()
             seen_in_batch: set[str] = set()
+            reason_by_cid: dict[str, str] = {}
             for entry in raw_items:
                 if not isinstance(entry, dict):
                     continue
@@ -252,10 +297,17 @@ async def classify_unknown_contacts_short_conn(
                 if not isinstance(cid, str) or cid not in valid_cids or cid in seen_in_batch:
                     continue
                 seen_in_batch.add(cid)
+                reason_by_cid[cid] = reason
                 if conf == "high" and role in AUTO_APPLY_ROLES:
                     ai_hits.append((cid, role, reason, exclude))
+                    applied_cids.add(cid)
                 elif conf == "high" and role == "unknown" and exclude:
                     ai_hits.append((cid, "unknown", reason, True))
+                    applied_cids.add(cid)
+
+            # 本批成功返回但未达到高置信度自动落库的联系人，也标记为已扫描，避免重复死循环扫描
+            for cid in valid_cids - applied_cids:
+                checked_unknown_ids.append((cid, reason_by_cid.get(cid) or "信息不足，待人工确认"))
 
         await asyncio.gather(*(_classify_batch(b) for b in batches))
 
@@ -289,6 +341,16 @@ async def classify_unknown_contacts_short_conn(
                 if ex.rowcount:
                     auto_excluded += 1
 
+        for cid in no_signal_ids:
+            conn.execute(
+                """
+                UPDATE contacts
+                SET role_classified_at = ?, role_reason = '无发言与备注线索'
+                WHERE account_id = ? AND contact_id = ? AND role_locked = 0 AND is_self = 0
+                """,
+                (now, account_id, cid),
+            )
+
         for cid, role, reason, exclude in ai_hits:
             if role in AUTO_APPLY_ROLES:
                 cur = conn.execute(
@@ -302,6 +364,15 @@ async def classify_unknown_contacts_short_conn(
                 )
                 if cur.rowcount:
                     ai_updated += 1
+            else:
+                conn.execute(
+                    """
+                    UPDATE contacts
+                    SET role_classified_at = ?, role_reason = ?
+                    WHERE account_id = ? AND contact_id = ? AND role_locked = 0 AND is_self = 0
+                    """,
+                    (now, reason, account_id, cid),
+                )
             if auto_exclude_bots and exclude:
                 ex = conn.execute(
                     """
@@ -313,7 +384,18 @@ async def classify_unknown_contacts_short_conn(
                 if ex.rowcount:
                     auto_excluded += 1
 
+        for cid, reason in checked_unknown_ids:
+            conn.execute(
+                """
+                UPDATE contacts
+                SET role_classified_at = ?, role_reason = ?
+                WHERE account_id = ? AND contact_id = ? AND role_locked = 0 AND is_self = 0
+                """,
+                (now, reason, account_id, cid),
+            )
+
         conn.commit()
+        remaining = _count_remaining(conn, account_id)
 
     skipped = max(0, len(candidates) - rule_updated - ai_updated)
     return {
@@ -323,4 +405,5 @@ async def classify_unknown_contacts_short_conn(
         "auto_excluded": auto_excluded,
         "skipped": skipped,
         "failed_batches": failed_batches,
+        "remaining": remaining,
     }

@@ -106,3 +106,49 @@ def test_classifier_respects_locks_overrides_and_handles_dirty_llm_output(tmp_pa
     assert overrides["bot-1"] == 0
     assert overrides["bot-manual"] == 1
     conn.close()
+
+
+def test_classifier_scans_all_unknowns_across_multiple_batches_without_looping(tmp_path):
+    db_path = tmp_path / "fullscan.db"
+    conn = open_db(db_path)
+    migrate(conn)
+    conn.execute("INSERT INTO accounts(account_id, display_name) VALUES('acct-1', 'Me')")
+    conn.executemany(
+        "INSERT INTO contacts(account_id, contact_id, nickname, is_self, role) VALUES('acct-1', ?, ?, 0, 'unknown')",
+        [(f"u-{i}", f"路人{i}") for i in range(25)],
+    )
+    conn.commit()
+    conn.close()
+
+    seen_batches = 0
+
+    async def fake_caller(_sys: str, payload: str) -> dict:
+        nonlocal seen_batches
+        import json
+        seen_batches += 1
+        items = json.loads(payload)
+        return {
+            "items": [
+                {
+                    "contact_id": it["contact_id"],
+                    "role": "merchant" if it["contact_id"].endswith("0") else "unknown",
+                    "confidence": "high" if it["contact_id"].endswith("0") else "low",
+                    "reason": "测试",
+                    "exclude_scope": False,
+                }
+                for it in items
+            ]
+        }
+
+    r1 = asyncio.run(classify_unknown_contacts_short_conn(db_path, "acct-1", None, limit=10, caller=fake_caller))
+    assert r1["scanned"] == 10 and r1["remaining"] == 15
+
+    r2 = asyncio.run(classify_unknown_contacts_short_conn(db_path, "acct-1", None, limit=10, caller=fake_caller))
+    assert r2["scanned"] == 10 and r2["remaining"] == 5
+
+    r3 = asyncio.run(classify_unknown_contacts_short_conn(db_path, "acct-1", None, limit=10, caller=fake_caller))
+    assert r3["scanned"] == 5 and r3["remaining"] == 0
+
+    r4 = asyncio.run(classify_unknown_contacts_short_conn(db_path, "acct-1", None, limit=10, caller=fake_caller))
+    assert r4["scanned"] == 0 and r4["remaining"] == 0
+    assert seen_batches == 3

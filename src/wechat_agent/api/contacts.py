@@ -112,6 +112,7 @@ class ClassifyAutoRequest(BaseModel):
     account_id: str = Field(min_length=1, max_length=512)
     limit: StrictInt = Field(default=100, ge=1, le=500)
     auto_exclude_bots: StrictBool = True
+    rescan: StrictBool = False
 
 
 @router.post("/api/contacts/classify-auto")
@@ -132,6 +133,7 @@ async def classify_contacts_auto(request: Request, body: ClassifyAutoRequest):
             creds,
             limit=body.limit,
             auto_exclude_bots=body.auto_exclude_bots,
+            rescan=body.rescan,
         )
     except ModelCallError as exc:
         return JSONResponse(status_code=502, content={"code": exc.code, "message": str(exc)})

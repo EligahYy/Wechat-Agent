@@ -80,6 +80,8 @@ export function ContactsPage({
   const [membership,setMembership]=useState("all");
   const [scopeBusy,setScopeBusy]=useState(false);
   const [classifyBusy,setClassifyBusy]=useState(false);
+  const [classifyProgress,setClassifyProgress]=useState("");
+  const classifyAbort=useRef(false);
   const [data, setData] = useState<ContactPage | null>(null),
     [counts, setCounts] = useState<ContactPage["role_counts"] | null>(null),
     [busy, setBusy] = useState(false),
@@ -325,23 +327,38 @@ export function ContactsPage({
     }catch(reason){setScopeResult(messageFor(reason));}finally{setScopeBusy(false);}
   };
   const runAutoClassify=async()=>{
-    if(classifyBusy||!account)return;
+    if(!account)return;
+    if(classifyBusy){classifyAbort.current=true;return;}
+    classifyAbort.current=false;
     setClassifyBusy(true);
+    setClassifyProgress("准备扫描…");
+    let totalScanned=0,totalRule=0,totalAi=0,totalExcluded=0,totalFailed=0;
     try{
-      const res=await request<{scanned:number;rule_updated:number;ai_updated:number;auto_excluded:number;skipped:number;failed_batches:number}>("/api/contacts/classify-auto",{
-        method:"POST",
-        body:JSON.stringify({account_id:account,limit:100,auto_exclude_bots:true}),
-      });
-      if(res.scanned===0){notify("当前没有待识别的未锁定联系人");}
-      else{
-        const parts=[`规则 ${res.rule_updated} 位`,`AI ${res.ai_updated} 位`];
-        if(res.auto_excluded)parts.push(`自动移出无关/机器人 ${res.auto_excluded} 位`);
-        if(res.failed_batches)parts.push(`${res.failed_batches} 批失败`);
-        notify(`已扫描 ${res.scanned} 位：${parts.join("，")}`);
+      while(!classifyAbort.current){
+        const res=await request<{scanned:number;rule_updated:number;ai_updated:number;auto_excluded:number;skipped:number;failed_batches:number;remaining:number}>("/api/contacts/classify-auto",{
+          method:"POST",
+          body:JSON.stringify({account_id:account,limit:100,auto_exclude_bots:true}),
+        });
+        totalScanned+=res.scanned;
+        totalRule+=res.rule_updated;
+        totalAi+=res.ai_updated;
+        totalExcluded+=res.auto_excluded;
+        totalFailed+=res.failed_batches;
+        setRefresh(value=>value+1);
+        onScopeChanged?.();
+        if(res.scanned===0||res.remaining===0)break;
+        if(res.failed_batches>0&&res.rule_updated===0&&res.ai_updated===0&&res.skipped===0)break;
+        setClassifyProgress(`已扫 ${totalScanned}，剩余 ${res.remaining}（点击停止）`);
       }
-      setRefresh(value=>value+1);
-      onScopeChanged?.();
-    }catch(reason){notify(messageFor(reason));}finally{setClassifyBusy(false);}
+      if(totalScanned===0){notify("全部未锁定联系人已扫描完毕");}
+      else{
+        const parts=[`规则 ${totalRule} 位`,`AI ${totalAi} 位`];
+        if(totalExcluded)parts.push(`自动移出无关/机器人 ${totalExcluded} 位`);
+        if(totalFailed)parts.push(`${totalFailed} 批失败`);
+        notify(`${classifyAbort.current?"已暂停扫描":"全量扫描完成"}，共扫描 ${totalScanned} 位：${parts.join("，")}`);
+      }
+    }catch(reason){notify(messageFor(reason));}
+    finally{setClassifyBusy(false);setClassifyProgress("");}
   };
   const scopeReason=(contact:Contact)=>contact.business_scope.reasons.map(reason=>({manual_include:"已手动加入",manual_exclude:"已手动移出",confirmed_role:"已确认身份",recent_private:"近90天私聊",direct_interaction:"近90天直接互动",group_demand:"群内业务需求",group_discovery_pending:"群需求识别待完成"})[reason]||reason).join(" · ")||"未纳入业务范围";
   return (
@@ -358,7 +375,7 @@ export function ContactsPage({
           ]}
         />
       </div>}
-      {management&&<div className="table-toolbar"><span className="muted">保留全部归档；人工修改身份或移出业务范围均自动锁定，不会被 AI 或同步覆盖。</span><div style={{display:"flex",alignItems:"center",gap:"10px"}}><button type="button" className="button secondary" disabled={!account||classifyBusy} onClick={()=>void runAutoClassify()}><RefreshCw size={14} className={classifyBusy?"spin":undefined}/>{classifyBusy?"AI 识别中…":"AI 自动识别身份"}</button><SelectField label="业务范围筛选" value={membership} onValueChange={value=>{setMembership(value);setPage(1);setSelected(new Map());}} options={[{value:"all",label:"全部归档"},{value:"included",label:"业务范围内"},{value:"excluded",label:"未在业务范围内"}]}/></div></div>}
+      {management&&<div className="table-toolbar"><span className="muted">保留全部归档；人工修改身份或移出业务范围均自动锁定，不会被 AI 或同步覆盖。</span><div style={{display:"flex",alignItems:"center",gap:"10px"}}><button type="button" className="button secondary" disabled={!account} onClick={()=>void runAutoClassify()}><RefreshCw size={14} className={classifyBusy?"spin":undefined}/>{classifyBusy?(classifyProgress||"AI 识别中…"):"AI 自动识别全部"}</button><SelectField label="业务范围筛选" value={membership} onValueChange={value=>{setMembership(value);setPage(1);setSelected(new Map());}} options={[{value:"all",label:"全部归档"},{value:"included",label:"业务范围内"},{value:"excluded",label:"未在业务范围内"}]}/></div></div>}
       {banner}
       {!account ? (
         <div className="panel empty-state">

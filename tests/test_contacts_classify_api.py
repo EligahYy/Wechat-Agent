@@ -21,7 +21,7 @@ def _make_client(tmp_path):
 def test_classify_auto_endpoint_returns_stats(tmp_path, monkeypatch):
     client = _make_client(tmp_path)
 
-    async def fake_classify(db_path, account_id, credentials, *, limit=100, auto_exclude_bots=True):
+    async def fake_classify(db_path, account_id, credentials, *, limit=100, auto_exclude_bots=True, rescan=False):
         assert account_id == "acct-1"
         assert limit == 50
         assert auto_exclude_bots is True
