@@ -17,6 +17,9 @@ export type Contact = {
   metadata_seen_at: string | null;
   role: Role;
   role_version: number;
+  role_source?: "manual" | "ai" | "rule" | "unknown";
+  role_locked?: boolean;
+  role_reason?: string;
   sources: {
     conversation_id: string;
     kind: "private" | "group";
@@ -110,6 +113,12 @@ export type ImportPreview = {
 export type ImportResult = {status:string;preview_id:string;already_committed:boolean;counts:{inserted:number;unchanged:number;rejected:number;total:number};issues:{row:number;code:string}[]};
 
 export type V2Stage = "待破冰" | "需求沟通" | "询价中" | "方案对接" | "备货中" | "暂缓" | "无效";
+export type V2EvidenceSnippet = {
+  message_id: string;
+  sent_at: string;
+  sender_label: string;
+  text: string;
+};
 export type V2MerchantCard = {
   contact_id: string;
   role: Role;
@@ -125,6 +134,7 @@ export type V2MerchantCard = {
   blocker: string;
   summary: string;
   evidence_msg_ids: string[];
+  evidence_snippets?: V2EvidenceSnippet[];
   manual_note: string;
   tracking_numbers: string;
   next_follow_up_at: string | null;

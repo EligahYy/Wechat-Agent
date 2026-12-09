@@ -142,8 +142,8 @@ export function useOperations(account: string | null, onDone: () => void) {
       const result = await request<Operation>("/api/operations", {
         method: "POST",
         body: JSON.stringify({
-          action: action === "refresh_contacts" ? action : "sync_and_organize",
-          ...(action === "relevance" ? {options: {text_strategy: "relevance", relevance_review_refs: reviewRefs ?? []}} : action === "refresh_contacts" ? {} : {options: {text_strategy: "agent"}}),
+          action: action === "refresh_contacts" ? action : "sync",
+          ...(action === "relevance" ? {options: {text_strategy: "relevance", relevance_review_refs: reviewRefs ?? []}} : {}),
           scope: {
             account_id: account,
             ...(contactId ? { contact_id: contactId } : {}),

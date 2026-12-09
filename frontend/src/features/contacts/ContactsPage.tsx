@@ -79,6 +79,7 @@ export function ContactsPage({
   const [scopeResult,setScopeResult]=useState("");
   const [membership,setMembership]=useState("all");
   const [scopeBusy,setScopeBusy]=useState(false);
+  const [classifyBusy,setClassifyBusy]=useState(false);
   const [data, setData] = useState<ContactPage | null>(null),
     [counts, setCounts] = useState<ContactPage["role_counts"] | null>(null),
     [busy, setBusy] = useState(false),
@@ -89,7 +90,7 @@ export function ContactsPage({
     [detailOpen, setDetailOpen] = useState(false);
   const detailTabs=useRef<HTMLDivElement>(null);
   const [messageContact,setMessageContact]=useState<string|null>(null);
-  const [detailView,setDetailView]=useState<"overview"|"messages"|"shipments">("overview");
+  const [detailView,setDetailView]=useState<"overview"|"messages">("overview");
   const detailOperation=detail&&operation?.scope.account_id===detail.key.account_id&&operation.scope.contact_id===detail.key.contact_id?operation:null;
   const detailError=detail&&syncErrorScope?.account_id===detail.key.account_id&&syncErrorScope.contact_id===detail.key.contact_id?syncError:'';
   const [roleAnchor,setRoleAnchor]=useState<HTMLElement|null>(null);
@@ -323,6 +324,25 @@ export function ContactsPage({
       setRefresh(value=>value+1);onScopeChanged?.();
     }catch(reason){setScopeResult(messageFor(reason));}finally{setScopeBusy(false);}
   };
+  const runAutoClassify=async()=>{
+    if(classifyBusy||!account)return;
+    setClassifyBusy(true);
+    try{
+      const res=await request<{scanned:number;rule_updated:number;ai_updated:number;auto_excluded:number;skipped:number;failed_batches:number}>("/api/contacts/classify-auto",{
+        method:"POST",
+        body:JSON.stringify({account_id:account,limit:100,auto_exclude_bots:true}),
+      });
+      if(res.scanned===0){notify("当前没有待识别的未锁定联系人");}
+      else{
+        const parts=[`规则 ${res.rule_updated} 位`,`AI ${res.ai_updated} 位`];
+        if(res.auto_excluded)parts.push(`自动移出无关/机器人 ${res.auto_excluded} 位`);
+        if(res.failed_batches)parts.push(`${res.failed_batches} 批失败`);
+        notify(`已扫描 ${res.scanned} 位：${parts.join("，")}`);
+      }
+      setRefresh(value=>value+1);
+      onScopeChanged?.();
+    }catch(reason){notify(messageFor(reason));}finally{setClassifyBusy(false);}
+  };
   const scopeReason=(contact:Contact)=>contact.business_scope.reasons.map(reason=>({manual_include:"已手动加入",manual_exclude:"已手动移出",confirmed_role:"已确认身份",recent_private:"近90天私聊",direct_interaction:"近90天直接互动",group_demand:"群内业务需求",group_discovery_pending:"群需求识别待完成"})[reason]||reason).join(" · ")||"未纳入业务范围";
   return (
     <>
@@ -338,7 +358,7 @@ export function ContactsPage({
           ]}
         />
       </div>}
-      {management&&<div className="table-toolbar"><span className="muted">保留全部归档；人工移出优先，不会随同步自动恢复。</span><SelectField label="业务范围筛选" value={membership} onValueChange={value=>{setMembership(value);setPage(1);setSelected(new Map());}} options={[{value:"all",label:"全部归档"},{value:"included",label:"业务范围内"},{value:"excluded",label:"未在业务范围内"}]}/></div>}
+      {management&&<div className="table-toolbar"><span className="muted">保留全部归档；人工修改身份或移出业务范围均自动锁定，不会被 AI 或同步覆盖。</span><div style={{display:"flex",alignItems:"center",gap:"10px"}}><button type="button" className="button secondary" disabled={!account||classifyBusy} onClick={()=>void runAutoClassify()}><RefreshCw size={14} className={classifyBusy?"spin":undefined}/>{classifyBusy?"AI 识别中…":"AI 自动识别身份"}</button><SelectField label="业务范围筛选" value={membership} onValueChange={value=>{setMembership(value);setPage(1);setSelected(new Map());}} options={[{value:"all",label:"全部归档"},{value:"included",label:"业务范围内"},{value:"excluded",label:"未在业务范围内"}]}/></div></div>}
       {banner}
       {!account ? (
         <div className="panel empty-state">
@@ -579,7 +599,9 @@ export function ContactsPage({
                       {view === "all" ? (
                         <>
                           <td>
-                            <RoleTag role={contact.role} /><span className="source-line">{scopeReason(contact)}</span>
+                            <RoleTag role={contact.role} />
+                            {(contact.role_source==="ai"||contact.role_source==="rule")&&<span className="source-line">{contact.role_source==="rule"?"规则识别":"AI 识别"}{contact.role_reason?` · ${contact.role_reason}`:""}</span>}
+                            <span className="source-line">{scopeReason(contact)}</span>
                           </td>
                           <td>
                             {contact.sources.length ? (
@@ -774,7 +796,7 @@ export function ContactsPage({
       >
         {detail && (
           <>
-            <div className="detail-tabs" ref={detailTabs}><SegmentedControl label="客户资料视图" value={detailView} onChange={value=>{setDetailView(value as "overview"|"messages"|"shipments");if(value==="messages")setMessageContact(detail.key.contact_id);}} options={[{value:"overview",label:"资料概览"},...(detail.role==="merchant"?[{value:"shipments",label:"备货记录"}]:[]),{value:"messages",label:"沟通原文"}]}/></div>
+            <div className="detail-tabs" ref={detailTabs}><SegmentedControl label="客户资料视图" value={detailView} onChange={value=>{setDetailView(value as "overview"|"messages");if(value==="messages")setMessageContact(detail.key.contact_id);}} options={[{value:"overview",label:"资料概览"},{value:"messages",label:"沟通原文"}]}/></div>
             {(detailView==="messages"||messageContact===detail.key.contact_id)&&<div hidden={detailView!=="messages"}><MessageBrowser key={`${detail.key.account_id}:${detail.key.contact_id}`} contact={detail.key} revision={revision} visible={detailView==="messages"}/></div>}<div className="detail-overview-pane page-enter" hidden={detailView==="messages"}>{detail.role==="merchant"?<div className="detail-unavailable"><FileText size={28}/><strong>请前往工作台查看</strong><span>商家促单档案已迁移至主工作台</span></div>:<div className="detail-unavailable"><FileText size={28}/><strong>仅保留沟通资料</strong><span>此身份不参与商家档案整理</span></div>}</div>
           </>
         )}

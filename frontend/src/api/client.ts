@@ -3,8 +3,9 @@ export class ApiError extends Error {
     public code: string,
     public status: number,
     public details: Record<string, any> = {},
+    public serverMessage = "",
   ) {
-    super(code);
+    super(serverMessage || code);
   }
 }
 export async function request<T>(
@@ -32,6 +33,11 @@ export async function request<T>(
       data.code || "request_failed",
       response.status,
       data.details || {},
+      typeof data.message === "string"
+        ? data.message
+        : typeof data.detail === "string"
+          ? data.detail
+          : "",
     );
   return data as T;
 }
@@ -42,6 +48,15 @@ export const messageFor = (error: unknown) =>
         message_cursor_invalid: "分页信息已失效，请重新加载",
         messages_not_found: "该联系人的原文不可用",
         archive_not_found: "当前账号下没有这份归档",
+        contact_not_found: "该联系人不存在或已被删除",
+        invalid_follow_up_date: "下次跟进日期格式应为 YYYY-MM-DD",
+        model_not_configured: "请先前往设置页配置模型服务",
+        model_connect_timeout: "连接模型服务超时，请检查网络或接口地址",
+        model_timeout: "模型响应超时，请稍后重试",
+        model_unreachable: "无法连接模型服务，请检查接口地址与网络",
+        model_http_error: error.serverMessage || "模型服务返回异常，请检查模型配置",
+        model_response_invalid: "模型返回格式异常，请稍后重试",
+        output_invalid: "模型未返回有效的结构化结果，请重试",
         model_version_conflict: "模型配置已变化，请关闭后重新打开以加载最新版本",
         model_new_key_required: "首次配置或更换服务地址时需要填写新密钥",
         credential_unavailable: "无法访问本机 Keychain，请检查钥匙串权限",
@@ -69,5 +84,5 @@ export const messageFor = (error: unknown) =>
         account_scope_forbidden: "当前工作账号不匹配",
         operation_already_active: "这个范围已有任务正在进行",
         database_unavailable: "本地数据库不可用",
-      }[error.code] || "操作未完成，请重试"
+      }[error.code] || error.serverMessage || "操作未完成，请重试"
     : "连接失败，请确认本地服务已启动";

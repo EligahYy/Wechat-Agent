@@ -104,56 +104,65 @@ def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, s
     counts = {name: 0 for name in ROLES}
     for row in conn.execute(f"SELECT c.role,COUNT(*) FROM contacts c WHERE {base_where} GROUP BY c.role", base_params):
         counts[row[0]] = row[1]
-    # Preserve each matching person's latest authored/related message, while
-    # avoiding full-account window sorts for a narrow search.
-    message_scope = """AND (sender_id IN (SELECT contact_id FROM eligible) OR conversation_id IN (
-        SELECT s.conversation_id FROM members s JOIN eligible c
-        ON c.account_id=s.account_id AND c.contact_id=s.contact_id))""" if q.strip() else ""
+    from .activity import instant
     offset = (page - 1) * page_size
-    # Filter the ordered candidates before selecting the page. Only the visible
-    # rows need full profiles, human-readable summaries and operation details.
-    limit = 'LIMIT ? OFFSET ?' if profile_status == 'all' else ''
-    paging = [page_size, offset] if limit else []
-    rows = conn.execute(f"""WITH eligible AS (SELECT c.* FROM contacts c WHERE {where}),
-        latest AS (SELECT conversation_id,sender_id,sent_at,message_id,
-            ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY julianday(sent_at) DESC,message_id DESC) AS conversation_position,
-            ROW_NUMBER() OVER (PARTITION BY sender_id ORDER BY julianday(sent_at) DESC,message_id DESC) AS sender_position
-            FROM messages WHERE account_id=? {message_scope}),
-        related AS (
-            SELECT c.contact_id,m.sent_at,m.message_id FROM eligible c JOIN latest m
-                ON m.sender_id=c.contact_id AND m.sender_position=1
-            UNION ALL
-            SELECT c.contact_id,m.sent_at,m.message_id FROM eligible c JOIN members s
-                ON s.account_id=c.account_id AND s.contact_id=c.contact_id
-                JOIN conversations v ON v.account_id=s.account_id AND v.conversation_id=s.conversation_id AND v.kind='private'
-                JOIN latest m ON m.conversation_id=s.conversation_id AND m.conversation_position=1),
-        recent AS (SELECT contact_id,sent_at,ROW_NUMBER() OVER (
-            PARTITION BY contact_id ORDER BY julianday(sent_at) DESC,message_id DESC) AS position FROM related)
-        SELECT c.*,r.sent_at AS last_message_at,
-            pv.created_at AS profile_updated_at, pv.complete AS profile_complete,
-            pv.pending AS profile_pending, ps.manifest_json AS profile_manifest,
-            COALESCE(ph.manual_version,0) AS profile_manual_version,
-            (EXISTS(SELECT 1 FROM json_each(pm.value_json,'$.fields'))
-                OR EXISTS(SELECT 1 FROM json_each(pm.value_json,'$.notes'))
-                OR EXISTS(SELECT 1 FROM shipments b WHERE b.account_id=c.account_id AND b.contact_id=c.contact_id
-                AND b.numbers_origin='manual' AND json_array_length(b.numbers_json)>0)) AS profile_has_manual,
-            COALESCE(json_extract(pm.value_json,'$.fields."communication.last_business_at"'),json_extract(pv.result_json,'$.communication.last_business_at')) AS business_at
-        FROM eligible c LEFT JOIN profile_heads ph ON ph.account_id=c.account_id AND ph.contact_id=c.contact_id
-        LEFT JOIN profile_versions pv ON pv.account_id=c.account_id AND pv.contact_id=c.contact_id AND pv.version=ph.version
-        LEFT JOIN snapshots ps ON ps.account_id=pv.account_id AND ps.snapshot_id=pv.snapshot_id
-        LEFT JOIN profile_manual pm ON pm.account_id=c.account_id AND pm.contact_id=c.contact_id
-        LEFT JOIN recent r
-            ON r.contact_id=c.contact_id AND r.position=1
-        ORDER BY julianday(COALESCE(business_at,r.sent_at)) DESC,
-            COALESCE(NULLIF(trim(c.remark),''),NULLIF(trim(c.nickname),''),'') COLLATE NOCASE,c.contact_id
-        {limit}""", [*params, account_id, *paging]).fetchall()
-    results = [(row, None) for row in rows]
+    eligible_rows = conn.execute(f"SELECT c.* FROM contacts c WHERE {where}", params).fetchall()
+    eligible_ids = {row["contact_id"] for row in eligible_rows}
+    last_msg_by_contact: dict[str, tuple[float, str]] = {}
+
+    def _update_last(cid: str, ts: str | None) -> None:
+        if not ts or cid not in eligible_ids:
+            return
+        dt = instant(ts)
+        epoch = dt.timestamp() if dt is not None else 0.0
+        cur = last_msg_by_contact.get(cid)
+        if cur is None or epoch > cur[0] or (epoch == cur[0] and ts > cur[1]):
+            last_msg_by_contact[cid] = (epoch, ts)
+
+    if eligible_ids:
+        # 走覆盖索引 messages_sender(account_id, sender_id, sent_at) 一次性取每位发言人最新时间
+        for cid, ts in conn.execute(
+            "SELECT sender_id, MAX(sent_at) FROM messages WHERE account_id=? AND sender_id IS NOT NULL GROUP BY sender_id",
+            (account_id,),
+        ):
+            _update_last(cid, ts)
+        # 私聊会话走覆盖索引 messages_chronology(account_id, conversation_id, sent_at, message_id) 单点 seek
+        for cid, conv_id in conn.execute(
+            """SELECT s.contact_id, s.conversation_id
+               FROM members s
+               JOIN conversations v
+                 ON v.account_id=s.account_id AND v.conversation_id=s.conversation_id AND v.kind='private'
+               WHERE s.account_id=?""",
+            (account_id,),
+        ):
+            if cid not in eligible_ids:
+                continue
+            row_ts = conn.execute(
+                "SELECT MAX(sent_at) FROM messages WHERE account_id=? AND conversation_id=?",
+                (account_id, conv_id),
+            ).fetchone()
+            if row_ts and row_ts[0]:
+                _update_last(cid, row_ts[0])
+
+    # 保持与原排序一致：last_message_at DESC NULLS LAST, 备注/昵称不区分大小写 ASC, contact_id ASC
+    eligible_rows.sort(
+        key=lambda r: (
+            ((r["remark"] or "").strip() or (r["nickname"] or "").strip()).lower(),
+            r["contact_id"],
+        )
+    )
+    with_ts = [r for r in eligible_rows if r["contact_id"] in last_msg_by_contact]
+    no_ts = [r for r in eligible_rows if r["contact_id"] not in last_msg_by_contact]
+    with_ts.sort(key=lambda r: last_msg_by_contact[r["contact_id"]], reverse=True)
+    ordered = with_ts + no_ts
+
+    results = [(row, None, last_msg_by_contact.get(row["contact_id"], (0.0, None))[1]) for row in ordered]
     if profile_status != 'all':
-        results = [(row, status) for row, status in results if status == profile_status]
+        results = [entry for entry in results if entry[1] == profile_status]
         total = len(results)
-        results = results[offset:offset + page_size]
+    results = results[offset:offset + page_size]
     items = []
-    for row, status in results:
+    for row, status, last_message_at in results:
         presentation = resolve_name(row, catalog[row['contact_id']])
         sources = [dict(source) for source in conn.execute("""SELECT v.conversation_id,v.kind,v.title,v.provenance,v.title_state,
                       EXISTS(SELECT 1 FROM messages m WHERE m.account_id=v.account_id
@@ -167,8 +176,10 @@ def list_contacts(conn, account_id, *, q="", role="all", page=1, page_size=20, s
         summary={'goods':None,'logistics':None,'communication':None,'tags':[]}
         items.append({"key": {"account_id": account_id, "contact_id": row["contact_id"]},
                       **presentation, "business_scope": scope_decisions[row["contact_id"]].model_dump(),
-                      "role": row["role"], "role_version": row["role_version"], "sources": sources,
-                      "last_message_at": row["last_message_at"], "last_business_at": row["business_at"], "profile_summary":summary,
+                      "role": row["role"], "role_version": row["role_version"],
+                      "role_source": row["role_source"], "role_locked": bool(row["role_locked"]),
+                      "role_reason": row["role_reason"] or "", "sources": sources,
+                      "last_message_at": last_message_at, "last_business_at": None, "profile_summary":summary,
                       "profile_status": status,
                       "organization_attempt": None,
                       "profile_updated_at": None, "source_gaps": _source_gaps(conn, account_id, row["contact_id"])})
@@ -210,9 +221,14 @@ def set_roles(conn, keys: list[ContactKey], role: str, expected_versions: dict[s
             changed = row[0] != role
             cancelled_items = cancelled_operations = 0
             if changed:
-                conn.execute("""UPDATE contacts SET role=?,role_version=role_version+1
+                conn.execute("""UPDATE contacts SET role=?,role_version=role_version+1,
+                                role_locked=1,role_source='manual',role_reason=''
                                 WHERE account_id=? AND contact_id=? AND role_version=?""",
                              (role, key.account_id, key.contact_id, expected))
+            else:
+                conn.execute("""UPDATE contacts SET role_locked=1,role_source='manual',role_reason=''
+                                WHERE account_id=? AND contact_id=?""",
+                             (key.account_id, key.contact_id))
                 if role != "merchant":
                     cancelled_items = conn.execute("""UPDATE operation_items SET state='stopped',generation=generation+1,
                         error_code='contact_not_merchant' WHERE account_id=? AND contact_id=? AND state='queued'

@@ -27,7 +27,7 @@
 - **P4**：已排期到未来某天（`X天后跟进`，自动延后出今日紧急队列），或超过 30 天未互动的沉睡会话
 - **P5 / P6**：`暂缓` 与 `无效` 永远垫底
 
-## 3. 商家卡片与跟进记录模型（Schema 27）
+## 3. 商家卡片与跟进记录模型（Schema 28）
 
 - `merchant_cards`：保存 `stage`、`stage_locked`（人工改阶段自动加锁，AI 刷新绝不覆盖）、`goods_summary`、`route_quote`、`blocker`、`summary`、`suggested_role`、`role_reason`、`manual_note`、`tracking_numbers`，以及跟进状态字段 `next_follow_up_at`（下次跟进日期）、`next_action`（下一步动作）、`last_followed_at`（最近人工跟进时间）。
 - `follow_up_logs`：记录每一次**跟进打卡**（`check_in`）和**阶段变更**（`stage_change`），包含变更前后阶段、跟进结论、下次排期与时间戳。

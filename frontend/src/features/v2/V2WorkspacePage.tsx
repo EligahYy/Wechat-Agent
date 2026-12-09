@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowRight,
@@ -124,48 +124,74 @@ export function V2WorkspacePage({
     const id = ++seq.current;
     const controller = new AbortController();
     setBusy(true);
-    const timer = setTimeout(
-      () => {
-        const params = new URLSearchParams({
-          account_id: account,
-          stage,
-          q: query,
-        });
-        request<V2MerchantList>(`/api/v2/merchants?${params}`, {
-          signal: controller.signal,
-        })
-          .then((result) => {
-            if (id !== seq.current) return;
-            setData(result);
-            setError("");
-            setActiveId((prev) => {
-              if (prev && result.items.some((item) => item.contact_id === prev)) {
-                return prev;
-              }
-              return result.items[0]?.contact_id ?? null;
-            });
-          })
-          .catch((reason) => {
-            if (!controller.signal.aborted && id === seq.current) {
-              setError(messageFor(reason));
-            }
-          })
-          .finally(() => {
-            if (!controller.signal.aborted && id === seq.current) {
-              setBusy(false);
-            }
-          });
-      },
-      query ? 140 : 0,
-    );
+    const params = new URLSearchParams({
+      account_id: account,
+      stage: "everything",
+    });
+    request<V2MerchantList>(`/api/v2/merchants?${params}`, {
+      signal: controller.signal,
+    })
+      .then((result) => {
+        if (id !== seq.current) return;
+        setData(result);
+        setError("");
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted && id === seq.current) {
+          setError(messageFor(reason));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && id === seq.current) {
+          setBusy(false);
+        }
+      });
     return () => {
-      clearTimeout(timer);
       controller.abort();
     };
-  }, [account, stage, query, revision, reload]);
+  }, [account, revision, reload]);
 
-  const items = data?.items || [];
+  const items = useMemo(() => {
+    const allItems = data?.items || [];
+    const needle = query.trim().toLowerCase();
+    return allItems.filter((item) => {
+      if (stage === "due") {
+        if (item.stage === "暂缓" || item.stage === "无效" || item.follow_up_priority !== 0) {
+          return false;
+        }
+      } else if (stage === "all") {
+        if ((item.stage === "暂缓" || item.stage === "无效") && !needle) {
+          return false;
+        }
+      } else if (item.stage !== stage) {
+        return false;
+      }
+      if (needle) {
+        return (
+          (item.display_name || "").toLowerCase().includes(needle) ||
+          (item.goods_summary || "").toLowerCase().includes(needle) ||
+          (item.blocker || "").toLowerCase().includes(needle) ||
+          (item.next_action || "").toLowerCase().includes(needle)
+        );
+      }
+      return true;
+    });
+  }, [data, stage, query]);
+
+  useEffect(() => {
+    setActiveId((prev) => {
+      if (prev && items.some((item) => item.contact_id === prev)) {
+        return prev;
+      }
+      return items[0]?.contact_id ?? null;
+    });
+  }, [items]);
+
   const selected = items.find((item) => item.contact_id === activeId) || null;
+
+  useEffect(() => {
+    setLogNoteInput("");
+  }, [selected?.contact_id]);
 
   useEffect(() => {
     if (!selected) return;
@@ -173,7 +199,6 @@ export function V2WorkspacePage({
     setTrackingInput(selected.tracking_numbers || "");
     setNextDateInput(selected.next_follow_up_at || "");
     setNextActionInput(selected.next_action || "");
-    setLogNoteInput("");
   }, [
     selected?.contact_id,
     selected?.next_follow_up_at,
@@ -210,7 +235,7 @@ export function V2WorkspacePage({
         }
       });
     return () => controller.abort();
-  }, [account, selected?.contact_id, logsReload, reload]);
+  }, [account, selected?.contact_id, logsReload]);
 
   const copyText = async (text: string, tip: string) => {
     try {
@@ -442,6 +467,8 @@ export function V2WorkspacePage({
               <button
                 key={opt.value}
                 type="button"
+                role="tab"
+                aria-selected={active}
                 className={`ag-stage-tab${active ? " active" : ""}${opt.value === "due" && opt.count > 0 ? " has-due" : ""}`}
                 onClick={() => setStage(opt.value)}
               >
@@ -506,7 +533,7 @@ export function V2WorkspacePage({
             <div className="ag-empty">
               <FileText size={22} />
               <strong>暂无符合条件的商家</strong>
-              <p>可切换顶部漏斗阶段，或点击右上角“同步并整理”拉取最新微信消息。</p>
+              <p>可切换顶部漏斗阶段，或点击右上角“同步微信消息”拉取最新微信消息。</p>
             </div>
           ) : (
             <div className="ag-queue-list">
@@ -634,7 +661,7 @@ export function V2WorkspacePage({
                       }
                     >
                       <Copy size={14} />
-                      复制微信号
+                      复制微信名
                     </button>
                     <button
                       type="button"
@@ -678,6 +705,8 @@ export function V2WorkspacePage({
                       <button
                         key={t.value}
                         type="button"
+                        role="tab"
+                        aria-selected={active}
                         className={active ? "active" : ""}
                         onClick={() => setInspectorTab(t.value)}
                       >
@@ -750,6 +779,24 @@ export function V2WorkspacePage({
                         <p>{selected.summary || "暂未生成摘要，点击右上角 AI 刷新"}</p>
                       </div>
                     </div>
+
+                    {selected.evidence_snippets && selected.evidence_snippets.length > 0 && (
+                      <div className="ag-evidence-card">
+                        <div className="ag-evidence-head">
+                          <FileText size={13} />
+                          <strong>AI 判断依据（原话溯源）</strong>
+                        </div>
+                        <ul className="ag-evidence-list">
+                          {selected.evidence_snippets.map((ev) => (
+                            <li key={ev.message_id} className="ag-evidence-item">
+                              <span className="ag-evidence-who">{ev.sender_label}</span>
+                              <span className="ag-evidence-text">{ev.text}</span>
+                              <time className="ag-evidence-time">{formatShortTime(ev.sent_at)}</time>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
 
                     {/* 跟进打卡与排期工作区 */}
                     <div className="ag-followup-studio">
@@ -854,7 +901,9 @@ export function V2WorkspacePage({
                                 >
                                   {log.action_type === "stage_change"
                                     ? "阶段变更"
-                                    : "跟进打卡"}
+                                    : log.action_type === "note"
+                                      ? "人工备注"
+                                      : "跟进打卡"}
                                 </span>
                                 {log.stage_before &&
                                   log.stage_after &&

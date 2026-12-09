@@ -1313,3 +1313,68 @@ body,
   font-size: 13px;
   color: var(--ag-ink);
 }
+
+
+/* AI 判断依据原话溯源条 */
+.ag-evidence-card {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 14px;
+  background: var(--surface-subtle, rgba(15, 23, 42, 0.02));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ag-evidence-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ag-evidence-head strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ag-evidence-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ag-evidence-item {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.ag-evidence-who {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.ag-evidence-text {
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.ag-evidence-time {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}

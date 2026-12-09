@@ -105,3 +105,33 @@ def update_scope(request: Request, batch: ScopeBatch):
         return JSONResponse(status_code=409, content={"code":"scope_version_conflict",
             "message":"业务范围修改存在冲突，请核对结果", "details":result.model_dump(mode="json")})
     return result
+
+
+class ClassifyAutoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    limit: StrictInt = Field(default=100, ge=1, le=500)
+    auto_exclude_bots: StrictBool = True
+
+
+@router.post("/api/contacts/classify-auto")
+async def classify_contacts_auto(request: Request, body: ClassifyAutoRequest):
+    from ..contacts.classifier import classify_unknown_contacts_short_conn
+    from ..model.contracts import ModelCallError
+    from ..model.credentials import CredentialStore
+
+    db_path = request.app.state.database_path
+    with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(request, conn, body.account_id)
+    creds = getattr(request.app.state.services, "credentials", None) or CredentialStore()
+    try:
+        return await classify_unknown_contacts_short_conn(
+            db_path,
+            body.account_id,
+            creds,
+            limit=body.limit,
+            auto_exclude_bots=body.auto_exclude_bots,
+        )
+    except ModelCallError as exc:
+        return JSONResponse(status_code=502, content={"code": exc.code, "message": str(exc)})

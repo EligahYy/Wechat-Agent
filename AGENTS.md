@@ -6,7 +6,7 @@
 
 - **当前产品核心**：围绕跨境电商欧区半托管头程备货的**转化漏斗（7 阶段）、今日必跟队列、核心卡点摘要与闭环跟进状态管理（排期 + 打卡 + 时间轴）**，追求“单机轻量、跑得通、每天用得上”。
 - **架构边界**：
-  - 核心业务能力统一在 `src/wechat_agent/v2/` 与 `src/wechat_agent/api/v2_workspace.py` 演进，采用“1 商家 = 1 行 `merchant_cards` + 1 次 LLM 调用 + `follow_up_logs` 跟进流水”的极简架构（Schema 27）。
+  - 核心业务能力统一在 `src/wechat_agent/v2/` 与 `src/wechat_agent/api/v2_workspace.py` 演进，采用“1 商家 = 1 行 `merchant_cards` + 1 次 LLM 调用 + `follow_up_logs` 跟进流水”的极简架构（Schema 28）。
   - `source/`（微信拉取与导入）、`model/`（配置与 Keychain 凭证）、`messages/`（原文查阅）、`contacts/`（联系人范围与身份）为稳定底座，继续复用。
   - 旧版 v1 的 `analysis/`、`profiles/`、`context/`、`discovery/`、话术生成模块与前端旧档案组件已彻底清理，不再引入重型快照或复杂多轮 Agent 状态机。
 

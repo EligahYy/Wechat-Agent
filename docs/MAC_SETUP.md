@@ -11,7 +11,7 @@ git status --short --branch
 git switch main && git pull --ff-only origin main
 ```
 
-已有安装可沿用来源服务和配置，直接执行下方构建与启动步骤。应用启动时会自动将本地 SQLite 数据库升级至 **Schema 27**（保留全部历史原文、人工备注与单号，自动补齐 `merchant_cards` 跟进排期字段与 `follow_up_logs` 流水表）。
+已有安装可沿用来源服务和配置，直接执行下方构建与启动步骤。应用启动时会自动将本地 SQLite 数据库升级至 **Schema 28**（保留全部历史原文、人工备注与单号，自动补齐 `merchant_cards` 跟进排期字段与 `follow_up_logs` 流水表）。
 
 ## 首次安装
 
@@ -67,7 +67,7 @@ curl -fsS http://127.0.0.1:9100/api/v1/health
   --host 127.0.0.1 --port 8766
 ```
 
-浏览器打开 <http://127.0.0.1:8766>。在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，确认返回 `status=ok` 且 `schema_version=27`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`（若设置了 `WECHAT_AGENT_DATA_DIR` 则使用指定目录）。
+浏览器打开 <http://127.0.0.1:8766>。在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，确认返回 `status=ok` 且 `schema_version=28`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`（若设置了 `WECHAT_AGENT_DATA_DIR` 则使用指定目录）。
 
 ## 配置模型与日常验证
 

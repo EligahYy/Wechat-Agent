@@ -253,7 +253,7 @@ async def run_next(conn, services, *, account_id=None, on_claim=None):
             if not _fail_source(conn, operation, owner, code, result.gaps):
                 _stop(conn, operation, owner)
         else:
-            targets = _complete_source(conn, operation, owner, result, ready=True)
+            targets = _complete_source(conn, operation, owner, result, ready=runtime is not None, error_code=runtime_error)
             if targets is False:
                 _stop(conn, operation, owner)
     except asyncio.CancelledError:

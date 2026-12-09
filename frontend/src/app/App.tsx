@@ -332,14 +332,14 @@ export function App() {
                       ? job?.state === "stop_requested"
                         ? "正在停止"
                         : "停止本次"
-                      : "同步并整理"}
+                      : "同步微信消息"}
                 </button>
                 <button
                   className="button secondary"
                   disabled={!settings.account_id}
                   onClick={() => void showRecords()}
                 >
-                  整理记录
+                  同步记录
                 </button>
               </div>
             )}
