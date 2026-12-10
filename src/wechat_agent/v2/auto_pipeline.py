@@ -24,6 +24,7 @@ from ..source.adapter import SourceError
 from ..source.contracts import ContactKey
 from ..storage.db import open_existing_db
 from .auto_patrol import admit_private_contacts, run_preshipment_patrol, seed_new_merchant_icebreaks
+from .company_links import load_company_link_maps
 from .context_loader import batch_merchant_signals
 from .shipment_scanner import backfill_merchant_shipments
 from .summarizer import CURRENT_ANALYSIS_VERSION, refresh_merchant_card_short_conn
@@ -55,11 +56,13 @@ def find_dirty_merchants(conn: sqlite3.Connection, account_id: str) -> list[str]
     if not rows:
         return []
 
+    member_to_primary, _ = load_company_link_maps(conn, account_id)
     decisions = scope_decisions(conn, account_id, contact_ids={r["contact_id"] for r in rows})
     included = [
         r
         for r in rows
-        if decisions[r["contact_id"]].included
+        if r["contact_id"] not in member_to_primary
+        and decisions[r["contact_id"]].included
         and r["stage"] not in {"暂缓", "无效"}
     ]
     if not included:

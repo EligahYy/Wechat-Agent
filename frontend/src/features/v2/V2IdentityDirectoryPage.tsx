@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import {
   ArrowUpRight,
+  Building2,
   Check,
   Copy,
   Lock,
+  Pencil,
   RefreshCw,
   Search,
   Users,
@@ -66,6 +68,10 @@ export function V2IdentityDirectoryPage({
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [updatingKey, setUpdatingKey] = useState<string | null>(null);
   const [renderLimit, setRenderLimit] = useState(120);
+  const [remarkOpen, setRemarkOpen] = useState(false);
+  const [customRemarkInput, setCustomRemarkInput] = useState("");
+  const [contactNoteInput, setContactNoteInput] = useState("");
+  const [savingRemark, setSavingRemark] = useState(false);
 
   const seq = useRef(0);
 
@@ -111,6 +117,8 @@ export function V2IdentityDirectoryPage({
       if (needle) {
         return (
           (item.display_name || "").toLowerCase().includes(needle) ||
+          (item.copy_name || "").toLowerCase().includes(needle) ||
+          (item.contact_note || "").toLowerCase().includes(needle) ||
           (item.preview_snippet || "").toLowerCase().includes(needle) ||
           (item.role_reason || "").toLowerCase().includes(needle) ||
           (item.suggested_reason || "").toLowerCase().includes(needle)
@@ -137,6 +145,61 @@ export function V2IdentityDirectoryPage({
   }, [filteredItems]);
 
   const selected = filteredItems.find((x) => x.contact_id === activeId) || null;
+
+  useEffect(() => {
+    setRemarkOpen(false);
+  }, [selected?.contact_id]);
+
+  const openDirRemark = () => {
+    if (!selected) return;
+    setCustomRemarkInput(selected.custom_remark || "");
+    setContactNoteInput(selected.contact_note || "");
+    setRemarkOpen((v) => !v);
+  };
+
+  const saveDirRemark = async () => {
+    if (!account || !selected || savingRemark) return;
+    setSavingRemark(true);
+    try {
+      const res = await request<{
+        contact_id: string;
+        display_name: string;
+        custom_remark: string;
+        copy_name: string;
+        contact_note: string;
+      }>(`/api/v2/contacts/${encodeURIComponent(selected.contact_id)}/remark`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          account_id: account,
+          custom_remark: customRemarkInput,
+          contact_note: contactNoteInput,
+        }),
+      });
+      setData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          items: prev.items.map((it) =>
+            it.contact_id === res.contact_id
+              ? {
+                  ...it,
+                  display_name: res.display_name,
+                  custom_remark: res.custom_remark,
+                  contact_note: res.contact_note,
+                }
+              : it,
+          ),
+        };
+      });
+      onRoleChanged();
+      setRemarkOpen(false);
+      notify("已保存联系人备注");
+    } catch (reason) {
+      notify(messageFor(reason));
+    } finally {
+      setSavingRemark(false);
+    }
+  };
 
   const recomputeCounts = (items: V2ContactDirectoryItem[]) => {
     const counts = {
@@ -423,7 +486,12 @@ export function V2IdentityDirectoryPage({
                       {!item.role_locked && item.role_source === "rule" && (
                         <span className="ag-dir-source">规则初筛</span>
                       )}
-                      {item.stage && (
+                      {item.primary_display_name && (
+                        <span className="ag-mini-stage" title="已归并到同公司主联系人名下">
+                          同公司：{item.primary_display_name}
+                        </span>
+                      )}
+                      {item.stage && !item.primary_display_name && (
                         <span className="ag-mini-stage">{formatStageLabel(item.stage)}</span>
                       )}
                       {item.is_suspected && (
@@ -503,10 +571,28 @@ export function V2IdentityDirectoryPage({
               <header className="ag-inspector-header">
                 <div className="ag-inspector-title">
                   <h2>{selected.display_name}</h2>
+                  {selected.custom_remark && selected.custom_remark !== selected.copy_name && (
+                    <span className="ag-wechat-subname">微信: {selected.copy_name}</span>
+                  )}
                   <span className="ag-mini-stage">{ROLE_LABELS[selected.role]}</span>
-                  {selected.stage && <span className="ag-pill p2">{formatStageLabel(selected.stage)}</span>}
+                  {selected.primary_display_name ? (
+                    <span className="ag-company-member-pill">
+                      <Building2 size={11} />
+                      已归并至：{selected.primary_display_name}
+                    </span>
+                  ) : (
+                    selected.stage && <span className="ag-pill p2">{formatStageLabel(selected.stage)}</span>
+                  )}
                 </div>
                 <div className="ag-inspector-actions">
+                  <button
+                    type="button"
+                    className={`ag-btn ghost${remarkOpen ? " active" : ""}`}
+                    onClick={openDirRemark}
+                  >
+                    <Pencil size={13} />
+                    备注
+                  </button>
                   <button
                     type="button"
                     className="ag-btn ghost"
@@ -519,7 +605,7 @@ export function V2IdentityDirectoryPage({
                     <button
                       type="button"
                       className="ag-btn solid"
-                      onClick={() => onOpenInWorkspace(selected.contact_id)}
+                      onClick={() => onOpenInWorkspace(selected.primary_contact_id || selected.contact_id)}
                     >
                       在工作台跟进
                       <ArrowUpRight size={14} />
@@ -527,6 +613,64 @@ export function V2IdentityDirectoryPage({
                   )}
                 </div>
               </header>
+
+              {selected.contact_note && !remarkOpen && (
+                <div className="ag-contact-context-strip">
+                  <button
+                    type="button"
+                    className="ag-contact-note-chip"
+                    onClick={openDirRemark}
+                  >
+                    <Pencil size={11} />
+                    <span>备注：{selected.contact_note}</span>
+                  </button>
+                </div>
+              )}
+
+              {remarkOpen && (
+                <div className="ag-inline-drawer" role="region" aria-label="编辑联系人备注">
+                  <div className="ag-inline-drawer-row">
+                    <input
+                      type="text"
+                      aria-label="联系人备注名"
+                      value={customRemarkInput}
+                      onChange={(e) => setCustomRemarkInput(e.target.value)}
+                      placeholder={`备注名（可选，留空显示微信名 ${selected.copy_name}）`}
+                    />
+                    <input
+                      type="text"
+                      aria-label="联系人备注说明"
+                      value={contactNoteInput}
+                      onChange={(e) => setContactNoteInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void saveDirRemark();
+                        } else if (e.key === "Escape") {
+                          setRemarkOpen(false);
+                        }
+                      }}
+                      placeholder="填写联系人备注说明…"
+                    />
+                    <button
+                      type="button"
+                      className="ag-btn solid"
+                      disabled={savingRemark}
+                      onClick={() => void saveDirRemark()}
+                    >
+                      {savingRemark ? "保存中…" : "保存联系人备注"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ag-btn ghost"
+                      disabled={savingRemark}
+                      onClick={() => setRemarkOpen(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {selected.is_suspected && (
                 <div className="ag-role-banner" role="status">

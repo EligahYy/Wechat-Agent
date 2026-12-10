@@ -22,7 +22,9 @@ from ..model.provider_options import deepseek_non_thinking
 from ..model.settings import read_saved
 from ..source.contracts import ContactKey
 from ..storage.db import open_existing_db
+from .company_links import resolve_company_cluster_ids, resolve_primary_contact_id
 from .context_loader import format_transcript, load_merchant_context
+from .follow_up_rules import clear_open_icebreak_todos, clear_open_verify_intent_todos, clear_presales_ai_todos
 from .shipment_scanner import (
     backfill_merchant_shipments,
     extract_eu_fh_orders,
@@ -79,7 +81,8 @@ SUMMARIZE_PROMPT = """你是平台“欧区半托管头程备货”产品助手�
     - channel（仅限 `海运` / `班列` / `卡航`，无法判断填 ""）
     - summary（15~60 字精简备货事实：目的国+货量+渠道，严禁写清关/查验/付款细节）
     - evidence_msg_ids（1~2 条原文消息 ID）
-11. suggested_todos（数组，0~2 条）：**宁缺毋滥**！仅针对当前**仍未回复闭环**且**必须平台介入**的事项生成待办：
+11. suggested_todos（数组，0~1 条，最多只允许输出当前最关键的 1 条）：**宁缺毋滥**！仅针对当前**仍未回复闭环**且**必须平台介入**的事项生成待办：
+    - 若当前 stage 判定为“备货中”、“暂缓”或“无效”，suggested_todos 必须返回空数组 `[]`！
     - `(私聊)` 中商家询问欧区头程价格/时效/渠道/拉群且 `我方` 尚未回复；
     - `(群:...)` 中商家询问**平台政策/补贴减免（如平台下单减附加费）/系统下单问题**尚未获解答，或商家嫌平台贵/慢有**走外部货代流失风险**需平台协调，或商家 `@我方` 未回；
     - `(群:...)` 由平台同事/买手刚拉群介绍新商家（stage 仍为 `待破冰`），且 `我方` 与 `服务商` 尚未开口破冰了解货品与目的国需求时，可生成 1 条新客破冰待办。
@@ -301,7 +304,12 @@ def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey, *, force: bool =
     open_todos = [
         r["title"]
         for r in conn.execute(
-            "SELECT title FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='open' ORDER BY created_at DESC LIMIT 10",
+            """
+            SELECT title FROM merchant_todos
+            WHERE account_id=? AND contact_id=? AND status='open'
+              AND NOT (source='ai' AND COALESCE(dedupe_key, '') LIKE 'ai|%')
+            ORDER BY created_at DESC LIMIT 10
+            """,
             (key.account_id, key.contact_id),
         ).fetchall()
     ]
@@ -328,19 +336,22 @@ def _parse_card_update(raw: dict) -> CardUpdate:
         raise ModelCallError("output_invalid", f"模型返回字段格式异常: {exc}") from None
 
 
-def _sweep_unconfirmed_ai_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> None:
-    """清理上一轮模型生成的未确认建议待办（保留人工 open/done/dismissed 及巡检 verify_intent:/provider_timeout:/icebreak:）。"""
+def _sweep_active_llm_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> None:
+    """清理上一轮模型生成的未完成待办（保留人工 manual、已完成/已忽略历史及巡检 verify_intent:/provider_timeout:/icebreak:）。"""
     conn.execute(
         """
         DELETE FROM merchant_todos
         WHERE account_id = ?
           AND contact_id = ?
-          AND status = 'suggested'
+          AND status IN ('open', 'suggested')
           AND source = 'ai'
           AND COALESCE(dedupe_key, '') LIKE 'ai|%'
         """,
         (account_id, contact_id),
     )
+
+
+_sweep_unconfirmed_ai_todos = _sweep_active_llm_todos
 
 
 def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: dict) -> dict:
@@ -376,24 +387,23 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
     was_locked = bool(existing["stage_locked"]) if existing else False
     prev_watermark = existing["last_analyzed_msg_id"] if existing else None
     watermark_advanced = bool(prev_watermark and ctx.last_message_id and ctx.last_message_id != prev_watermark)
+    _, cluster_ids = resolve_company_cluster_ids(conn, key.account_id, key.contact_id)
+    c_ph = ",".join("?" for _ in cluster_ids)
     has_eu_fh_order = bool(
         conn.execute(
-            """
+            f"""
             SELECT 1 FROM merchant_demand_entries
-            WHERE account_id = ? AND contact_id = ?
+            WHERE account_id = ? AND contact_id IN ({c_ph})
               AND order_status = 'ordered' AND order_no != ''
             LIMIT 1
             """,
-            (key.account_id, key.contact_id),
+            [key.account_id, *cluster_ids],
         ).fetchone()
     )
 
     # 暂缓默认静默（含兼容历史「无效」）：不自动唤醒、不生成新建议待办（新 EU-FH 单已由前置扫描唤醒为「备货中」）
     if prev_stage in {"暂缓", "无效"}:
-        conn.execute(
-            "DELETE FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='suggested'",
-            (key.account_id, key.contact_id),
-        )
+        clear_presales_ai_todos(conn, key.account_id, key.contact_id)
         conn.execute(
             """
             UPDATE merchant_cards
@@ -427,7 +437,14 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         final_stage_locked = False
 
     if not parsed.has_business_update:
-        _sweep_unconfirmed_ai_todos(conn, key.account_id, key.contact_id)
+        if final_stage in {"备货中", "暂缓", "无效"}:
+            clear_presales_ai_todos(conn, key.account_id, key.contact_id)
+        else:
+            _sweep_active_llm_todos(conn, key.account_id, key.contact_id)
+            if final_stage != "待破冰":
+                clear_open_icebreak_todos(conn, key.account_id, key.contact_id)
+            if final_stage not in {"询价中", "方案对接"}:
+                clear_open_verify_intent_todos(conn, key.account_id, key.contact_id)
         if existing:
             conn.execute(
                 """
@@ -610,25 +627,24 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
     dismissed_msg_ids = {
         r[0]
         for r in conn.execute(
-            "SELECT evidence_msg_id FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='dismissed' AND evidence_msg_id IS NOT NULL",
+            """
+            SELECT evidence_msg_id FROM merchant_todos
+            WHERE account_id = ? AND contact_id = ? AND evidence_msg_id IS NOT NULL
+              AND (status = 'dismissed' OR (status = 'open' AND source = 'manual'))
+            """,
             (key.account_id, key.contact_id),
         ).fetchall()
     }
-    _sweep_unconfirmed_ai_todos(conn, key.account_id, key.contact_id)
+    _sweep_active_llm_todos(conn, key.account_id, key.contact_id)
     if final_stage != "待破冰":
-        conn.execute(
-            """
-            DELETE FROM merchant_todos
-            WHERE account_id = ?
-              AND contact_id = ?
-              AND status = 'suggested'
-              AND COALESCE(dedupe_key, '') LIKE 'icebreak:%'
-            """,
-            (key.account_id, key.contact_id),
-        )
+        clear_open_icebreak_todos(conn, key.account_id, key.contact_id)
+    if final_stage not in {"询价中", "方案对接"}:
+        clear_open_verify_intent_todos(conn, key.account_id, key.contact_id)
 
-    if final_stage != "暂缓":
-        for todo in parsed.suggested_todos[:2]:
+    if final_stage in {"备货中", "暂缓", "无效"}:
+        clear_presales_ai_todos(conn, key.account_id, key.contact_id)
+    else:
+        for todo in parsed.suggested_todos[:1]:
             todo_title = todo.title.strip()
             if not todo_title:
                 continue
@@ -643,7 +659,7 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
                     todo_id, account_id, contact_id, title, due_date,
                     status, source, evidence_msg_id, completion_note, dedupe_key,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'suggested', 'ai', ?, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 'open', 'ai', ?, '', ?, ?, ?)
                 """,
                 (
                     f"td-{uuid.uuid4().hex[:12]}",
@@ -675,6 +691,8 @@ async def refresh_merchant_card(
     caller=call_chat_json,
 ) -> dict:
     """单次调用更新一个商家的促单卡片（测试/兼容入口）。"""
+    primary_cid = resolve_primary_contact_id(conn, key.account_id, key.contact_id)
+    key = ContactKey(account_id=key.account_id, contact_id=primary_cid)
     empty, prepared = _prepare_refresh(conn, key, force=force)
     if empty is not None:
         return empty
@@ -692,6 +710,8 @@ async def refresh_merchant_card_short_conn(
     """生产短连接入口：读取上下文后立即释放 SQLite 连接，HTTP 完成后再短连接落库。"""
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
+        primary_cid = resolve_primary_contact_id(conn, key.account_id, key.contact_id)
+        key = ContactKey(account_id=key.account_id, contact_id=primary_cid)
         empty, prepared = _prepare_refresh(conn, key, force=force)
         if empty is not None:
             return empty

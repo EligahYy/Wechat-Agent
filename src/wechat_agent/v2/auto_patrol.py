@@ -15,8 +15,10 @@ import sqlite3
 import uuid
 
 from ..contacts.classifier import is_bot_name
+from .company_links import load_company_link_maps
 from .context_loader import POST_SHIPMENT_PROVIDER_NOISE_RE, is_closing_ack
 from .direct_comm import collect_direct_communications
+from .follow_up_rules import clear_presales_ai_todos
 
 INTENT_VERIFY_DELAY_HOURS = 48.0
 PROVIDER_TIMEOUT_HOURS = 6.0
@@ -60,13 +62,14 @@ def admit_private_contacts(
     ref_now = now or datetime.now(timezone.utc)
     now_str = _utc_iso(ref_now)
 
+    member_to_primary, _ = load_company_link_maps(conn, account_id)
     excluded = {
         r[0]
         for r in conn.execute(
             "SELECT contact_id FROM business_scope_overrides WHERE account_id=? AND included=0",
             (account_id,),
         )
-    }
+    } | set(member_to_primary.keys())
 
     direct_profiles = collect_direct_communications(conn, account_id)
     if not direct_profiles:
@@ -158,7 +161,7 @@ def admit_private_contacts(
                 todo_id, account_id, contact_id, title, due_date,
                 status, source, evidence_msg_id, completion_note, dedupe_key,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, '新好友破冰：了解欧区头程货品与目的国需求', NULL, 'suggested', 'ai', NULL, '', ?, ?, ?)
+            ) VALUES (?, ?, ?, '新好友破冰：了解欧区头程货品与目的国需求', NULL, 'open', 'ai', NULL, '', ?, ?, ?)
             """,
             (f"td-{uuid.uuid4().hex[:12]}", account_id, cid, f"icebreak:{cid}", now_str, now_str),
         )
@@ -194,9 +197,10 @@ def seed_new_merchant_icebreaks(
         )
     }
 
+    member_to_primary_seed, _ = load_company_link_maps(conn, account_id)
     seeded_ids: list[str] = []
     for cid in unique_cids:
-        if cid in excluded:
+        if cid in excluded or cid in member_to_primary_seed:
             continue
         c_row = conn.execute(
             """
@@ -246,7 +250,7 @@ def seed_new_merchant_icebreaks(
                 todo_id, account_id, contact_id, title, due_date,
                 status, source, evidence_msg_id, completion_note, dedupe_key,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, '新客破冰：了解欧区头程货品与目的国需求', NULL, 'suggested', 'ai', NULL, '', ?, ?, ?)
+            ) VALUES (?, ?, ?, '新客破冰：了解欧区头程货品与目的国需求', NULL, 'open', 'ai', NULL, '', ?, ?, ?)
             """,
             (f"td-{uuid.uuid4().hex[:12]}", account_id, cid, f"icebreak:{cid}", now_str, now_str),
         )
@@ -264,18 +268,22 @@ def run_preshipment_patrol(
     *,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """Run 0-Token deterministic patrol:
-    1) Create verify_intent:* suggested todos for unverified_intent aged >= 48h without later EU-FH orders;
-    2) Create provider_timeout:* suggested todos for group freight inquiries unanswered >= 6h;
-    3) Auto-withdraw unconfirmed (status='suggested') provider_timeout:* todos once answered.
+    """Run 0-Token deterministic patrol (direct-to-open, skipping '备货中' / '暂缓' / '无效'):
+    1) Merge 48h+ unverified_intent rows into at most 1 open verify_intent:* todo per merchant in ('询价中', '方案对接');
+    2) Auto-withdraw open/suggested AI provider_timeout:* todos once answered;
+    3) Create direct-open provider_timeout:* todos for group freight inquiries unanswered >= 6h.
     """
     ref_now = now or datetime.now(timezone.utc)
     now_str = _utc_iso(ref_now)
 
-    muted_invalid = {
+    member_to_primary, primary_to_members = load_company_link_maps(conn, account_id)
+    for sec_id in member_to_primary:
+        clear_presales_ai_todos(conn, account_id, sec_id)
+
+    muted_or_ordered = {
         r[0]
         for r in conn.execute(
-            "SELECT contact_id FROM merchant_cards WHERE account_id=? AND stage IN ('暂缓', '无效')",
+            "SELECT contact_id FROM merchant_cards WHERE account_id=? AND stage IN ('备货中', '暂缓', '无效')",
             (account_id,),
         )
     }
@@ -286,26 +294,36 @@ def run_preshipment_patrol(
             (account_id,),
         )
     }
-    skip_merchants = muted_invalid | excluded_scope
+    skip_merchants = muted_or_ordered | excluded_scope
 
-    # --- 1. 48h Unverified Intent Patrol (zero day-cutoff leak) ---
+    # --- 1. 48h Unverified Intent Patrol (stage-scoped to '询价中'/'方案对接' on primary card, merged 1-per-company) ---
     intent_todos_created = 0
     intents = conn.execute(
         """
-        SELECT d.entry_id, d.contact_id, d.event_date, d.summary, d.evidence_msg_ids, d.dedupe_key, d.created_at
+        SELECT d.entry_id,
+               COALESCE(cl.primary_contact_id, d.contact_id) AS owner_cid,
+               d.contact_id,
+               d.event_date, d.summary, d.evidence_msg_ids, d.dedupe_key, d.created_at
         FROM merchant_demand_entries d
+        LEFT JOIN merchant_company_links cl
+          ON cl.account_id = d.account_id AND cl.member_contact_id = d.contact_id
         JOIN contacts c
-          ON c.account_id = d.account_id AND c.contact_id = d.contact_id
+          ON c.account_id = d.account_id AND c.contact_id = COALESCE(cl.primary_contact_id, d.contact_id)
+        JOIN merchant_cards mc
+          ON mc.account_id = d.account_id AND mc.contact_id = COALESCE(cl.primary_contact_id, d.contact_id)
         WHERE d.account_id = ?
           AND d.order_status = 'unverified_intent'
           AND d.category = '备货意向'
+          AND mc.stage IN ('询价中', '方案对接')
           AND c.role = 'merchant' AND c.is_self = 0 AND c.identity_state = 'active'
+        ORDER BY d.event_date DESC, d.created_at DESC, d.entry_id DESC
         """,
         (account_id,),
     ).fetchall()
 
+    qualifying_by_cid: dict[str, list[tuple[sqlite3.Row, str | None]]] = {}
     for row in intents:
-        cid = row["contact_id"]
+        cid = row["owner_cid"]
         if cid in skip_merchants:
             continue
         ev_ids: list[str] = []
@@ -334,43 +352,128 @@ def run_preshipment_patrol(
         if age_hours < INTENT_VERIFY_DELAY_HOURS:
             continue
 
-        # Skip if merchant already has an ordered EU-FH batch on or after event_date
+        cluster_ids = [cid, *primary_to_members.get(cid, [])]
+        c_ph = ",".join("?" for _ in cluster_ids)
         has_later_order = conn.execute(
-            """
+            f"""
             SELECT 1 FROM merchant_demand_entries
-            WHERE account_id = ? AND contact_id = ?
+            WHERE account_id = ? AND contact_id IN ({c_ph})
               AND order_status = 'ordered' AND order_no != ''
               AND event_date >= ?
             LIMIT 1
             """,
-            (account_id, cid, row["event_date"]),
+            [account_id, *cluster_ids, row["event_date"]],
         ).fetchone()
         if has_later_order:
             continue
 
-        cur = conn.execute(
-            """
-            INSERT OR IGNORE INTO merchant_todos (
-                todo_id, account_id, contact_id, title, due_date,
-                status, source, evidence_msg_id, completion_note, dedupe_key,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, NULL, 'suggested', 'ai', ?, '', ?, ?, ?)
-            """,
-            (
-                f"td-{uuid.uuid4().hex[:12]}",
-                account_id,
-                cid,
-                f"核实平台未下单：{(row['summary'] or '').strip()[:35]}",
-                ev_ids[0] if ev_ids else None,
-                f"verify_intent:{row['dedupe_key']}",
-                now_str,
-                now_str,
-            ),
-        )
-        if cur.rowcount > 0:
-            intent_todos_created += 1
+        qualifying_by_cid.setdefault(cid, []).append((row, ev_ids[0] if ev_ids else None))
 
-    # --- 2. Auto-withdraw answered 'suggested' provider_timeout:* todos ---
+    intent_todos_cleaned = 0
+    if qualifying_by_cid:
+        q_placeholders = ",".join("?" for _ in qualifying_by_cid)
+        cur_clean = conn.execute(
+            f"""
+            DELETE FROM merchant_todos
+            WHERE account_id = ?
+              AND status IN ('open', 'suggested')
+              AND source = 'ai'
+              AND COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
+              AND contact_id NOT IN ({q_placeholders})
+            """,
+            [account_id, *qualifying_by_cid.keys()],
+        )
+        intent_todos_cleaned += int(cur_clean.rowcount or 0)
+    else:
+        cur_clean = conn.execute(
+            """
+            DELETE FROM merchant_todos
+            WHERE account_id = ?
+              AND status IN ('open', 'suggested')
+              AND source = 'ai'
+              AND COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
+            """,
+            (account_id,),
+        )
+        intent_todos_cleaned += int(cur_clean.rowcount or 0)
+
+    for cid, group in qualifying_by_cid.items():
+        latest_row, latest_ev_id = group[0]
+        target_key = f"verify_intent:{latest_row['dedupe_key']}"
+        summary_clean = (latest_row["summary"] or "").strip()
+        if len(group) == 1:
+            merged_title = f"核实平台未下单：{summary_clean[:35]}"
+        else:
+            merged_title = f"核实平台未下单（共{len(group)}批）：{summary_clean[:30]}"
+
+        existing_vi = conn.execute(
+            """
+            SELECT todo_id, title, status, source, dedupe_key
+            FROM merchant_todos
+            WHERE account_id = ?
+              AND contact_id = ?
+              AND COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
+            ORDER BY created_at DESC, todo_id DESC
+            """,
+            (account_id, cid),
+        ).fetchall()
+        active_vi = [r for r in existing_vi if r["status"] in {"open", "suggested"} and r["source"] == "ai"]
+
+        dismissed_mids = {
+            r[0]
+            for r in conn.execute(
+                "SELECT evidence_msg_id FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='dismissed' AND evidence_msg_id IS NOT NULL",
+                (account_id, cid),
+            ).fetchall()
+        }
+        if (latest_ev_id and latest_ev_id in dismissed_mids) or any(
+            r["dedupe_key"] == target_key and (r["status"] in {"done", "dismissed"} or r["source"] == "manual")
+            for r in existing_vi
+        ):
+            for stale in active_vi:
+                conn.execute("DELETE FROM merchant_todos WHERE todo_id = ?", (stale["todo_id"],))
+                intent_todos_cleaned += 1
+            continue
+        if active_vi:
+            keep = active_vi[0]
+            for extra in active_vi[1:]:
+                conn.execute("DELETE FROM merchant_todos WHERE todo_id = ?", (extra["todo_id"],))
+            if keep["dedupe_key"] != target_key or keep["title"] != merged_title or keep["status"] != "open":
+                key_changed = keep["dedupe_key"] != target_key
+                conn.execute(
+                    """
+                    UPDATE merchant_todos
+                    SET title = ?, status = 'open', evidence_msg_id = ?, dedupe_key = ?, updated_at = ?
+                    WHERE todo_id = ?
+                    """,
+                    (merged_title, latest_ev_id, target_key, now_str, keep["todo_id"]),
+                )
+                if key_changed:
+                    intent_todos_created += 1
+        else:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO merchant_todos (
+                    todo_id, account_id, contact_id, title, due_date,
+                    status, source, evidence_msg_id, completion_note, dedupe_key,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, 'open', 'ai', ?, '', ?, ?, ?)
+                """,
+                (
+                    f"td-{uuid.uuid4().hex[:12]}",
+                    account_id,
+                    cid,
+                    merged_title,
+                    latest_ev_id,
+                    target_key,
+                    now_str,
+                    now_str,
+                ),
+            )
+            if cur.rowcount > 0:
+                intent_todos_created += 1
+
+    # --- 2. Auto-withdraw answered open/suggested AI provider_timeout:* todos ---
     responder_ids: set[str] = set()
     bot_ids: set[str] = set()
     active_merchants: set[str] = set()
@@ -390,7 +493,12 @@ def run_preshipment_patrol(
             bot_ids.add(cid)
         elif r["role"] in {"provider", "platform"}:
             responder_ids.add(cid)
-        elif r["role"] == "merchant" and r["identity_state"] == "active" and cid not in skip_merchants:
+        elif (
+            r["role"] == "merchant"
+            and r["identity_state"] == "active"
+            and cid not in skip_merchants
+            and cid not in member_to_primary
+        ):
             active_merchants.add(cid)
 
     provider_timeout_todos_withdrawn = 0
@@ -399,7 +507,8 @@ def run_preshipment_patrol(
         SELECT todo_id, contact_id, evidence_msg_id
         FROM merchant_todos
         WHERE account_id = ?
-          AND status = 'suggested'
+          AND status IN ('open', 'suggested')
+          AND source = 'ai'
           AND COALESCE(dedupe_key, '') LIKE 'provider_timeout:%'
         """,
         (account_id,),
@@ -433,7 +542,10 @@ def run_preshipment_patrol(
             for rep in replies
         )
         if answered:
-            conn.execute("DELETE FROM merchant_todos WHERE todo_id = ? AND status = 'suggested'", (td["todo_id"],))
+            conn.execute(
+                "DELETE FROM merchant_todos WHERE todo_id = ? AND status IN ('open', 'suggested') AND source = 'ai'",
+                (td["todo_id"],),
+            )
             provider_timeout_todos_withdrawn += 1
 
     # --- 3. 6h Group Freight Inquiry Unanswered Patrol ---
@@ -451,25 +563,29 @@ def run_preshipment_patrol(
 
     groups_by_merchant: dict[str, list[str]] = {}
     for gr in group_rows:
-        cid = gr["contact_id"]
-        if cid in active_merchants:
-            groups_by_merchant.setdefault(cid, []).append(gr["conversation_id"])
+        owner_cid = member_to_primary.get(gr["contact_id"], gr["contact_id"])
+        if owner_cid in active_merchants:
+            rooms = groups_by_merchant.setdefault(owner_cid, [])
+            if gr["conversation_id"] not in rooms:
+                rooms.append(gr["conversation_id"])
 
     for cid, room_ids in groups_by_merchant.items():
+        cluster_ids = [cid, *primary_to_members.get(cid, [])]
+        c_ph = ",".join("?" for _ in cluster_ids)
         for room_id in room_ids:
             last_m = conn.execute(
-                """
+                f"""
                 SELECT message_id, sent_at, body
                 FROM messages
                 WHERE account_id = ?
                   AND conversation_id = ?
-                  AND sender_id = ?
+                  AND sender_id IN ({c_ph})
                   AND kind IN ('text', 'quote')
                   AND trim(COALESCE(body, '')) != ''
                 ORDER BY sent_at DESC, message_id DESC
                 LIMIT 1
                 """,
-                (account_id, room_id, cid),
+                [account_id, room_id, *cluster_ids],
             ).fetchone()
             if not last_m:
                 continue
@@ -510,7 +626,7 @@ def run_preshipment_patrol(
                     todo_id, account_id, contact_id, title, due_date,
                     status, source, evidence_msg_id, completion_note, dedupe_key,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, NULL, 'suggested', 'ai', ?, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, NULL, 'open', 'ai', ?, '', ?, ?, ?)
                 """,
                 (
                     f"td-{uuid.uuid4().hex[:12]}",

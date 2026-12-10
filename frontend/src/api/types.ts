@@ -113,8 +113,8 @@ export type ImportPreview = {
 export type ImportResult = {status:string;preview_id:string;already_committed:boolean;counts:{inserted:number;unchanged:number;rejected:number;total:number};issues:{row:number;code:string}[]};
 
 export type V2Stage = "待破冰" | "需求沟通" | "询价中" | "方案对接" | "备货中" | "暂缓" | "无效";
-export type V2FollowUpStatus = "pending_confirm" | "todo" | "scheduled" | "normal" | "archived";
-export type V2StatusFilter = "todo" | "pending_confirm" | "active" | "archived";
+export type V2FollowUpStatus = "todo" | "scheduled" | "normal" | "ordered" | "archived";
+export type V2StatusFilter = "todo" | "unconverted" | "ordered" | "archived";
 export type V2ScheduleGroupKey = "today" | "tomorrow" | "week" | "later";
 export type V2ScheduleGroup = { key: V2ScheduleGroupKey; label: string; items: V2MerchantCard[] };
 export type V2SourceLiveStatus = {
@@ -131,6 +131,23 @@ export type V2EvidenceSnippet = {
   sent_at: string;
   sender_label: string;
   text: string;
+  source_contact_id?: string;
+};
+export type V2CompanyLinkedMember = {
+  contact_id: string;
+  display_name: string;
+  copy_name: string;
+  role_label: string;
+};
+export type V2CompanyCandidate = {
+  contact_id: string;
+  display_name: string;
+  copy_name: string;
+  role: Role;
+  stage: V2Stage | null;
+  shared_group_title: string | null;
+  linked_to_primary_id: string | null;
+  linked_to_primary_name: string;
 };
 export type V2MerchantCard = {
   contact_id: string;
@@ -140,7 +157,10 @@ export type V2MerchantCard = {
   suggested_role: Role;
   role_reason: string;
   display_name: string;
+  custom_remark?: string;
+  contact_note?: string;
   copy_name: string;
+  linked_members?: V2CompanyLinkedMember[];
   stage: V2Stage;
   stage_locked: boolean;
   goods_summary: string;
@@ -154,12 +174,17 @@ export type V2MerchantCard = {
   next_follow_up_at: string | null;
   next_action: string;
   open_todo_count?: number;
+  manual_open_todo_count?: number;
+  manual_immediate_todo_count?: number;
+  ai_open_todo_count?: number;
+  ai_immediate_todo_count?: number;
   suggested_todo_count?: number;
   next_todo_title?: string;
   next_todo_due_date?: string | null;
   demand_entry_count?: number;
   shipment_batch_count?: number;
   unverified_intent_count?: number;
+  last_order_date?: string | null;
   last_followed_at: string | null;
   last_message_at: string | null;
   awaiting_reply: boolean;
@@ -171,7 +196,7 @@ export type V2MerchantCard = {
 };
 export type V2MerchantList = {
   funnel_counts: Record<V2Stage, number>;
-  status_counts?: { pending_confirm: number; todo: number; scheduled: number; active: number; archived: number };
+  status_counts?: { pending_confirm?: number; todo: number; scheduled: number; unconverted: number; ordered: number; active: number; archived: number };
   due_count: number;
   total: number;
   items: V2MerchantCard[];
@@ -273,7 +298,11 @@ export type V2DirectoryRoleFilter = "all" | "suspected" | Role;
 export type V2ContactDirectoryItem = {
   contact_id: string;
   display_name: string;
+  custom_remark?: string;
+  contact_note?: string;
   copy_name: string;
+  primary_contact_id?: string | null;
+  primary_display_name?: string;
   role: Role;
   role_version: number;
   role_locked: boolean;

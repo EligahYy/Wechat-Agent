@@ -36,7 +36,7 @@ def _migrate_to_33(conn):
 
 
 def test_schema_34_merges_invalid_into_paused_and_clears_suggested_todos(tmp_path):
-    assert SCHEMA_VERSION == 34
+    assert SCHEMA_VERSION >= 34
 
     db_path = tmp_path / "upgrade33.sqlite3"
     conn = open_db(db_path)
@@ -60,19 +60,19 @@ def test_schema_34_merges_invalid_into_paused_and_clears_suggested_todos(tmp_pat
         ],
     )
     conn.executemany(
-        "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) VALUES (?, 'acc1', ?, ?, ?, 'ai', ?)",
+        "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) VALUES (?, 'acc1', ?, ?, ?, ?, ?)",
         [
-            ("td_inv_sug", "m_inv", "待确认建议1", "suggested", "ai|1"),
-            ("td_pau_sug", "m_pau", "待确认建议2", "suggested", "ai|2"),
-            ("td_pau_open", "m_pau", "人工保留待办", "open", "manual|1"),
-            ("td_act_sug", "m_act", "活跃商家建议", "suggested", "ai|3"),
+            ("td_inv_sug", "m_inv", "待确认建议1", "suggested", "ai", "ai|1"),
+            ("td_pau_sug", "m_pau", "待确认建议2", "suggested", "ai", "ai|2"),
+            ("td_pau_open", "m_pau", "人工保留待办", "open", "manual", "manual|1"),
+            ("td_act_sug", "m_act", "活跃商家建议", "suggested", "ai", "ai|3"),
         ],
     )
     conn.commit()
 
     migrate(conn)
 
-    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == 34
+    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
     inv_card = conn.execute(
         "SELECT stage, stage_locked FROM merchant_cards WHERE account_id='acc1' AND contact_id='m_inv'"
     ).fetchone()

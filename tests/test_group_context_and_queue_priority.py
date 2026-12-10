@@ -120,9 +120,9 @@ def test_five_bucket_follow_up_status_aligns_strictly_with_todo_lifecycle():
 
     today = date(2026, 12, 10)
 
-    # 1. Group-only merchant spoke last ("水单已发"), no todos, no unverified intent -> normal (NOT todo!)
+    # 1. Group-only unconverted merchant spoke last, no todos -> normal (NOT todo!); ordered stage -> ordered
     p_grp, badge_grp, _ = compute_follow_up_priority(
-        stage="备货中",
+        stage="方案对接",
         awaiting_reply=True,
         private_awaiting_reply=False,
         silent_hours=3.0,
@@ -131,7 +131,16 @@ def test_five_bucket_follow_up_status_aligns_strictly_with_todo_lifecycle():
     )
     assert p_grp == 3
     assert "活跃" in badge_grp
-    assert compute_follow_up_status(stage="备货中", priority=p_grp, today=today) == "normal"
+    assert compute_follow_up_status(stage="方案对接", priority=p_grp, today=today) == "normal"
+    p_ord, _, _ = compute_follow_up_priority(
+        stage="备货中",
+        awaiting_reply=True,
+        private_awaiting_reply=True,
+        silent_hours=3.0,
+        has_messages=True,
+        today=today,
+    )
+    assert compute_follow_up_status(stage="备货中", priority=p_ord, today=today) == "ordered"
 
     # 2. Private chat merchant spoke last -> todo ("私聊待回")
     p_priv, badge_priv, _ = compute_follow_up_priority(
@@ -146,20 +155,21 @@ def test_five_bucket_follow_up_status_aligns_strictly_with_todo_lifecycle():
     assert "私聊待回" in badge_priv
     assert compute_follow_up_status(stage="询价中", priority=p_priv, today=today) == "todo"
 
-    # 3. AI suggested todo or unverified intent takes precedence over next week's scheduled date -> pending_confirm
-    p_sug, badge_sug, _ = compute_follow_up_priority(
+    # 3. Direct-open AI immediate todo enters todo bucket with 'AI待办' badge
+    p_ai_open, badge_ai_open, _ = compute_follow_up_priority(
         stage="询价中",
         awaiting_reply=False,
         private_awaiting_reply=False,
         silent_hours=8.0,
         has_messages=True,
-        next_follow_up_at="2026-12-20",
-        suggested_todo_count=2,
+        open_todo_count=1,
+        has_immediate_todo=True,
+        has_manual_immediate_todo=False,
         today=today,
     )
-    assert p_sug == 1
-    assert badge_sug == "待确认 2项"
-    assert compute_follow_up_status(stage="询价中", priority=p_sug, next_follow_up_at="2026-12-20", today=today) == "pending_confirm"
+    assert p_ai_open == 0
+    assert badge_ai_open == "AI待办 1项"
+    assert compute_follow_up_status(stage="询价中", priority=p_ai_open, today=today) == "todo"
 
     # Unverified intent without a suggested todo stays normal until 48h patrol creates a suggested todo
     p_intent, _badge_intent, _ = compute_follow_up_priority(

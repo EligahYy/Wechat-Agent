@@ -84,12 +84,11 @@ def test_compute_follow_up_status_four_buckets():
     )
     assert compute_follow_up_status(stage="需求沟通", priority=p_await, next_follow_up_at=None, today=today) == "todo"
 
-    p_p1, _, _ = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=72.0,
-        has_messages=True, next_follow_up_at=None, suggested_todo_count=1, today=today,
+    p_ord, _, _ = compute_follow_up_priority(
+        stage="备货中", awaiting_reply=False, silent_hours=72.0,
+        has_messages=True, next_follow_up_at=None, shipment_batch_count=2, last_order_date="2026-12-01", today=today,
     )
-    assert p_p1 == 1
-    assert compute_follow_up_status(stage="询价中", priority=p_p1, next_follow_up_at=None, today=today) == "pending_confirm"
+    assert compute_follow_up_status(stage="备货中", priority=p_ord, next_follow_up_at=None, today=today) == "ordered"
 
     p_sched, _, _ = compute_follow_up_priority(
         stage="需求沟通", awaiting_reply=False, silent_hours=10.0,

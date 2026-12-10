@@ -28,15 +28,33 @@ from ..storage.db import open_existing_db
 from ..time_utils import beijing_today
 from ..v2.auto_patrol import admit_private_contacts, run_preshipment_patrol, seed_new_merchant_icebreaks
 from ..v2.auto_pipeline import find_dirty_merchants
+from ..v2.company_links import (
+    find_company_link_candidates,
+    link_company_member,
+    load_company_link_maps,
+    load_company_members_detail,
+    resolve_company_cluster_ids,
+    resolve_primary_contact_id,
+    unlink_company_member,
+)
 from ..v2.context_loader import _parse_iso, batch_merchant_signals, load_merchant_context
 from ..v2.direct_comm import collect_direct_communications
 from ..v2.follow_up_rules import (
     FollowUpStatus,
+    UNCONVERTED_STAGES,
+    clear_open_icebreak_todos,
+    clear_open_verify_intent_todos,
+    clear_presales_ai_todos,
     compute_follow_up_priority,
     compute_follow_up_status,
     effective_awaiting_reply as _effective_awaiting_reply,
 )
-from ..v2.shipment_scanner import backfill_merchant_shipments, extract_eu_fh_orders, normalize_channel
+from ..v2.shipment_scanner import (
+    backfill_merchant_shipments,
+    extract_eu_fh_orders,
+    normalize_channel,
+    withdraw_open_verify_intent_todos_if_clear,
+)
 from ..v2.summarizer import STAGES, Stage, refresh_merchant_card_short_conn
 
 logger = logging.getLogger(__name__)
@@ -198,6 +216,29 @@ class TodoPatch(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     due_date: str | None = Field(default=None, max_length=32)
     completion_note: str | None = Field(default=None, max_length=1000)
+    next_todo_title: str | None = Field(default=None, max_length=200)
+    next_due_date: str | None = Field(default=None, max_length=32)
+
+
+class FollowUpLogPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    note: str | None = Field(default=None, max_length=1000)
+    next_follow_up_at: str | None = Field(default=None, max_length=32)
+
+
+class ContactRemarkPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    custom_remark: str | None = Field(default=None, max_length=120)
+    contact_note: str | None = Field(default=None, max_length=2000)
+
+
+class CompanyLinkCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    member_contact_id: str = Field(min_length=1, max_length=512)
+    role_label: str = Field(default="", max_length=40)
 
 
 
@@ -207,7 +248,8 @@ _MERCHANT_CARD_SELECT = """
         c.role,
         c.role_version,
         c.role_locked,
-        COALESCE(NULLIF(trim(c.remark),''), NULLIF(trim(c.nickname),''), c.contact_id) AS display_name,
+        COALESCE(NULLIF(trim(c.custom_remark),''), NULLIF(trim(c.remark),''), NULLIF(trim(c.nickname),''), c.contact_id) AS display_name,
+        c.custom_remark, c.contact_note,
         c.remark, c.nickname,
         mc.stage, mc.stage_locked, mc.goods_summary, mc.route_quote,
         mc.blocker, mc.summary, mc.evidence_msg_ids,
@@ -276,13 +318,26 @@ def _build_cards_for_contacts(
 
     today_date = today or beijing_today()
 
+    member_to_primary, primary_to_members = load_company_link_maps(conn, account_id)
+    members_detail_by_primary = load_company_members_detail(conn, account_id)
     cids = [r["contact_id"] for r in rows]
+    owner_by_member: dict[str, str] = {}
+    all_query_cids: list[str] = []
+    for cid in cids:
+        owner_by_member[cid] = cid
+        all_query_cids.append(cid)
+        for mid in primary_to_members.get(cid, []):
+            owner_by_member[mid] = cid
+            all_query_cids.append(mid)
+    all_query_cids = list(dict.fromkeys(all_query_cids))
+
     todos_by_cid: dict[str, list[sqlite3.Row]] = {cid: [] for cid in cids}
     demand_count_by_cid: dict[str, int] = {cid: 0 for cid in cids}
     batch_count_by_cid: dict[str, int] = {cid: 0 for cid in cids}
     intent_count_by_cid: dict[str, int] = {cid: 0 for cid in cids}
-    for i in range(0, len(cids), 400):
-        chunk = cids[i : i + 400]
+    last_order_by_cid: dict[str, str | None] = {cid: None for cid in cids}
+    for i in range(0, len(all_query_cids), 400):
+        chunk = all_query_cids[i : i + 400]
         ph = ",".join("?" for _ in chunk)
         for tr in conn.execute(
             f"""
@@ -297,22 +352,32 @@ def _build_cards_for_contacts(
             """,
             [account_id, *chunk],
         ):
-            todos_by_cid[tr["contact_id"]].append(tr)
+            owner_cid = owner_by_member.get(tr["contact_id"])
+            if owner_cid in todos_by_cid:
+                todos_by_cid[owner_cid].append(tr)
         for dr in conn.execute(
             f"""
             SELECT contact_id,
                    COUNT(*) AS cnt,
                    SUM(CASE WHEN order_status = 'ordered' THEN 1 ELSE 0 END) AS batch_cnt,
-                   SUM(CASE WHEN order_status = 'unverified_intent' AND category = '备货意向' THEN 1 ELSE 0 END) AS intent_cnt
+                   SUM(CASE WHEN order_status = 'unverified_intent' AND category = '备货意向' THEN 1 ELSE 0 END) AS intent_cnt,
+                   MAX(CASE WHEN order_status = 'ordered' THEN event_date ELSE NULL END) AS last_order_date
             FROM merchant_demand_entries
             WHERE account_id = ? AND contact_id IN ({ph})
             GROUP BY contact_id
             """,
             [account_id, *chunk],
         ):
-            demand_count_by_cid[dr["contact_id"]] = int(dr["cnt"] or 0)
-            batch_count_by_cid[dr["contact_id"]] = int(dr["batch_cnt"] or 0)
-            intent_count_by_cid[dr["contact_id"]] = int(dr["intent_cnt"] or 0)
+            owner_cid = owner_by_member.get(dr["contact_id"])
+            if owner_cid is None:
+                continue
+            demand_count_by_cid[owner_cid] = demand_count_by_cid.get(owner_cid, 0) + int(dr["cnt"] or 0)
+            batch_count_by_cid[owner_cid] = batch_count_by_cid.get(owner_cid, 0) + int(dr["batch_cnt"] or 0)
+            intent_count_by_cid[owner_cid] = intent_count_by_cid.get(owner_cid, 0) + int(dr["intent_cnt"] or 0)
+            prev_last = last_order_by_cid.get(owner_cid)
+            cur_last = dr["last_order_date"]
+            if cur_last and (prev_last is None or cur_last > prev_last):
+                last_order_by_cid[owner_cid] = cur_last
 
     cards: list[dict] = []
     for r in rows:
@@ -330,11 +395,22 @@ def _build_cards_for_contacts(
         contact_todos = todos_by_cid.get(cid, [])
         open_todos = [t for t in contact_todos if t["status"] == "open"]
         suggested_todos = [t for t in contact_todos if t["status"] == "suggested"]
+        manual_open_todos = [t for t in open_todos if t["source"] == "manual"]
+        ai_open_todos = [t for t in open_todos if t["source"] == "ai"]
+        manual_immediate_todos = [t for t in manual_open_todos if not (t["due_date"] or "").strip()]
+        ai_immediate_todos = [t for t in ai_open_todos if not (t["due_date"] or "").strip()]
         open_due_dates = sorted(
             [t["due_date"] for t in open_todos if t["due_date"] and _parse_iso_date(t["due_date"]) is not None]
         )
-        has_immediate_todo = any(not (t["due_date"] or "").strip() for t in open_todos)
+        has_immediate_todo = bool(manual_immediate_todos or ai_immediate_todos)
+        has_manual_immediate_todo = bool(manual_immediate_todos)
         effective_next_due = open_due_dates[0] if open_due_dates else r["next_follow_up_at"]
+        parsed_effective_due = _parse_iso_date(effective_next_due)
+        next_todo_due_date = (
+            None
+            if (has_immediate_todo and parsed_effective_due is not None and parsed_effective_due > today_date)
+            else effective_next_due
+        )
         next_todo_title = (
             open_todos[0]["title"]
             if open_todos
@@ -352,9 +428,12 @@ def _build_cards_for_contacts(
             today=today_date,
             open_todo_count=len(open_todos),
             has_immediate_todo=has_immediate_todo,
+            has_manual_immediate_todo=has_manual_immediate_todo,
             suggested_todo_count=len(suggested_todos),
             unverified_intent_count=intent_count_by_cid.get(cid, 0),
             private_awaiting_reply=sig.private_awaiting_reply if sig else False,
+            shipment_batch_count=batch_count_by_cid.get(cid, 0),
+            last_order_date=last_order_by_cid.get(cid),
         )
         status = compute_follow_up_status(
             stage=current_stage,
@@ -369,7 +448,10 @@ def _build_cards_for_contacts(
             "role_version": r["role_version"],
             "role_locked": bool(r["role_locked"]),
             "display_name": r["display_name"],
+            "custom_remark": r["custom_remark"] or "",
+            "contact_note": r["contact_note"] or r["manual_note"] or "",
             "copy_name": r["remark"] or r["nickname"] or cid,
+            "linked_members": members_detail_by_primary.get(cid, []),
             "stage": current_stage,
             "stage_locked": bool(r["stage_locked"]),
             "goods_summary": r["goods_summary"] or "",
@@ -396,17 +478,22 @@ def _build_cards_for_contacts(
             ],
             "suggested_role": "merchant" if (bool(r["role_locked"]) and r["role"] == "merchant") else (r["suggested_role"] or "merchant"),
             "role_reason": "" if (bool(r["role_locked"]) and r["role"] == "merchant") else (r["role_reason"] or ""),
-            "manual_note": r["manual_note"] or "",
+            "manual_note": r["contact_note"] or r["manual_note"] or "",
             "tracking_numbers": r["tracking_numbers"] or "",
             "next_follow_up_at": effective_next_due,
             "next_action": next_todo_title,
             "open_todo_count": len(open_todos),
+            "manual_open_todo_count": len(manual_open_todos),
+            "manual_immediate_todo_count": len(manual_immediate_todos),
+            "ai_open_todo_count": len(ai_open_todos),
+            "ai_immediate_todo_count": len(ai_immediate_todos),
             "suggested_todo_count": len(suggested_todos),
             "next_todo_title": next_todo_title,
-            "next_todo_due_date": effective_next_due,
+            "next_todo_due_date": next_todo_due_date,
             "demand_entry_count": demand_count_by_cid.get(cid, 0),
             "shipment_batch_count": batch_count_by_cid.get(cid, 0),
             "unverified_intent_count": intent_count_by_cid.get(cid, 0),
+            "last_order_date": last_order_by_cid.get(cid),
             "last_followed_at": r["last_followed_at"],
             "last_message_at": last_msg_at,
             "awaiting_reply": effective_awaiting,
@@ -428,9 +515,10 @@ def build_merchant_card_response(
     today: date | None = None,
 ) -> dict:
     """构建与 GET /api/v2/merchants 单项完全同构的完整商家卡片响应。"""
+    primary_id = resolve_primary_contact_id(conn, account_id, contact_id)
     row = conn.execute(
         f"{_MERCHANT_CARD_SELECT} WHERE c.account_id = ? AND c.contact_id = ? AND c.is_self = 0",
-        (account_id, contact_id),
+        (account_id, primary_id),
     ).fetchone()
     if row is None:
         return {}
@@ -459,8 +547,13 @@ def list_v2_merchants(
             (account_id,),
         ).fetchall()
 
+        member_to_primary, _ = load_company_link_maps(conn, account_id)
         decisions = scope_decisions(conn, account_id, contact_ids={r["contact_id"] for r in rows})
-        included_rows = [r for r in rows if decisions[r["contact_id"]].included]
+        included_rows = [
+            r
+            for r in rows
+            if r["contact_id"] not in member_to_primary and decisions[r["contact_id"]].included
+        ]
         all_cards = _build_cards_for_contacts(conn, account_id, included_rows)
 
         funnel_counts = {s: 0 for s in STAGES}
@@ -468,6 +561,8 @@ def list_v2_merchants(
             "pending_confirm": 0,
             "todo": 0,
             "scheduled": 0,
+            "unconverted": 0,
+            "ordered": 0,
             "active": 0,
             "archived": 0,
         }
@@ -483,12 +578,14 @@ def list_v2_merchants(
             st = card["follow_up_status"]
             if st == "archived":
                 status_counts["archived"] += 1
+            elif st == "ordered":
+                status_counts["ordered"] += 1
+                status_counts["active"] += 1
             else:
+                status_counts["unconverted"] += 1
                 status_counts["active"] += 1
                 if st == "todo":
                     status_counts["todo"] += 1
-                elif st == "pending_confirm":
-                    status_counts["pending_confirm"] += 1
                 elif st == "scheduled":
                     status_counts["scheduled"] += 1
 
@@ -500,14 +597,27 @@ def list_v2_merchants(
             elif stage == "due":
                 if st != "todo":
                     continue
+            elif stage == "unconverted":
+                if current_stage not in UNCONVERTED_STAGES:
+                    continue
+            elif stage == "ordered":
+                if current_stage != "备货中":
+                    continue
             elif stage == "all":
                 if st == "archived" and not needle:
                     continue
             elif current_stage != stage:
                 continue
 
+            member_names = " ".join(
+                f"{m.get('display_name', '')} {m.get('copy_name', '')} {m.get('role_label', '')}"
+                for m in (card.get("linked_members") or [])
+            ).lower()
             if needle and (
                 needle not in (card["display_name"] or "").lower()
+                and needle not in (card["copy_name"] or "").lower()
+                and needle not in (card["manual_note"] or "").lower()
+                and needle not in member_names
                 and needle not in (card["goods_summary"] or "").lower()
                 and needle not in (card["blocker"] or "").lower()
                 and needle not in (card["next_action"] or "").lower()
@@ -604,11 +714,19 @@ def patch_v2_merchant(request: Request, contact_id: str, body: CardPatch):
             ),
         )
 
-        if stage == "暂缓":
+        if body.manual_note is not None:
             conn.execute(
-                "DELETE FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='suggested'",
-                (body.account_id, contact_id),
+                "UPDATE contacts SET contact_note = ? WHERE account_id = ? AND contact_id = ?",
+                (body.manual_note.strip(), body.account_id, contact_id),
             )
+
+        if stage in {"备货中", "暂缓"}:
+            clear_presales_ai_todos(conn, body.account_id, contact_id)
+        else:
+            if stage != "待破冰":
+                clear_open_icebreak_todos(conn, body.account_id, contact_id)
+            if stage not in {"询价中", "方案对接"}:
+                clear_open_verify_intent_todos(conn, body.account_id, contact_id)
 
         if requested_stage is not None and requested_stage != prev_stage:
             conn.execute(
@@ -632,21 +750,83 @@ def list_follow_up_logs(
     account_id: str = Query(min_length=1, max_length=512),
     limit: int = Query(default=30, ge=1, le=100),
 ):
-    """查询单个商家的跟进与阶段变更历史流水。"""
+    """查询单个商家（含同公司关联成员）的跟进与阶段变更历史流水。"""
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        _, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         rows = conn.execute(
-            """
+            f"""
             SELECT id, action_type, stage_before, stage_after, note, next_follow_up_at, created_at
             FROM follow_up_logs
-            WHERE account_id = ? AND contact_id = ?
+            WHERE account_id = ? AND contact_id IN ({ph})
             ORDER BY created_at DESC, id DESC
             LIMIT ?
             """,
-            (account_id, contact_id, limit),
+            [account_id, *cluster_ids, limit],
         ).fetchall()
         return {"items": [dict(r) for r in rows]}
+
+
+@router.patch("/merchants/{contact_id}/logs/{log_id}")
+def update_follow_up_log(request: Request, contact_id: str, log_id: int, body: FollowUpLogPatch):
+    """手动调整跟进记录说明与下次跟进时间。"""
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        _, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
+        existing = conn.execute(
+            f"SELECT * FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) AND id = ?",
+            [body.account_id, *cluster_ids, log_id],
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="跟进记录不存在")
+
+        next_note = body.note.strip() if body.note is not None else existing["note"]
+        if "next_follow_up_at" in body.model_fields_set:
+            try:
+                next_due = _normalize_follow_up_date(body.next_follow_up_at)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+        else:
+            next_due = existing["next_follow_up_at"]
+
+        conn.execute(
+            "UPDATE follow_up_logs SET note = ?, next_follow_up_at = ? WHERE id = ?",
+            (next_note, next_due, log_id),
+        )
+        conn.commit()
+        updated = conn.execute(
+            "SELECT id, action_type, stage_before, stage_after, note, next_follow_up_at, created_at FROM follow_up_logs WHERE id = ?",
+            (log_id,),
+        ).fetchone()
+        return {"log": dict(updated)}
+
+
+@router.delete("/merchants/{contact_id}/logs/{log_id}")
+def delete_follow_up_log(
+    request: Request,
+    contact_id: str,
+    log_id: int,
+    account_id: str = Query(..., min_length=1),
+):
+    """手动删除单条跟进记录流水。"""
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
+        cur = conn.execute(
+            f"DELETE FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) AND id = ?",
+            [account_id, *cluster_ids, log_id],
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="跟进记录不存在")
+        conn.commit()
+        return {
+            "deleted": log_id,
+            "card": build_merchant_card_response(conn, account_id, primary_id),
+        }
 
 
 @router.post("/merchants/{contact_id}/follow-up")
@@ -697,6 +877,14 @@ def create_follow_up_log(request: Request, contact_id: str, body: FollowUpLogCre
                 next_follow_up_at, next_action, now, now,
             ),
         )
+
+        if next_stage in {"备货中", "暂缓"}:
+            clear_presales_ai_todos(conn, body.account_id, contact_id)
+        else:
+            if next_stage != "待破冰":
+                clear_open_icebreak_todos(conn, body.account_id, contact_id)
+            if next_stage not in {"询价中", "方案对接"}:
+                clear_open_verify_intent_todos(conn, body.account_id, contact_id)
 
         cursor = conn.execute(
             """
@@ -920,9 +1108,11 @@ def _resolve_message_snippets(
         return []
     unique_ids = list(dict.fromkeys(mid for mid in msg_ids if mid))
     placeholders = ",".join("?" for _ in unique_ids)
+    _, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+    cluster_set = set(cluster_ids)
     rows = conn.execute(
         f"""
-        SELECT m.message_id, m.sent_at, m.sender_id, m.kind, m.body,
+        SELECT m.message_id, m.conversation_id, m.sent_at, m.sender_id, m.kind, m.body,
                COALESCE(c.is_self, 0) AS is_self
         FROM messages m
         LEFT JOIN contacts c
@@ -940,10 +1130,15 @@ def _resolve_message_snippets(
             "sent_at": by_id[mid]["sent_at"],
             "sender_label": (
                 "商家"
-                if by_id[mid]["sender_id"] == contact_id
+                if by_id[mid]["sender_id"] in cluster_set
                 else ("我方" if by_id[mid]["is_self"] else "其他")
             ),
             "text": ((by_id[mid]["body"] or "").strip() or f"[{by_id[mid]['kind']}消息]")[:120],
+            "source_contact_id": (
+                by_id[mid]["conversation_id"]
+                if by_id[mid]["conversation_id"] in cluster_set
+                else (by_id[mid]["sender_id"] if by_id[mid]["sender_id"] in cluster_set else contact_id)
+            ),
         }
         for mid in unique_ids
         if mid in by_id
@@ -1004,19 +1199,21 @@ def list_demand_entries(
     account_id: str = Query(..., min_length=1),
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         rows = conn.execute(
-            """
+            f"""
             SELECT entry_id, contact_id, event_date, category, summary,
                    order_no, channel, order_status, resolution_note,
                    evidence_msg_ids, source, created_at
             FROM merchant_demand_entries
-            WHERE account_id = ? AND contact_id = ?
+            WHERE account_id = ? AND contact_id IN ({ph})
             ORDER BY event_date DESC, created_at DESC
             """,
-            (account_id, contact_id),
+            [account_id, *cluster_ids],
         ).fetchall()
         return {
-            "items": [_serialize_demand_entry(conn, account_id, contact_id, r) for r in rows]
+            "items": [_serialize_demand_entry(conn, account_id, primary_id, r) for r in rows]
         }
 
 
@@ -1082,9 +1279,11 @@ def resolve_demand_entry(
 ):
     note = (body.resolution_note or "").strip()
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         existing = conn.execute(
-            "SELECT * FROM merchant_demand_entries WHERE account_id = ? AND contact_id = ? AND entry_id = ?",
-            (body.account_id, contact_id, entry_id),
+            f"SELECT * FROM merchant_demand_entries WHERE account_id = ? AND contact_id IN ({ph}) AND entry_id = ?",
+            [body.account_id, *cluster_ids, entry_id],
         ).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="备货记录不存在")
@@ -1137,6 +1336,20 @@ def resolve_demand_entry(
                 ((note or "已取消备货")[:500], entry_id),
             )
 
+        entry_dk = (existing["dedupe_key"] or "").strip()
+        if entry_dk:
+            conn.execute(
+                """
+                DELETE FROM merchant_todos
+                WHERE account_id = ?
+                  AND contact_id = ?
+                  AND status IN ('open', 'suggested')
+                  AND source = 'ai'
+                  AND dedupe_key = ?
+                """,
+                (body.account_id, contact_id, f"verify_intent:{entry_dk}"),
+            )
+        withdraw_open_verify_intent_todos_if_clear(conn, body.account_id, contact_id)
         conn.commit()
         updated = conn.execute(
             "SELECT * FROM merchant_demand_entries WHERE entry_id = ?",
@@ -1187,12 +1400,32 @@ def delete_demand_entry(
     account_id: str = Query(..., min_length=1),
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        cur = conn.execute(
-            "DELETE FROM merchant_demand_entries WHERE account_id = ? AND contact_id = ? AND entry_id = ?",
-            (account_id, contact_id, entry_id),
-        )
-        if cur.rowcount == 0:
+        _, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
+        existing = conn.execute(
+            f"SELECT dedupe_key FROM merchant_demand_entries WHERE account_id = ? AND contact_id IN ({ph}) AND entry_id = ?",
+            [account_id, *cluster_ids, entry_id],
+        ).fetchone()
+        if not existing:
             raise HTTPException(status_code=404, detail="备货记录不存在")
+        conn.execute(
+            f"DELETE FROM merchant_demand_entries WHERE account_id = ? AND contact_id IN ({ph}) AND entry_id = ?",
+            [account_id, *cluster_ids, entry_id],
+        )
+        entry_dk = (existing["dedupe_key"] or "").strip()
+        if entry_dk:
+            conn.execute(
+                """
+                DELETE FROM merchant_todos
+                WHERE account_id = ?
+                  AND contact_id = ?
+                  AND status IN ('open', 'suggested')
+                  AND source = 'ai'
+                  AND dedupe_key = ?
+                """,
+                (account_id, contact_id, f"verify_intent:{entry_dk}"),
+            )
+        withdraw_open_verify_intent_todos_if_clear(conn, account_id, contact_id)
         conn.commit()
         return {
             "deleted": entry_id,
@@ -1207,12 +1440,14 @@ def list_merchant_todos(
     account_id: str = Query(..., min_length=1),
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         rows = conn.execute(
-            """
+            f"""
             SELECT todo_id, contact_id, title, due_date, status, source,
                    evidence_msg_id, completion_note, created_at, updated_at, completed_at
             FROM merchant_todos
-            WHERE account_id = ? AND contact_id = ? AND status != 'dismissed'
+            WHERE account_id = ? AND contact_id IN ({ph}) AND status != 'dismissed'
             ORDER BY
                 CASE status WHEN 'suggested' THEN 0 WHEN 'open' THEN 1 ELSE 2 END,
                 CASE WHEN status = 'done' THEN COALESCE(completed_at, updated_at) ELSE '' END DESC,
@@ -1220,10 +1455,10 @@ def list_merchant_todos(
                 due_date ASC,
                 created_at DESC
             """,
-            (account_id, contact_id),
+            [account_id, *cluster_ids],
         ).fetchall()
         return {
-            "items": [_serialize_todo(conn, account_id, contact_id, r) for r in rows]
+            "items": [_serialize_todo(conn, account_id, primary_id, r) for r in rows]
         }
 
 
@@ -1263,10 +1498,13 @@ def create_merchant_todo(request: Request, contact_id: str, body: TodoCreate):
 def update_merchant_todo(request: Request, contact_id: str, todo_id: str, body: TodoPatch):
     now = _utc_now()
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         existing = conn.execute(
-            "SELECT * FROM merchant_todos WHERE account_id = ? AND contact_id = ? AND todo_id = ?",
-            (body.account_id, contact_id, todo_id),
+            f"SELECT * FROM merchant_todos WHERE account_id = ? AND contact_id IN ({ph}) AND todo_id = ?",
+            [body.account_id, *cluster_ids, todo_id],
         ).fetchone()
+        contact_id = primary_id
         if not existing:
             raise HTTPException(status_code=404, detail="待办不存在")
 
@@ -1286,6 +1524,25 @@ def update_merchant_todo(request: Request, contact_id: str, todo_id: str, body: 
             if body.completion_note is not None
             else (existing["completion_note"] or "")
         )
+        if "next_due_date" in body.model_fields_set:
+            try:
+                follow_up_due = _normalize_follow_up_date(body.next_due_date)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from None
+        else:
+            follow_up_due = None
+        follow_up_title = (body.next_todo_title or "").strip()
+
+        edited_content = (
+            (body.title is not None and next_title != existing["title"])
+            or ("due_date" in body.model_fields_set and next_due != existing["due_date"])
+        )
+        next_source = (
+            "manual"
+            if (next_status == "open" and edited_content and existing["source"] == "ai")
+            else existing["source"]
+        )
+
         completed_at = existing["completed_at"]
         if next_status == "done" and existing["status"] != "done":
             completed_at = now
@@ -1295,17 +1552,18 @@ def update_merchant_todo(request: Request, contact_id: str, todo_id: str, body: 
         conn.execute(
             """
             UPDATE merchant_todos
-            SET status = ?, title = ?, due_date = ?, completion_note = ?,
+            SET status = ?, title = ?, due_date = ?, source = ?, completion_note = ?,
                 updated_at = ?, completed_at = ?
-            WHERE account_id = ? AND contact_id = ? AND todo_id = ?
+            WHERE account_id = ? AND todo_id = ?
             """,
             (
-                next_status, next_title, next_due, next_note,
+                next_status, next_title, next_due, next_source, next_note,
                 now, completed_at,
-                body.account_id, contact_id, todo_id,
+                body.account_id, todo_id,
             ),
         )
 
+        created_next_id: str | None = None
         if next_status == "done" and existing["status"] != "done":
             conn.execute(
                 """
@@ -1328,17 +1586,43 @@ def update_merchant_todo(request: Request, contact_id: str, todo_id: str, body: 
                 INSERT INTO follow_up_logs (
                     account_id, contact_id, action_type,
                     stage_before, stage_after, note, next_follow_up_at, created_at
-                ) VALUES (?, ?, 'check_in', ?, ?, ?, NULL, ?)
+                ) VALUES (?, ?, 'check_in', ?, ?, ?, ?, ?)
                 """,
-                (body.account_id, contact_id, cur_stage, cur_stage, log_note[:500], now),
+                (body.account_id, contact_id, cur_stage, cur_stage, log_note[:500], follow_up_due, now),
             )
+            if follow_up_title or follow_up_due:
+                created_next_id = f"td-{uuid.uuid4().hex[:12]}"
+                resolved_next_title = follow_up_title or "跟进回访"
+                conn.execute(
+                    """
+                    INSERT INTO merchant_todos (
+                        todo_id, account_id, contact_id, title, due_date,
+                        status, source, evidence_msg_id, completion_note, dedupe_key,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'open', 'manual', NULL, '', NULL, ?, ?)
+                    """,
+                    (
+                        created_next_id,
+                        body.account_id,
+                        contact_id,
+                        resolved_next_title[:200],
+                        follow_up_due,
+                        now,
+                        now,
+                    ),
+                )
 
         conn.commit()
         updated = conn.execute("SELECT * FROM merchant_todos WHERE todo_id = ?", (todo_id,)).fetchone()
-        return {
+        resp = {
             "todo": _serialize_todo(conn, body.account_id, contact_id, updated),
             "card": build_merchant_card_response(conn, body.account_id, contact_id),
         }
+        if created_next_id:
+            next_row = conn.execute("SELECT * FROM merchant_todos WHERE todo_id = ?", (created_next_id,)).fetchone()
+            if next_row:
+                resp["next_todo"] = _serialize_todo(conn, body.account_id, contact_id, next_row)
+        return resp
 
 
 V2ContactRole = Literal["merchant", "provider", "platform", "unknown"]
@@ -1435,6 +1719,7 @@ def list_v2_contacts_directory(
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
 
         direct_profiles = collect_direct_communications(conn, account_id)
+        member_to_primary, _ = load_company_link_maps(conn, account_id)
 
         rows = conn.execute(
             """
@@ -1445,9 +1730,12 @@ def list_v2_contacts_directory(
                 c.role_locked,
                 c.role_source,
                 c.role_reason,
-                COALESCE(NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name,
+                COALESCE(NULLIF(trim(c.custom_remark), ''), NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name,
+                c.custom_remark,
+                c.contact_note,
                 c.remark,
                 c.nickname,
+                mc.manual_note,
                 mc.stage,
                 mc.suggested_role AS mc_suggested_role,
                 mc.role_reason AS mc_role_reason,
@@ -1462,6 +1750,7 @@ def list_v2_contacts_directory(
             """,
             (account_id,),
         ).fetchall()
+        name_by_cid = {r["contact_id"]: r["display_name"] for r in rows}
 
         counts = {
             "all": 0,
@@ -1510,8 +1799,13 @@ def list_v2_contacts_directory(
                 counts["suspected"] += 1
 
             disp = r["display_name"]
+            copy_nm = r["remark"] or r["nickname"] or cid
+            c_note = r["contact_note"] or r["manual_note"] or ""
+            primary_id = member_to_primary.get(cid)
             if needle and (
                 needle not in disp.lower()
+                and needle not in copy_nm.lower()
+                and needle not in c_note.lower()
                 and needle not in (preview or "").lower()
                 and needle not in (r["role_reason"] or "").lower()
                 and needle not in (eff_sug_reason or "").lower()
@@ -1522,7 +1816,11 @@ def list_v2_contacts_directory(
                 {
                     "contact_id": cid,
                     "display_name": disp,
-                    "copy_name": r["remark"] or r["nickname"] or cid,
+                    "custom_remark": r["custom_remark"] or "",
+                    "contact_note": c_note,
+                    "copy_name": copy_nm,
+                    "primary_contact_id": primary_id,
+                    "primary_display_name": name_by_cid.get(primary_id, "") if primary_id else "", 
                     "role": role,
                     "role_version": r["role_version"],
                     "role_locked": locked,
@@ -1551,6 +1849,119 @@ def list_v2_contacts_directory(
             "counts": counts,
             "total": len(items),
             "items": items,
+        }
+
+
+@router.patch("/contacts/{contact_id}/remark")
+def update_v2_contact_remark(request: Request, contact_id: str, body: ContactRemarkPatch):
+    """为联系人创建或更新本地防覆盖备注名（custom_remark）与备注说明（contact_note）。"""
+    now = _utc_now()
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        row = conn.execute(
+            "SELECT contact_id, role, remark, nickname, custom_remark, contact_note FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0",
+            (body.account_id, contact_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="联系人不存在")
+
+        next_custom = body.custom_remark.strip() if body.custom_remark is not None else (row["custom_remark"] or "")
+        next_note = body.contact_note.strip() if body.contact_note is not None else (row["contact_note"] or "")
+
+        conn.execute(
+            "UPDATE contacts SET custom_remark = ?, contact_note = ? WHERE account_id = ? AND contact_id = ?",
+            (next_custom, next_note, body.account_id, contact_id),
+        )
+        if body.contact_note is not None:
+            conn.execute(
+                """
+                INSERT INTO merchant_cards (account_id, contact_id, manual_note, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id, contact_id) DO UPDATE SET
+                    manual_note = excluded.manual_note,
+                    updated_at = excluded.updated_at
+                """,
+                (body.account_id, contact_id, next_note, now),
+            )
+        conn.commit()
+
+        disp = next_custom or (row["remark"] or "").strip() or (row["nickname"] or "").strip() or contact_id
+        copy_nm = (row["remark"] or "").strip() or (row["nickname"] or "").strip() or contact_id
+        card = build_merchant_card_response(conn, body.account_id, contact_id) if row["role"] == "merchant" else None
+        return {
+            "contact_id": contact_id,
+            "display_name": disp,
+            "custom_remark": next_custom,
+            "copy_name": copy_nm,
+            "contact_note": next_note,
+            "card": card,
+        }
+
+
+@router.get("/merchants/{contact_id}/company-candidates")
+def list_company_link_candidates(
+    request: Request,
+    contact_id: str,
+    account_id: str = Query(..., min_length=1),
+    q: str = Query(default="", max_length=128),
+):
+    """查询可关联为同公司的候选联系人（优先推荐同微信群成员）。"""
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        if not _contact_exists(conn, account_id, contact_id):
+            raise HTTPException(status_code=404, detail="联系人不存在")
+        return {
+            "items": find_company_link_candidates(conn, account_id, contact_id, q=q)
+        }
+
+
+@router.post("/merchants/{contact_id}/company-links")
+def create_company_link(request: Request, contact_id: str, body: CompanyLinkCreate):
+    """手动将同公司联系人（如运营/单证）归并到当前主联系人名下，合并队列并共享已下单状态。"""
+    now = _utc_now()
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        if not _contact_exists(conn, body.account_id, contact_id):
+            raise HTTPException(status_code=404, detail="主联系人不存在")
+        if not _contact_exists(conn, body.account_id, body.member_contact_id):
+            raise HTTPException(status_code=404, detail="待关联联系人不存在")
+        try:
+            primary_id = link_company_member(
+                conn,
+                body.account_id,
+                contact_id,
+                body.member_contact_id,
+                role_label=body.role_label,
+                now=now,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        backfill_merchant_shipments(conn, body.account_id, primary_id)
+        conn.commit()
+        return {
+            "primary_contact_id": primary_id,
+            "card": build_merchant_card_response(conn, body.account_id, primary_id),
+        }
+
+
+@router.delete("/merchants/{contact_id}/company-links/{member_contact_id}")
+def delete_company_link(
+    request: Request,
+    contact_id: str,
+    member_contact_id: str,
+    account_id: str = Query(..., min_length=1),
+):
+    """解除同公司联系人关联，恢复为独立联系人卡片。"""
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        removed = unlink_company_member(conn, account_id, contact_id, member_contact_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="关联关系不存在")
+        conn.commit()
+        return {
+            "unlinked": member_contact_id,
+            "card": build_merchant_card_response(conn, account_id, contact_id),
         }
 
 

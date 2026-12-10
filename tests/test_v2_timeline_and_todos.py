@@ -93,17 +93,9 @@ def test_ai_refresh_locks_eu_fh_first_date_and_auto_links_unverified_intent_todo
     assert intent["channel"] == "班列"
     assert intent["order_status"] == "unverified_intent"
 
+    # m1 already has an EU-FH order -> aligned to '备货中' (ordered pool) with 0 presales AI todos
     todos = conn.execute("SELECT todo_id, status, title FROM merchant_todos WHERE contact_id='m1'").fetchall()
-    titles = [r["title"] for r in todos]
-    assert not any("核实平台未下单" in t for t in titles)
-    assert any("回复德国班列最新报价" in t for t in titles)
-
-    # Dismiss all suggested todos and re-run refresh: none should be resurrected
-    conn.execute("UPDATE merchant_todos SET status='dismissed' WHERE contact_id='m1'")
-    conn.commit()
-    asyncio.run(refresh_merchant_card(conn, key, None, force=True, caller=caller_round1))
-    statuses = {r["status"] for r in conn.execute("SELECT status FROM merchant_todos WHERE contact_id='m1'")}
-    assert statuses == {"dismissed"}
+    assert todos == []
     conn.close()
 
 
@@ -202,7 +194,7 @@ def test_plan_a_closure_backfill_cleanup_and_todos_rest_api(tmp_path):
     )
     assert r.status_code == 200
     todo_id = r.json()["todo"]["todo_id"]
-    assert r.json()["card"]["follow_up_status"] == "scheduled"
+    assert r.json()["card"]["follow_up_status"] == "ordered"
 
     r = client.patch(
         f"/api/v2/merchants/m1/todos/{todo_id}",

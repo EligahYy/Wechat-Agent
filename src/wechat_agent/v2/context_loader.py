@@ -10,6 +10,11 @@ from ..contacts.classifier import is_bot_name
 from ..contacts.conversations import CONTACT_CONVERSATIONS_SQL, conversation_params
 from ..contacts.names import fallback_group_titles
 from ..source.contracts import ContactKey
+from .company_links import (
+    load_company_link_maps,
+    resolve_cluster_conversations,
+    resolve_company_cluster_ids,
+)
 
 # 多商家共用大群（>=2 位商家）内的回复窗口（4 小时），单商家专群不受此时间窗限制
 GROUP_REPLY_WINDOW_SECONDS = 14400
@@ -75,9 +80,10 @@ def is_closing_ack(text: str) -> bool:
 
 
 def _count_merchants_by_group(conn: sqlite3.Connection, account_id: str, group_ids: set[str]) -> dict[str, int]:
-    """统计每个群聊中已知 role='merchant' 的成员/发言人数，用于区分单商专群与多商大群。"""
+    """统计每个群聊中已知 role='merchant' 的独立商家主体数（同公司关联联系人归并为 1 家），用于区分单商专群与多商大群。"""
     if not group_ids:
         return {}
+    member_to_primary, _ = load_company_link_maps(conn, account_id)
     placeholders = ",".join("?" for _ in group_ids)
     merchants_per_room: dict[str, set[str]] = {gid: set() for gid in group_ids}
     for room, cid in conn.execute(
@@ -92,7 +98,7 @@ def _count_merchants_by_group(conn: sqlite3.Connection, account_id: str, group_i
         """,
         [account_id, *group_ids],
     ):
-        merchants_per_room.setdefault(room, set()).add(cid)
+        merchants_per_room.setdefault(room, set()).add(member_to_primary.get(cid, cid))
 
     for room, cid in conn.execute(
         f"""
@@ -107,7 +113,7 @@ def _count_merchants_by_group(conn: sqlite3.Connection, account_id: str, group_i
         [account_id, *group_ids],
     ):
         if cid:
-            merchants_per_room.setdefault(room, set()).add(cid)
+            merchants_per_room.setdefault(room, set()).add(member_to_primary.get(cid, cid))
     return {room: len(cids) for room, cids in merchants_per_room.items()}
 
 
@@ -120,37 +126,44 @@ def load_merchant_context(
     include_provider_freight: bool = True,
 ) -> MerchantContext:
     """加载单个商家近期有效沟通（专群完整保留服务商与平台同事跨夜回复，多商大群防串台）。"""
+    primary_id, cluster_ids = resolve_company_cluster_ids(conn, key.account_id, key.contact_id)
+    cluster_set = set(cluster_ids)
     contact = conn.execute(
-        "SELECT COALESCE(NULLIF(trim(remark),''), NULLIF(trim(nickname),''), contact_id) "
+        "SELECT COALESCE(NULLIF(trim(custom_remark),''), NULLIF(trim(remark),''), NULLIF(trim(nickname),''), contact_id) "
         "FROM contacts WHERE account_id=? AND contact_id=?",
-        (key.account_id, key.contact_id),
+        (key.account_id, primary_id),
     ).fetchone()
-    merchant_name = contact[0] if contact else key.contact_id
+    merchant_name = contact[0] if contact else primary_id
 
-    rows = conn.execute(
-        f"""
-        SELECT
-            m.message_id, m.conversation_id, m.sender_id, m.sent_at,
-            m.kind, m.body, m.reply_to,
-            conv.kind AS room_kind, COALESCE(conv.title, '') AS room_title,
-            COALESCE(c.is_self, 0) AS is_self,
-            COALESCE(c.role, 'unknown') AS sender_role,
-            COALESCE(NULLIF(trim(c.remark),''), NULLIF(trim(c.nickname),''), '') AS sender_name,
-            a.mime AS att_mime, a.local_path AS att_path
-        FROM messages m
-        JOIN conversations conv
-          ON conv.account_id = m.account_id AND conv.conversation_id = m.conversation_id
-        LEFT JOIN contacts c
-          ON c.account_id = m.account_id AND c.contact_id = m.sender_id
-        LEFT JOIN attachments a
-          ON a.account_id = m.account_id AND a.message_id = m.message_id
-        WHERE m.account_id = ?
-          AND m.conversation_id IN ({CONTACT_CONVERSATIONS_SQL})
-          AND m.kind != 'system'
-        ORDER BY m.sent_at ASC, m.message_id ASC
-        """,
-        (key.account_id, *conversation_params(key)),
-    ).fetchall()
+    conv_ids = sorted(resolve_cluster_conversations(conn, key.account_id, cluster_ids))
+    if conv_ids:
+        conv_ph = ",".join("?" for _ in conv_ids)
+        rows = conn.execute(
+            f"""
+            SELECT
+                m.message_id, m.conversation_id, m.sender_id, m.sent_at,
+                m.kind, m.body, m.reply_to,
+                conv.kind AS room_kind, COALESCE(conv.title, '') AS room_title,
+                COALESCE(c.is_self, 0) AS is_self,
+                COALESCE(c.role, 'unknown') AS sender_role,
+                COALESCE(NULLIF(trim(c.custom_remark),''), NULLIF(trim(c.remark),''), NULLIF(trim(c.nickname),''), '') AS sender_name,
+                a.mime AS att_mime, a.local_path AS att_path
+            FROM messages m
+            JOIN conversations conv
+              ON conv.account_id = m.account_id AND conv.conversation_id = m.conversation_id
+            LEFT JOIN contacts c
+              ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+            LEFT JOIN attachments a
+              ON a.account_id = m.account_id AND a.message_id = m.message_id
+            WHERE m.account_id = ?
+              AND m.conversation_id IN ({conv_ph})
+              AND m.kind != 'system'
+            ORDER BY m.sent_at ASC, m.message_id ASC
+            """,
+            [key.account_id, *conv_ids],
+        ).fetchall()
+    else:
+        rows = []
 
     group_ids = {r["conversation_id"] for r in rows if r["room_kind"] == "group"}
     merchant_count_by_room = _count_merchants_by_group(conn, key.account_id, group_ids)
@@ -172,7 +185,7 @@ def load_merchant_context(
 
         room = r["conversation_id"]
         is_private = r["room_kind"] == "private"
-        is_target_merchant = r["sender_id"] == key.contact_id
+        is_target_merchant = (r["sender_id"] in cluster_set)
         is_self = bool(r["is_self"])
         sender_role = r["sender_role"]
         is_other_merchant = (sender_role == "merchant") and not is_target_merchant
@@ -233,7 +246,7 @@ def load_merchant_context(
 
         kept_ids_by_room.setdefault(room, set()).add(mid)
         if is_target_merchant:
-            label = "商家"
+            label = f"商家({r['sender_name']})" if (len(cluster_set) > 1 and r["sender_name"]) else "商家"
         elif is_self:
             label = "我方"
         elif sender_role == "provider":
@@ -283,7 +296,7 @@ def load_merchant_context(
     if last and (last_dt := _parse_iso(last.sent_at)):
         silent_hours = round(max(0.0, (ref_now - last_dt).total_seconds()) / 3600, 1)
 
-    awaiting = bool(last and last.sender_label == "商家" and not is_closing_ack(last.text))
+    awaiting = bool(last and last.sender_label.startswith("商家") and not is_closing_ack(last.text))
     has_substantive = any(not is_closing_ack(line.text) for line in recent)
 
     return MerchantContext(
@@ -330,6 +343,16 @@ def batch_merchant_signals(
         return {}
 
     ref_now = now or datetime.now(timezone.utc)
+    member_to_primary, primary_to_members = load_company_link_maps(conn, account_id)
+    expanded_ids: set[str] = set(contact_ids)
+    cluster_by_owner: dict[str, set[str]] = {}
+    for cid in contact_ids:
+        owner = member_to_primary.get(cid, cid)
+        cluster = {owner, *primary_to_members.get(owner, [])}
+        cluster_by_owner[cid] = cluster if cid == owner else {cid}
+        if cid == owner:
+            expanded_ids |= cluster
+
     revoked_ids = {
         r[0]
         for r in conn.execute(
@@ -351,23 +374,31 @@ def batch_merchant_signals(
         (account_id,),
     ):
         cid = r["contact_id"]
-        if cid not in contact_ids:
+        if cid not in expanded_ids:
+            continue
+        owner_cid = member_to_primary.get(cid, cid) if cid not in contact_ids else cid
+        if owner_cid not in contact_ids:
             continue
         if r["kind"] == "private":
-            private_rooms.append((r["conversation_id"], cid))
+            private_rooms.append((r["conversation_id"], owner_cid))
         elif r["kind"] == "group":
-            group_members.setdefault(r["conversation_id"], []).append(cid)
+            owners_in_room = group_members.setdefault(r["conversation_id"], [])
+            if owner_cid not in owners_in_room:
+                owners_in_room.append(owner_cid)
 
     # 同时兼容私聊会话 conversation_id == contact_id 但尚未写入 members 的场景
-    seen_priv = {(conv_id, cid) for conv_id, cid in private_rooms}
+    seen_priv = {(conv_id, ocid) for conv_id, ocid in private_rooms}
     for r in conn.execute(
         "SELECT conversation_id FROM conversations WHERE account_id=? AND kind='private'",
         (account_id,),
     ):
         cid = r["conversation_id"]
-        if cid in contact_ids and (cid, cid) not in seen_priv:
-            private_rooms.append((cid, cid))
-            seen_priv.add((cid, cid))
+        if cid not in expanded_ids:
+            continue
+        owner_cid = member_to_primary.get(cid, cid) if cid not in contact_ids else cid
+        if owner_cid in contact_ids and (cid, owner_cid) not in seen_priv:
+            private_rooms.append((cid, owner_cid))
+            seen_priv.add((cid, owner_cid))
 
     best: dict[str, tuple[str, str, bool, str]] = {}
     private_best: dict[str, tuple[str, str, bool, str]] = {}
@@ -402,7 +433,8 @@ def batch_merchant_signals(
             if r["message_id"] in revoked_ids:
                 continue
             text = _format_body(r["kind"], r["body"], r["att_mime"], r["att_path"])
-            _consider(cid, r["sent_at"], r["message_id"], r["sender_id"] == cid, text, is_private=True)
+            owner_cluster = cluster_by_owner.get(cid, {cid})
+            _consider(cid, r["sent_at"], r["message_id"], r["sender_id"] in owner_cluster, text, is_private=True)
 
     # 2. 群聊
     if group_members:
@@ -452,7 +484,12 @@ def batch_merchant_signals(
                     room_map[mid] = r
             by_room[room] = room_map
 
-        target_in_groups = {cid for members in group_members.values() for cid in members}
+        target_in_groups = {
+            mcid
+            for members in group_members.values()
+            for ocid in members
+            for mcid in cluster_by_owner.get(ocid, {ocid})
+        }
         for cid in target_in_groups:
             for r in conn.execute(
                 """
@@ -480,17 +517,18 @@ def batch_merchant_signals(
             is_dedicated_group = merchant_count_by_room.get(room, 0) <= 1
             rows = sorted(room_map.values(), key=lambda x: (x["sent_at"], x["message_id"]))
             for cid in group_members.get(room, []):
+                owner_cluster = cluster_by_owner.get(cid, {cid})
                 kept_ids: set[str] = set()
                 last_m_dt: datetime | None = None
                 other_spoke = False
                 for r in rows:
                     sender = r["sender_id"]
-                    if sender in bot_ids and sender != cid:
+                    if sender in bot_ids and sender not in owner_cluster:
                         continue
                     text = _format_body(r["kind"], r["body"], r["att_mime"], r["att_path"])
                     if not text:
                         continue
-                    is_target = sender == cid
+                    is_target = sender in owner_cluster
                     is_other_merchant = (sender in merchant_ids) and not is_target
                     sent_dt = _parse_iso(r["sent_at"])
                     if is_target:

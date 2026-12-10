@@ -15,12 +15,18 @@ import type {
 } from "../../api/types";
 import { beijingOffsetDate } from "./beijingTime";
 
-export const PIPELINE_STAGES: V2Stage[] = [
+export const UNCONVERTED_STAGES: V2Stage[] = [
   "待破冰",
   "需求沟通",
   "询价中",
   "方案对接",
-  "备货中",
+];
+
+export const ORDERED_STAGES: V2Stage[] = ["备货中"];
+
+export const PIPELINE_STAGES: V2Stage[] = [
+  ...UNCONVERTED_STAGES,
+  ...ORDERED_STAGES,
 ];
 
 export const ARCHIVED_STAGES: V2Stage[] = ["暂缓"];
@@ -56,9 +62,9 @@ export type ContactDraft = {
 
 export function inferFollowUpStatus(card: V2MerchantCard): V2FollowUpStatus {
   if (card.stage === "暂缓" || card.stage === "无效") return "archived";
+  if (card.stage === "备货中") return "ordered";
   if (card.follow_up_status) return card.follow_up_status;
   if (card.follow_up_priority === 0) return "todo";
-  if (card.follow_up_priority === 1) return "pending_confirm";
   if (card.next_follow_up_at) return "scheduled";
   return "normal";
 }
@@ -89,30 +95,76 @@ function diffDaysIso(dueStr: string | null | undefined, todayStr: string): numbe
 }
 
 function effectiveDueDate(card: V2MerchantCard): string | null {
-  const raw = (card.next_todo_due_date ?? card.next_follow_up_at ?? "").trim();
+  const source =
+    card.next_todo_due_date !== undefined ? card.next_todo_due_date : card.next_follow_up_at;
+  const raw = (source ?? "").trim();
   return raw ? raw.slice(0, 10) : null;
 }
 
-function scheduleSortTuple(card: V2MerchantCard, todayStr: string): [number, number] {
+function effectiveTodoSchedule(
+  card: V2MerchantCard,
+  todayStr: string,
+): { due: string | null; diff: number | null } {
   const due = effectiveDueDate(card);
   const diff = diffDaysIso(due, todayStr);
+  // If a merchant is already in immediate "todo" bucket while also holding a future follow-up date,
+  // the immediate trigger (manual immediate todo, 72h reply, or AI immediate todo) takes precedence.
+  if (inferFollowUpStatus(card) === "todo" && diff !== null && diff > 0) {
+    return { due: null, diff: null };
+  }
+  return { due, diff };
+}
+
+function resolvedManualOpenCount(card: V2MerchantCard): number {
+  if (typeof card.manual_open_todo_count === "number") {
+    return card.manual_open_todo_count;
+  }
+  const totalOpen = card.open_todo_count ?? 0;
+  const aiOpen = card.ai_open_todo_count ?? 0;
+  return Math.max(0, totalOpen - aiOpen);
+}
+
+function resolvedManualImmediateCount(card: V2MerchantCard): number {
+  if (typeof card.manual_immediate_todo_count === "number") {
+    return card.manual_immediate_todo_count;
+  }
+  if (card.follow_up_badge?.startsWith("AI待办")) {
+    return 0;
+  }
+  return resolvedManualOpenCount(card);
+}
+
+function resolvedAiImmediateCount(card: V2MerchantCard): number {
+  if (typeof card.ai_immediate_todo_count === "number") {
+    return card.ai_immediate_todo_count;
+  }
+  return card.ai_open_todo_count ?? 0;
+}
+
+function scheduleSortTuple(card: V2MerchantCard, todayStr: string): [number, number] {
+  const { diff } = effectiveTodoSchedule(card, todayStr);
   if (diff !== null && diff < 0) {
     return [0, diff];
   }
   if (diff === 0) {
     return [1, 0];
   }
-  if (diff === null && (card.open_todo_count ?? 0) > 0) {
-    return [2, -(card.open_todo_count ?? 1)];
+  const manualImmediate = resolvedManualImmediateCount(card);
+  if (diff === null && manualImmediate > 0) {
+    return [2, -manualImmediate];
   }
   const status = inferFollowUpStatus(card);
-  if (diff === null && status === "todo") {
+  if (diff === null && status === "todo" && card.awaiting_reply) {
     return [3, card.silent_hours ?? 999999];
   }
-  if (diff !== null && diff > 0) {
-    return [4, diff];
+  const aiImmediate = resolvedAiImmediateCount(card);
+  if (diff === null && (aiImmediate > 0 || (card.open_todo_count ?? 0) > 0)) {
+    return [4, -(aiImmediate || card.open_todo_count || 1)];
   }
-  return [5, card.silent_hours ?? 999999];
+  if (diff !== null && diff > 0) {
+    return [5, diff];
+  }
+  return [6, card.silent_hours ?? 999999];
 }
 
 export function compareTodoChronology(
@@ -122,6 +174,39 @@ export function compareTodoChronology(
 ): number {
   const [ar, asub] = scheduleSortTuple(a, todayStr);
   const [br, bsub] = scheduleSortTuple(b, todayStr);
+  if (ar !== br) return ar - br;
+  if (asub !== bsub) return asub - bsub;
+  return (a.silent_hours ?? 999999) - (b.silent_hours ?? 999999);
+}
+
+function orderedSortTuple(card: V2MerchantCard, todayStr: string): [number, number] {
+  const due = effectiveDueDate(card);
+  const diff = diffDaysIso(due, todayStr);
+  if ((diff !== null && diff <= 0) || (diff === null && (card.open_todo_count ?? 0) > 0)) {
+    return [0, diff ?? 0];
+  }
+  const intents = card.unverified_intent_count ?? 0;
+  if (intents > 0) {
+    return [1, -intents];
+  }
+  if (diff !== null && diff > 0) {
+    return [2, diff];
+  }
+  const lastOrderDiff = diffDaysIso(card.last_order_date, todayStr);
+  if (lastOrderDiff !== null) {
+    const daysSinceOrder = Math.max(0, -lastOrderDiff);
+    return [3, -daysSinceOrder];
+  }
+  return [4, card.silent_hours ?? 999999];
+}
+
+export function compareOrderedMerchants(
+  a: V2MerchantCard,
+  b: V2MerchantCard,
+  todayStr: string,
+): number {
+  const [ar, asub] = orderedSortTuple(a, todayStr);
+  const [br, bsub] = orderedSortTuple(b, todayStr);
   if (ar !== br) return ar - br;
   if (asub !== bsub) return asub - bsub;
   return (a.silent_hours ?? 999999) - (b.silent_hours ?? 999999);
@@ -149,7 +234,7 @@ export function groupTodoMerchantsBySchedule(
   };
 
   for (const card of sorted) {
-    const diff = diffDaysIso(effectiveDueDate(card), todayStr);
+    const { diff } = effectiveTodoSchedule(card, todayStr);
     if (diff === null || diff <= 0) {
       buckets.today.push(card);
     } else if (diff === 1) {
@@ -175,13 +260,15 @@ export function formatCompactScheduleTag(
   if (card.stage === "暂缓" || card.stage === "无效") {
     return { text: "已暂缓", tone: "muted" };
   }
-  const status = inferFollowUpStatus(card);
-  if (status === "pending_confirm") {
-    const cnt = card.suggested_todo_count ?? 0;
-    return { text: cnt > 0 ? `待确认 ${cnt}` : "待确认", tone: "today" };
+  if (card.stage === "备货中") {
+    const needsCheck = (card.open_todo_count ?? 0) > 0 || (card.unverified_intent_count ?? 0) > 0;
+    return {
+      text: card.follow_up_badge || "已下单",
+      tone: needsCheck ? "today" : "muted",
+    };
   }
-  const due = effectiveDueDate(card);
-  const diff = diffDaysIso(due, todayStr);
+  const status = inferFollowUpStatus(card);
+  const { due, diff } = effectiveTodoSchedule(card, todayStr);
   if (diff !== null && due) {
     if (diff < 0) return { text: `逾期 ${Math.abs(diff)}天`, tone: "urgent" };
     if (diff === 0) return { text: "今天", tone: "today" };
@@ -189,8 +276,13 @@ export function formatCompactScheduleTag(
     if (diff <= 7) return { text: `${diff}天后`, tone: "upcoming" };
     return { text: due.slice(5), tone: "muted" };
   }
+  if (status === "todo" && card.awaiting_reply && resolvedManualImmediateCount(card) === 0) {
+    return { text: card.follow_up_badge || "私聊待回", tone: "today" };
+  }
   if ((card.open_todo_count ?? 0) > 0) {
-    return { text: "尽快", tone: "today" };
+    const isAiOnly =
+      resolvedManualImmediateCount(card) === 0 && resolvedAiImmediateCount(card) > 0;
+    return { text: isAiOnly ? "AI待办" : "尽快", tone: "today" };
   }
   if (status === "todo" && card.awaiting_reply) {
     return { text: card.follow_up_badge || "私聊待回", tone: "today" };
@@ -206,15 +298,15 @@ function matchesFilter(
   suspectedOnly = false,
 ): boolean {
   const status = inferFollowUpStatus(card);
-  if (statusFilter === "pending_confirm") {
-    if (status !== "pending_confirm") return false;
-  } else if (statusFilter === "todo") {
+  if (statusFilter === "todo") {
     if (status !== "todo" && status !== "scheduled") return false;
+  } else if (statusFilter === "ordered") {
+    if (status !== "ordered") return false;
   } else if (statusFilter === "archived") {
     if (status !== "archived") return false;
   } else {
-    // statusFilter === "active": exclude archived unless user explicitly searches
-    if (status === "archived" && !needle) return false;
+    // statusFilter === "unconverted": strictly pre-conversion stages
+    if (status === "ordered" || status === "archived") return false;
   }
 
   if (suspectedOnly && !isSuspectedNonMerchant(card)) {
@@ -226,8 +318,15 @@ function matchesFilter(
   }
 
   if (needle) {
+    const memberText = (card.linked_members || [])
+      .map((m) => `${m.display_name} ${m.copy_name} ${m.role_label}`)
+      .join(" ")
+      .toLowerCase();
     return (
       (card.display_name || "").toLowerCase().includes(needle) ||
+      (card.copy_name || "").toLowerCase().includes(needle) ||
+      (card.contact_note || card.manual_note || "").toLowerCase().includes(needle) ||
+      memberText.includes(needle) ||
       (card.goods_summary || "").toLowerCase().includes(needle) ||
       (card.blocker || "").toLowerCase().includes(needle) ||
       (card.next_action || "").toLowerCase().includes(needle)
@@ -296,9 +395,11 @@ export function filterMerchants(
     }
   }
 
+  const refToday = opts.todayStr || beijingOffsetDate(0);
   if (opts.statusFilter === "todo") {
-    const refToday = opts.todayStr || beijingOffsetDate(0);
     matched.sort((a, b) => compareTodoChronology(a, b, refToday));
+  } else if (opts.statusFilter === "ordered") {
+    matched.sort((a, b) => compareOrderedMerchants(a, b, refToday));
   }
 
   if (pinnedCard && !pinnedMatched) {
@@ -324,6 +425,8 @@ function recomputeCounts(items: V2MerchantCard[]): Pick<
     pending_confirm: 0,
     todo: 0,
     scheduled: 0,
+    unconverted: 0,
+    ordered: 0,
     active: 0,
     archived: 0,
   };
@@ -336,10 +439,13 @@ function recomputeCounts(items: V2MerchantCard[]): Pick<
     const status = inferFollowUpStatus(card);
     if (status === "archived") {
       status_counts.archived += 1;
+    } else if (status === "ordered") {
+      status_counts.ordered += 1;
+      status_counts.active += 1;
     } else {
+      status_counts.unconverted += 1;
       status_counts.active += 1;
       if (status === "todo") status_counts.todo += 1;
-      else if (status === "pending_confirm") status_counts.pending_confirm += 1;
       else if (status === "scheduled") status_counts.scheduled += 1;
     }
     if (status === "todo") {
@@ -367,6 +473,21 @@ export function mergeMerchantList(
     ...recomputeCounts(nextItems),
     items: nextItems,
   };
+}
+
+export function resolveNextActiveIdAfterUpdate(
+  prevVisibleItems: V2MerchantCard[],
+  nextVisibleItems: V2MerchantCard[],
+  currentActiveId: string | null,
+): string | null {
+  if (!nextVisibleItems.length) return null;
+  if (!currentActiveId) return nextVisibleItems[0].contact_id;
+  if (nextVisibleItems.some((item) => item.contact_id === currentActiveId)) {
+    return currentActiveId;
+  }
+  const prevIndex = prevVisibleItems.findIndex((item) => item.contact_id === currentActiveId);
+  if (prevIndex < 0) return nextVisibleItems[0].contact_id;
+  return nextVisibleItems[Math.min(prevIndex, nextVisibleItems.length - 1)].contact_id;
 }
 
 export function removeMerchantFromList(

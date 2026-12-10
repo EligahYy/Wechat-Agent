@@ -157,7 +157,7 @@ def test_buyer_pulled_small_docking_group_classifies_roles_and_seeds_merchant_ic
     assert card["stage"] == "待破冰"
     todos = conn.execute("SELECT title, status, dedupe_key FROM merchant_todos WHERE contact_id='c_chen'").fetchall()
     assert len(todos) == 1
-    assert todos[0]["status"] == "suggested"
+    assert todos[0]["status"] == "open"
     assert todos[0]["dedupe_key"] == "icebreak:c_chen"
     # Buyer and provider must NOT get merchant cards or todos
     assert conn.execute("SELECT COUNT(*) FROM merchant_cards WHERE contact_id IN ('c_buyer', 'c_provider')").fetchone()[0] == 0

@@ -44,13 +44,20 @@ export function MerchantQueuePane({
     const isSelected = activeId === m.contact_id;
     const isPinnedOut = isSelected && pinnedOutOfFilter;
     const tag = formatCompactScheduleTag(m, todayStr);
-    const previewText = m.next_todo_title
-      ? m.next_todo_title
-      : m.next_action
-        ? m.next_action
-        : m.blocker
-          ? `卡点：${m.blocker}`
-          : m.summary || m.goods_summary || "点击查看沟通详情";
+    const previewText =
+      m.stage === "备货中"
+        ? m.next_todo_title ||
+          m.next_action ||
+          ((m.unverified_intent_count ?? 0) > 0
+            ? "有新备货意向待核实单号，点击查看备货档案"
+            : m.goods_summary || m.route_quote || m.summary || "点击查看备货档案与下单记录")
+        : m.next_todo_title
+          ? m.next_todo_title
+          : m.next_action
+            ? m.next_action
+            : m.blocker
+              ? `卡点：${m.blocker}`
+              : m.summary || m.goods_summary || "点击查看沟通详情";
 
     return (
       <button

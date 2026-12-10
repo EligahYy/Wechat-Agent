@@ -6,9 +6,13 @@ import re
 import sqlite3
 import uuid
 
-from ..contacts.conversations import CONTACT_CONVERSATIONS_SQL, conversation_params
-from ..source.contracts import ContactKey
 from ..time_utils import beijing_day_str, beijing_today
+from .company_links import (
+    load_company_link_maps,
+    resolve_cluster_conversations,
+    resolve_company_cluster_ids,
+)
+from .follow_up_rules import clear_presales_ai_todos
 
 VALID_CHANNELS: tuple[str, ...] = ("海运", "班列", "卡航")
 VALID_CHANNEL_SET: set[str] = set(VALID_CHANNELS)
@@ -57,6 +61,42 @@ def _compact_snippet(body: str, order_no: str) -> str:
     return cleaned[:80]
 
 
+def withdraw_open_verify_intent_todos_if_clear(
+    conn: sqlite3.Connection,
+    account_id: str,
+    contact_id: str,
+) -> int:
+    """Delete active AI verify_intent:* todos when the merchant company has 0 unverified_intent entries left."""
+    _, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+    ph = ",".join("?" for _ in cluster_ids)
+    remaining = conn.execute(
+        f"""
+        SELECT 1
+        FROM merchant_demand_entries
+        WHERE account_id = ?
+          AND contact_id IN ({ph})
+          AND order_status = 'unverified_intent'
+          AND category = '备货意向'
+        LIMIT 1
+        """,
+        [account_id, *cluster_ids],
+    ).fetchone()
+    if remaining is not None:
+        return 0
+    cur = conn.execute(
+        f"""
+        DELETE FROM merchant_todos
+        WHERE account_id = ?
+          AND contact_id IN ({ph})
+          AND status IN ('open', 'suggested')
+          AND source = 'ai'
+          AND COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
+        """,
+        [account_id, *cluster_ids],
+    )
+    return int(cur.rowcount or 0)
+
+
 def reconcile_single_unverified_intent(
     conn: sqlite3.Connection,
     account_id: str,
@@ -64,20 +104,22 @@ def reconcile_single_unverified_intent(
     order_no: str,
     order_date: str,
 ) -> bool:
-    """When a new EU-FH order arrives and the merchant has exactly 1 prior/same-day unverified intent,
-    auto-convert it and withdraw any unconfirmed 'suggested' verify_intent todo.
+    """When a new EU-FH order arrives and the merchant company has exactly 1 prior/same-day unverified intent,
+    auto-convert it and withdraw any active AI verify_intent todo.
     """
+    primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+    ph = ",".join("?" for _ in cluster_ids)
     rows = conn.execute(
-        """
+        f"""
         SELECT entry_id, dedupe_key
         FROM merchant_demand_entries
         WHERE account_id = ?
-          AND contact_id = ?
+          AND contact_id IN ({ph})
           AND order_status = 'unverified_intent'
           AND category = '备货意向'
           AND event_date <= ?
         """,
-        (account_id, contact_id, order_date),
+        [account_id, *cluster_ids, order_date],
     ).fetchall()
     if len(rows) != 1:
         return False
@@ -92,15 +134,17 @@ def reconcile_single_unverified_intent(
         (f"已自动关联平台单 {order_no}", target["entry_id"]),
     )
     conn.execute(
-        """
+        f"""
         DELETE FROM merchant_todos
         WHERE account_id = ?
-          AND contact_id = ?
-          AND status = 'suggested'
+          AND contact_id IN ({ph})
+          AND status IN ('open', 'suggested')
+          AND source = 'ai'
           AND dedupe_key = ?
         """,
-        (account_id, contact_id, f"verify_intent:{target['dedupe_key']}"),
+        [account_id, *cluster_ids, f"verify_intent:{target['dedupe_key']}"],
     )
+    withdraw_open_verify_intent_todos_if_clear(conn, account_id, primary_id)
     return True
 
 
@@ -115,6 +159,15 @@ def _advance_card_on_new_order(
         (account_id, contact_id),
     ).fetchone()
     if card is None:
+        conn.execute(
+            """
+            INSERT INTO merchant_cards (
+                account_id, contact_id, stage, stage_locked, summary, analysis_version, updated_at
+            ) VALUES (?, ?, '备货中', 0, '已识别平台 EU-FH 发货单号，转入已下单低频复购跟进', 2, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))
+            """,
+            (account_id, contact_id, msg_sent_at),
+        )
+        clear_presales_ai_todos(conn, account_id, contact_id)
         return False
     st = card["stage"]
     woken = False
@@ -133,6 +186,7 @@ def _advance_card_on_new_order(
         """,
         (msg_sent_at, account_id, contact_id),
     )
+    clear_presales_ai_todos(conn, account_id, contact_id)
     return woken
 
 
@@ -142,8 +196,9 @@ def backfill_merchant_shipments(
     contact_id: str | None = None,
 ) -> dict[str, int]:
     """Scan local SQLite messages chronologically and lock first-seen EU-FH batches."""
+    member_to_primary, primary_to_members = load_company_link_maps(conn, account_id)
     if contact_id:
-        merchant_ids = [contact_id]
+        merchant_ids = [member_to_primary.get(contact_id, contact_id)]
     else:
         rows = conn.execute(
             """
@@ -152,19 +207,18 @@ def backfill_merchant_shipments(
             """,
             (account_id,),
         ).fetchall()
-        merchant_ids = [r["contact_id"] for r in rows]
+        merchant_ids = list(
+            dict.fromkeys(member_to_primary.get(r["contact_id"], r["contact_id"]) for r in rows)
+        )
 
     orders_found = 0
     orders_inserted = 0
     merchants_woken = 0
 
     for cid in merchant_ids:
-        key = ContactKey(account_id=account_id, contact_id=cid)
-        conv_rows = conn.execute(
-            CONTACT_CONVERSATIONS_SQL,
-            conversation_params(key),
-        ).fetchall()
-        conv_ids = [r[0] for r in conv_rows]
+        cluster_ids = [cid, *primary_to_members.get(cid, [])]
+        cluster_set = set(cluster_ids)
+        conv_ids = sorted(resolve_cluster_conversations(conn, account_id, cluster_ids))
         if not conv_ids:
             continue
         placeholders = ",".join("?" for _ in conv_ids)
@@ -180,16 +234,18 @@ def backfill_merchant_shipments(
             (account_id, *conv_ids),
         ).fetchall()
 
-        # Prevent cross-merchant attribution in shared multi-merchant groups
+        # Prevent cross-company attribution in shared multi-company groups
         shared_groups: set[str] = set()
         for conv_id in conv_ids:
             if conv_id.endswith("@chatroom"):
                 m_cnt = conn.execute(
                     """
-                    SELECT COUNT(DISTINCT s.contact_id)
+                    SELECT COUNT(DISTINCT COALESCE(cl.primary_contact_id, s.contact_id))
                     FROM members s
                     JOIN contacts c
                       ON c.account_id = s.account_id AND c.contact_id = s.contact_id
+                    LEFT JOIN merchant_company_links cl
+                      ON cl.account_id = s.account_id AND cl.member_contact_id = s.contact_id
                     WHERE s.account_id = ? AND s.conversation_id = ? AND c.role = 'merchant' AND c.is_self = 0
                     """,
                     (account_id, conv_id),
@@ -197,9 +253,21 @@ def backfill_merchant_shipments(
                 if m_cnt >= 2:
                     shared_groups.add(conv_id)
 
+        c_ph = ",".join("?" for _ in cluster_ids)
+        existing_orders = {
+            r[0]
+            for r in conn.execute(
+                f"""
+                SELECT order_no FROM merchant_demand_entries
+                WHERE account_id = ? AND contact_id IN ({c_ph}) AND order_no != ''
+                """,
+                [account_id, *cluster_ids],
+            ).fetchall()
+        }
+
         seen_for_merchant: set[str] = set()
         for msg in msg_rows:
-            if msg["conversation_id"] in shared_groups and msg["sender_id"] != cid:
+            if msg["conversation_id"] in shared_groups and msg["sender_id"] not in cluster_set:
                 continue
             body = msg["body"] or ""
             found = extract_eu_fh_orders(body)
@@ -213,6 +281,8 @@ def backfill_merchant_shipments(
                     continue
                 seen_for_merchant.add(order_no)
                 orders_found += 1
+                if order_no in existing_orders:
+                    continue
                 summary = _compact_snippet(body, order_no)
                 dedupe_key = f"order:{order_no}"
                 cur = conn.execute(
@@ -236,6 +306,7 @@ def backfill_merchant_shipments(
                     ),
                 )
                 if cur.rowcount > 0:
+                    existing_orders.add(order_no)
                     orders_inserted += 1
                     reconcile_single_unverified_intent(conn, account_id, cid, order_no, event_date)
                     if _advance_card_on_new_order(conn, account_id, cid, msg["sent_at"]):
