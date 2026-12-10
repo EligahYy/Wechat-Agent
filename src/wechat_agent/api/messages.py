@@ -38,6 +38,31 @@ def _cursor(value,scope,marker):
 
 def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_size=50,cursor=None,before_cursor=None,focus_id=None,focus_latest=False,day=None,date_latest=False):
     sources=timeline_sources(conn,account_id,contact_id,conversation_id)
+    preserve_rooms:set[str]=set()
+    if day and focus_id and conversation_id is None:
+        focus_row=conn.execute(
+            "SELECT m.conversation_id, v.kind, v.title FROM messages m "
+            "JOIN conversations v ON v.account_id=m.account_id AND v.conversation_id=m.conversation_id "
+            "WHERE m.account_id=? AND m.message_id=? AND m.kind NOT IN ('system','revoke')",
+            (account_id,focus_id),
+        ).fetchone()
+        if focus_row is not None:
+            fcid=focus_row['conversation_id']
+            known_ids={row['conversation_id'] for row in sources}
+            if fcid in known_ids:
+                preserve_rooms.add(fcid)
+            elif focus_row['kind']=='group':
+                is_mem=conn.execute(
+                    "SELECT 1 FROM members WHERE account_id=? AND conversation_id=? AND contact_id=?",
+                    (account_id,fcid,contact_id),
+                ).fetchone()
+                if is_mem is not None:
+                    from ..contacts.names import fallback_group_titles,present_source_title
+                    title=present_source_title(focus_row['title'],fcid)
+                    if not title:
+                        title=fallback_group_titles(conn,account_id,[fcid]).get(fcid,'')
+                    sources=sorted([*sources,{'conversation_id':fcid,'kind':'group','title':title}],key=lambda r:(r['kind'],r['conversation_id']))
+                    preserve_rooms.add(fcid)
     q=q.strip()
     scope=[account_id,contact_id,q,conversation_id,page_size]+([day] if day else [])
     revision=conn.execute('SELECT COALESCE(MAX(rowid),0) FROM message_revisions WHERE account_id=?',(account_id,)).fetchone()[0]
@@ -45,7 +70,7 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
     if sum(bool(value) for value in (cursor,before_cursor,focus_id,focus_latest,date_latest))>1:raise OperationError('message_navigation_invalid',422)
     last=_cursor(cursor,scope,marker) if cursor else _cursor(before_cursor,[*scope,'before'],marker) if before_cursor else None
     bounds=day_bounds(day) if day else None
-    scope_where,params=message_scope(conn,account_id,contact_id,sources=sources,conversation_id=conversation_id,bounds=bounds)
+    scope_where,params=message_scope(conn,account_id,contact_id,sources=sources,conversation_id=conversation_id,bounds=bounds,preserve_rooms=preserve_rooms)
     clauses=[scope_where]
     if q:
         if len(q)>=3 and any(char.isalnum() for char in q):
@@ -66,7 +91,8 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
         return f" AND ({ORDER}{operator}? OR ({ORDER}=? AND m.message_id{operator}?))",[row['order_time'],row['order_time'],row['message_id']]
     target=None
     if focus_id or focus_latest or date_latest:
-        candidates=select(('' if date_latest else ' AND m.sender_id=?')+(' AND m.message_id=?' if focus_id else ''),([] if date_latest else [contact_id])+([focus_id] if focus_id else []),descending=True,limit=1)
+        only_contact_sender=not (date_latest or (day and focus_id))
+        candidates=select(('' if not only_contact_sender else ' AND m.sender_id=?')+(' AND m.message_id=?' if focus_id else ''),([] if not only_contact_sender else [contact_id])+([focus_id] if focus_id else []),descending=True,limit=1)
         if focus_id and not candidates:raise OperationError('message_focus_not_found',404)
         target=candidates[0] if candidates else None
     if target:

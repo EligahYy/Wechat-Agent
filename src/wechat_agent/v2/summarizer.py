@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+import hashlib
+import uuid
+from datetime import date, datetime, timezone
+from ..time_utils import beijing_day_str, beijing_today
 import json
 import logging
 from pathlib import Path
@@ -20,43 +23,85 @@ from ..model.settings import read_saved
 from ..source.contracts import ContactKey
 from ..storage.db import open_existing_db
 from .context_loader import format_transcript, load_merchant_context
+from .shipment_scanner import (
+    backfill_merchant_shipments,
+    extract_eu_fh_orders,
+    normalize_channel,
+    reconcile_single_unverified_intent,
+)
 
 logger = logging.getLogger(__name__)
 
 Stage = Literal["待破冰", "需求沟通", "询价中", "方案对接", "备货中", "暂缓", "无效"]
 STAGES: tuple[str, ...] = ("待破冰", "需求沟通", "询价中", "方案对接", "备货中", "暂缓", "无效")
+ACTIVE_STAGES: set[str] = {"待破冰", "需求沟通", "询价中", "方案对接", "备货中"}
 VALID_STAGES: set[str] = set(STAGES)
 VALID_ROLES: set[str] = {"merchant", "provider", "platform", "unknown"}
+DEMAND_CATEGORIES: tuple[str, ...] = ("发货批次", "备货意向")
+VALID_DEMAND_CATEGORIES: set[str] = set(DEMAND_CATEGORIES)
+CURRENT_ANALYSIS_VERSION: int = 2
 
-SUMMARIZE_PROMPT = """你是跨境电商“欧区半托管头程备货”业务助手。
-请阅读商家的【已有档案】和【近期微信沟通】（含当前日期），输出最新状态 JSON。
+SUMMARIZE_PROMPT = """你是平台“欧区半托管头程备货”产品助手，代表【平台头程产品经理】跟进促单，只关心【平台侧未闭环线索】与【平台发货批次沉淀】，不介入商家与服务商的日常对接细节。
+请阅读商家的【已有档案】、【已有待执行待办】和【近期微信沟通】（标注了 `私聊` 或 `群:...`，以及发言人身份：`商家` / `我方` / `服务商` / `平台同事`），输出最新状态 JSON。
 
-【高价值业务白名单（只提取这些内容）】
-- 货品/品类/货量（箱数、方数 CBM、重量、SKU 备货计划）
-- 欧区目的国/海外仓/头程渠道（海卡、海派、空派、铁派）与最新报价、时效、截单/入仓要求
-- 影响发头程决策的真实卡点（比价、账期、合规/VAT/CE/EPR、等平台审核、等工厂出货）
+【平台头程三渠道口径（严禁使用其他渠道名）】
+- 海运 / 班列 / 卡航
 
-【无价值噪声黑名单（必须忽略，严禁硬总结为卡点或进展）】
-- 日常寒暄、表情、节日问候、闲聊
-- 机器人/AI客服自动播报、发面单、打单、尾程派送、售后退件、开票账单杂项
-- 与欧区头程备货无关的广告、群公告或他人对话
+【高价值业务白名单】
+- 平台发货批次：带 `EU-FH` 开头平台发货单号的备货批次（单号、货品/箱数/方数、目的国、渠道）
+- 平台未下单备货意向：尚未出 `EU-FH` 单号、但商家明确提了箱数/方数/重量或目的国的备货计划
+- 需平台介入的发货前头程线索：平台政策/补贴减免规则确认、平台系统下单受阻、嫌平台价格高/时效慢面临走外部货代流失、私聊找我方询价或拉群
+
+【严禁生成待办与严禁写入 blocker 的黑名单】
+- 三方群日常服务商对接：`服务商` 或 `平台同事` 或 `我方` **已经回复报价/时效/截单**的问题（如商家问什么价格、服务商已回复元/kg），表示已解答闭环，**严禁生成待办**！群内常规订舱留位、入仓操作细节归服务商负责，严禁生成待办。
+- 刚提货量无异议的备货意向：只记入 `demand_entries`（`category="备货意向"`），**严禁**为此生成“核实平台未下单”待办（系统满 48 小时未出单会自动巡检提醒）。
+- 发货后履约细节：清关单证对接、海关查验进度、船名航次、仓库复测/面单/箱唛、财务付款/账期/开票、尾程派送、售后退件、系统打单接口报错，一律忽略，严禁写入 blocker、demand_entries 或 suggested_todos。
+- 日常寒暄、表情、机器人播报、与欧区头程无关的对话。
 
 要求：
 1. has_business_update（布尔值，最先判断）：
-   - 若【近期微信沟通】中**包含**上述白名单相关的有效进展或明确意向变化，返回 true；
-   - 若全是黑名单噪声或无头程相关新进展，必须返回 false，严禁强行编造 blocker 或改写已有事实。
+   - 若【近期微信沟通】中包含上述白名单相关的有效进展、新批次/新意向、或报价已更新，返回 true；
+   - 若全是发货后履约杂项或无关寒暄，必须返回 false。
 2. stage 必须从以下 7 个值中选最符合当前进展的一个：
    - 待破冰 / 需求沟通 / 询价中 / 方案对接 / 备货中 / 暂缓 / 无效
-   - 如果对方明确不做欧区/已流失/纯广告推销，请标为“无效”或“暂缓”。
+   - 若已有 `EU-FH` 平台发货单号且仍在活跃合作，优先标为“备货中”；若对方明确不做欧区或纯广告推销，标为“无效”或“暂缓”。
 3. suggested_role：辅助判断对方真实身份（merchant=有发货需求的跨境商家；provider=同行货代/报关行/海外仓服务商；platform=平台方/官方运营；unknown=生活好友/无关人员）。
 4. role_reason：若 suggested_role 不是 merchant，用 15 字以内说明判断依据（否则留空）。
 5. goods_summary：一句话概括货品/品类/货量（不确定则留空）。
-6. route_quote：结合当前日期概括最新目的国/仓库/渠道及报价或截单要求，勿把数月前过期报价当最新报价（没有则留空）。
-7. blocker：一句话指出商家当前没下单的最大真实卡点（无明显卡点则留空，严禁把闲聊/杂项写成卡点）。
-8. summary：用 40~100 字总结最近头程沟通进展和下一步该跟进什么。
+6. route_quote：结合当前日期概括最新目的国及三渠道（海运/班列/卡航）报价或时效信息（含服务商最新报出的价格；没有则留空）。
+7. blocker：一句话指出商家当前【未下 EU-FH 平台单前】需平台关注的阻碍（如待确认平台补贴政策、嫌平台海运慢/卡航贵对比外部货代；若服务商已正常报价推进且无卡点则留空 ""）。
+8. summary：用 40~100 字总结最近发货前头程沟通进展（明确写出服务商是否已报价）和下一步平台侧重点。
 9. evidence_msg_ids：挑出 1~3 条最能支撑上述结论的消息方括号内 ID（必须是原文里出现过的 ID）。
+10. demand_entries（数组，0~5 条）：仅记录明确发货批次或未下单备货意向，每条包含：
+    - event_date（YYYY-MM-DD，取对应消息日期）
+    - category（仅限 `发货批次` 或 `备货意向`：有 `EU-FH` 单号填 `发货批次`，无单号但有明确箱数/方数计划填 `备货意向`）
+    - order_no（如 `EU-FH2611120002013`，无单号填 ""）
+    - channel（仅限 `海运` / `班列` / `卡航`，无法判断填 ""）
+    - summary（15~60 字精简备货事实：目的国+货量+渠道，严禁写清关/查验/付款细节）
+    - evidence_msg_ids（1~2 条原文消息 ID）
+11. suggested_todos（数组，0~2 条）：**宁缺毋滥**！仅针对当前**仍未回复闭环**且**必须平台介入**的事项生成待办：
+    - `(私聊)` 中商家询问欧区头程价格/时效/渠道/拉群且 `我方` 尚未回复；
+    - `(群:...)` 中商家询问**平台政策/补贴减免（如平台下单减附加费）/系统下单问题**尚未获解答，或商家嫌平台贵/慢有**走外部货代流失风险**需平台协调，或商家 `@我方` 未回；
+    - `(群:...)` 由平台同事/买手刚拉群介绍新商家（stage 仍为 `待破冰`），且 `我方` 与 `服务商` 尚未开口破冰了解货品与目的国需求时，可生成 1 条新客破冰待办。
+    - 凡已被 `服务商` / `平台同事` / `我方` 回复解答的问题、或【已有待执行待办】中已有的事项，严禁输出！（无待办时返回空数组 `[]`）
+    - 每条包含：title（8~50 字明确动作）、due_date（YYYY-MM-DD 或 ""）、evidence_msg_id（触发该待办的原文消息 ID）。
 
-仅返回合法 JSON 对象，字段名固定为：has_business_update, stage, suggested_role, role_reason, goods_summary, route_quote, blocker, summary, evidence_msg_ids。"""
+仅返回合法 JSON 对象，字段名固定为：has_business_update, stage, suggested_role, role_reason, goods_summary, route_quote, blocker, summary, evidence_msg_ids, demand_entries, suggested_todos。"""
+
+
+class DemandEntryDraft(BaseModel):
+    event_date: str = ""
+    category: str = "备货意向"
+    order_no: str = ""
+    channel: str = ""
+    summary: str = ""
+    evidence_msg_ids: list[str] = Field(default_factory=list)
+
+
+class TodoDraft(BaseModel):
+    title: str = ""
+    due_date: str = ""
+    evidence_msg_id: str = ""
 
 
 class CardUpdate(BaseModel):
@@ -69,6 +114,8 @@ class CardUpdate(BaseModel):
     blocker: str = ""
     summary: str = ""
     evidence_msg_ids: list[str] = Field(default_factory=list)
+    demand_entries: list[DemandEntryDraft] = Field(default_factory=list)
+    suggested_todos: list[TodoDraft] = Field(default_factory=list)
 
 
 def extract_json(raw: str) -> dict:
@@ -195,14 +242,36 @@ async def call_chat_json(
     return await _post_chat_json(config, system_prompt, user_content, max_tokens=max_tokens)
 
 
-def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey):
+def _normalize_card_dict(card: dict) -> dict:
+    raw_ev = card.get("evidence_msg_ids")
+    if isinstance(raw_ev, str):
+        try:
+            parsed = json.loads(raw_ev)
+            card["evidence_msg_ids"] = parsed if isinstance(parsed, list) else []
+        except (ValueError, TypeError):
+            card["evidence_msg_ids"] = []
+    elif raw_ev is None:
+        card["evidence_msg_ids"] = []
+    return card
+
+
+def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey, *, force: bool = False):
     ctx = load_merchant_context(conn, key, limit=80)
     existing = conn.execute(
         "SELECT * FROM merchant_cards WHERE account_id=? AND contact_id=?",
         (key.account_id, key.contact_id),
     ).fetchone()
+    if (
+        not force
+        and existing is not None
+        and (existing["analysis_version"] or 0) >= CURRENT_ANALYSIS_VERSION
+        and ctx.last_message_id
+        and existing["last_analyzed_msg_id"]
+        and existing["last_analyzed_msg_id"] == ctx.last_message_id
+    ):
+        return _normalize_card_dict(dict(existing)), None
     if not ctx.lines or not ctx.has_substantive_content:
-        empty = dict(existing) if existing else {
+        empty = _normalize_card_dict(dict(existing)) if existing else {
             "account_id": key.account_id,
             "contact_id": key.contact_id,
             "stage": "待破冰",
@@ -213,7 +282,7 @@ def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey):
             "route_quote": "",
             "blocker": "",
             "summary": "近期无头程相关有效沟通" if ctx.lines else "暂无沟通记录",
-            "evidence_msg_ids": "[]",
+            "evidence_msg_ids": [],
             "manual_note": "",
             "tracking_numbers": "",
             "next_follow_up_at": None,
@@ -229,43 +298,147 @@ def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey):
         "blocker": existing["blocker"] if existing else "",
         "summary": existing["summary"] if existing else "",
     }
+    open_todos = [
+        r["title"]
+        for r in conn.execute(
+            "SELECT title FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='open' ORDER BY created_at DESC LIMIT 10",
+            (key.account_id, key.contact_id),
+        ).fetchall()
+    ]
     user_msg = (
         f"商家名称：{ctx.merchant_name}\n"
-        f"【已有档案】\n{json.dumps(old_view, ensure_ascii=False)}\n\n"
+        f"【已有档案】\n{json.dumps(old_view, ensure_ascii=False)}\n"
+        f"【已有待执行待办（勿重复生成）】\n{json.dumps(open_todos, ensure_ascii=False)}\n\n"
         f"【近期微信沟通（共 {len(ctx.lines)} 条）】\n{format_transcript(ctx.lines)}"
     )
     return None, (ctx, existing, old_view, user_msg)
 
 
-def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: dict) -> dict:
-    ctx, existing, old_view, _user_msg = prepared
+def _parse_card_update(raw: dict) -> CardUpdate:
     try:
-        parsed = CardUpdate.model_validate(raw)
-    except ValidationError as exc:
+        if hasattr(CardUpdate, "model_validate"):
+            return CardUpdate.model_validate(raw)
+        # Pydantic v1 fallback for lightweight test environments
+        if not isinstance(raw, dict):
+            raise ValueError("raw must be dict")
+        if "evidence_msg_ids" in raw and not isinstance(raw["evidence_msg_ids"], list):
+            raise ValueError("evidence_msg_ids must be list")
+        return CardUpdate.parse_obj(raw)
+    except (ValidationError, ValueError, TypeError) as exc:
         raise ModelCallError("output_invalid", f"模型返回字段格式异常: {exc}") from None
+
+
+def _sweep_unconfirmed_ai_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> None:
+    """清理上一轮模型生成的未确认建议待办（保留人工 open/done/dismissed 及巡检 verify_intent:/provider_timeout:/icebreak:）。"""
+    conn.execute(
+        """
+        DELETE FROM merchant_todos
+        WHERE account_id = ?
+          AND contact_id = ?
+          AND status = 'suggested'
+          AND source = 'ai'
+          AND COALESCE(dedupe_key, '') LIKE 'ai|%'
+        """,
+        (account_id, contact_id),
+    )
+
+
+def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: dict) -> dict:
+    ctx, _stale_existing, old_view, _user_msg = prepared
+    parsed = _parse_card_update(raw)
+
+    # 先在可写连接上跑确定性 EU-FH 扫描（锁定首次日期 + 唯一未下单意向核销）
+    backfill_merchant_shipments(conn, key.account_id, key.contact_id)
+
+    existing = conn.execute(
+        "SELECT * FROM merchant_cards WHERE account_id=? AND contact_id=?",
+        (key.account_id, key.contact_id),
+    ).fetchone()
 
     valid_ids = {line.message_id for line in ctx.lines}
     evidence = [mid for mid in parsed.evidence_msg_ids if mid in valid_ids][:3]
-
-    stage_locked = bool(existing["stage_locked"]) if existing else False
-    final_stage = (
-        existing["stage"]
-        if stage_locked
-        else (parsed.stage if parsed.stage in VALID_STAGES else old_view["stage"])
+    contact_role_row = conn.execute(
+        "SELECT role, role_locked FROM contacts WHERE account_id=? AND contact_id=?",
+        (key.account_id, key.contact_id),
+    ).fetchone()
+    is_locked_merchant = bool(
+        contact_role_row and contact_role_row["role"] == "merchant" and contact_role_row["role_locked"]
     )
-    suggested_role = parsed.suggested_role if parsed.suggested_role in VALID_ROLES else "merchant"
-    role_reason = parsed.role_reason.strip() if suggested_role != "merchant" else ""
+    if is_locked_merchant:
+        suggested_role = "merchant"
+        role_reason = ""
+    else:
+        suggested_role = parsed.suggested_role if parsed.suggested_role in VALID_ROLES else "merchant"
+        role_reason = parsed.role_reason.strip() if suggested_role != "merchant" else ""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
+    prev_stage = existing["stage"] if existing else "待破冰"
+    was_locked = bool(existing["stage_locked"]) if existing else False
+    prev_watermark = existing["last_analyzed_msg_id"] if existing else None
+    watermark_advanced = bool(prev_watermark and ctx.last_message_id and ctx.last_message_id != prev_watermark)
+    has_eu_fh_order = bool(
+        conn.execute(
+            """
+            SELECT 1 FROM merchant_demand_entries
+            WHERE account_id = ? AND contact_id = ?
+              AND order_status = 'ordered' AND order_no != ''
+            LIMIT 1
+            """,
+            (key.account_id, key.contact_id),
+        ).fetchone()
+    )
+
+    # 暂缓默认静默（含兼容历史「无效」）：不自动唤醒、不生成新建议待办（新 EU-FH 单已由前置扫描唤醒为「备货中」）
+    if prev_stage in {"暂缓", "无效"}:
+        conn.execute(
+            "DELETE FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='suggested'",
+            (key.account_id, key.contact_id),
+        )
+        conn.execute(
+            """
+            UPDATE merchant_cards
+            SET stage = '暂缓',
+                stage_locked = 1,
+                last_analyzed_msg_id = ?,
+                last_analyzed_at = ?,
+                analysis_version = ?
+            WHERE account_id = ? AND contact_id = ?
+            """,
+            (ctx.last_message_id, now, CURRENT_ANALYSIS_VERSION, key.account_id, key.contact_id),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM merchant_cards WHERE account_id=? AND contact_id=?",
+            (key.account_id, key.contact_id),
+        ).fetchone()
+        return dict(row)
+
+    # 计算阶段水线锁定
+    if was_locked:
+        if watermark_advanced and parsed.has_business_update and parsed.stage in ACTIVE_STAGES:
+            final_stage = "备货中" if has_eu_fh_order else parsed.stage
+            final_stage_locked = False
+        else:
+            final_stage = prev_stage
+            final_stage_locked = True
+    else:
+        candidate = parsed.stage if parsed.stage in VALID_STAGES else old_view["stage"]
+        final_stage = "备货中" if (has_eu_fh_order and candidate in ACTIVE_STAGES) else candidate
+        final_stage_locked = False
+
     if not parsed.has_business_update:
+        _sweep_unconfirmed_ai_todos(conn, key.account_id, key.contact_id)
         if existing:
             conn.execute(
                 """
                 UPDATE merchant_cards
-                SET last_analyzed_msg_id = ?, last_analyzed_at = ?, updated_at = ?
+                SET last_analyzed_msg_id = ?,
+                    last_analyzed_at = ?,
+                    analysis_version = ?,
+                    updated_at = ?
                 WHERE account_id = ? AND contact_id = ?
                 """,
-                (ctx.last_message_id, now, now, key.account_id, key.contact_id),
+                (ctx.last_message_id, now, CURRENT_ANALYSIS_VERSION, now, key.account_id, key.contact_id),
             )
         else:
             conn.execute(
@@ -274,13 +447,18 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
                     account_id, contact_id, stage, stage_locked,
                     goods_summary, route_quote, blocker, summary,
                     evidence_msg_ids, suggested_role, role_reason,
-                    last_analyzed_msg_id, last_analyzed_at, updated_at
-                ) VALUES (?, ?, '待破冰', 0, '', '', '', '近期无头程相关有效沟通', '[]', ?, ?, ?, ?, ?)
+                    last_analyzed_msg_id, last_analyzed_at, analysis_version, updated_at
+                ) VALUES (?, ?, '待破冰', 0, '', '', '', '近期无头程相关有效沟通', '[]', ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    key.account_id, key.contact_id,
-                    suggested_role, role_reason,
-                    ctx.last_message_id, now, now,
+                    key.account_id,
+                    key.contact_id,
+                    suggested_role,
+                    role_reason,
+                    ctx.last_message_id,
+                    now,
+                    CURRENT_ANALYSIS_VERSION,
+                    now,
                 ),
             )
         conn.commit()
@@ -296,10 +474,11 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
             account_id, contact_id, stage, stage_locked,
             goods_summary, route_quote, blocker, summary,
             evidence_msg_ids, suggested_role, role_reason,
-            last_analyzed_msg_id, last_analyzed_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            last_analyzed_msg_id, last_analyzed_at, analysis_version, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, contact_id) DO UPDATE SET
-            stage = CASE WHEN merchant_cards.stage_locked = 1 THEN merchant_cards.stage ELSE excluded.stage END,
+            stage = excluded.stage,
+            stage_locked = excluded.stage_locked,
             goods_summary = COALESCE(NULLIF(excluded.goods_summary, ''), merchant_cards.goods_summary),
             route_quote   = COALESCE(NULLIF(excluded.route_quote, ''),   merchant_cards.route_quote),
             blocker       = excluded.blocker,
@@ -309,17 +488,176 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
             role_reason = excluded.role_reason,
             last_analyzed_msg_id = excluded.last_analyzed_msg_id,
             last_analyzed_at = excluded.last_analyzed_at,
+            analysis_version = excluded.analysis_version,
             updated_at = excluded.updated_at
         """,
         (
-            key.account_id, key.contact_id, final_stage, int(stage_locked),
-            parsed.goods_summary.strip(), parsed.route_quote.strip(),
-            parsed.blocker.strip(), parsed.summary.strip(),
+            key.account_id,
+            key.contact_id,
+            final_stage,
+            int(final_stage_locked),
+            parsed.goods_summary.strip(),
+            parsed.route_quote.strip(),
+            parsed.blocker.strip(),
+            parsed.summary.strip(),
             json.dumps(evidence, ensure_ascii=False),
-            suggested_role, role_reason,
-            ctx.last_message_id, now, now,
+            suggested_role,
+            role_reason,
+            ctx.last_message_id,
+            now,
+            CURRENT_ANALYSIS_VERSION,
+            now,
         ),
     )
+
+    msg_date_by_id = {line.message_id: beijing_day_str(line.sent_at) for line in ctx.lines}
+    fallback_day = beijing_today().isoformat()
+
+    def _valid_iso_day(val: str | None) -> str | None:
+        raw_d = (val or "").strip()
+        if not raw_d:
+            return None
+        try:
+            return date.fromisoformat(raw_d[:10]).isoformat()
+        except ValueError:
+            return None
+
+    for entry in parsed.demand_entries[:5]:
+        entry_summary = entry.summary.strip()
+        if not entry_summary:
+            continue
+        ev_list = [mid for mid in entry.evidence_msg_ids if mid in valid_ids][:3]
+        ev_day = _valid_iso_day(entry.event_date) or (msg_date_by_id.get(ev_list[0]) if ev_list else None) or fallback_day
+        found_orders = extract_eu_fh_orders(entry.order_no or "") or extract_eu_fh_orders(entry_summary)
+        order_no = found_orders[0] if found_orders else ""
+        channel = normalize_channel(entry.channel or entry_summary)
+
+        if order_no:
+            cat = "发货批次"
+            order_status = "ordered"
+            dedupe_key = f"order:{order_no}"
+            existing_batch = conn.execute(
+                "SELECT entry_id, source FROM merchant_demand_entries WHERE account_id=? AND contact_id=? AND order_no=?",
+                (key.account_id, key.contact_id, order_no),
+            ).fetchone()
+            if existing_batch:
+                if existing_batch["source"] == "ai":
+                    conn.execute(
+                        """
+                        UPDATE merchant_demand_entries
+                        SET summary = ?,
+                            channel = CASE WHEN ? != '' THEN ? ELSE channel END
+                        WHERE entry_id = ?
+                        """,
+                        (entry_summary[:300], channel, channel, existing_batch["entry_id"]),
+                    )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO merchant_demand_entries (
+                        entry_id, account_id, contact_id, event_date, category,
+                        summary, evidence_msg_ids, source, dedupe_key,
+                        order_no, channel, order_status, resolution_note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ai', ?, ?, ?, ?, '', ?)
+                    """,
+                    (
+                        f"de-{uuid.uuid4().hex[:12]}",
+                        key.account_id,
+                        key.contact_id,
+                        ev_day,
+                        cat,
+                        entry_summary[:300],
+                        json.dumps(ev_list, ensure_ascii=False),
+                        dedupe_key,
+                        order_no,
+                        channel,
+                        order_status,
+                        now,
+                    ),
+                )
+                if cur.rowcount > 0:
+                    reconcile_single_unverified_intent(conn, key.account_id, key.contact_id, order_no, ev_day)
+        else:
+            # 备货意向：静默记入备货档案（不即时强塞“核实未下单”待办，满 48h 未出单由巡检自动建立）
+            cat = "备货意向"
+            order_status = "unverified_intent"
+            sig_part = ev_list[0] if ev_list else hashlib.sha1(entry_summary.encode("utf-8")).hexdigest()[:12]
+            dedupe_key = f"{ev_day}|备货意向|{sig_part}"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO merchant_demand_entries (
+                    entry_id, account_id, contact_id, event_date, category,
+                    summary, evidence_msg_ids, source, dedupe_key,
+                    order_no, channel, order_status, resolution_note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ai', ?, '', ?, ?, '', ?)
+                """,
+                (
+                    f"de-{uuid.uuid4().hex[:12]}",
+                    key.account_id,
+                    key.contact_id,
+                    ev_day,
+                    cat,
+                    entry_summary[:300],
+                    json.dumps(ev_list, ensure_ascii=False),
+                    dedupe_key,
+                    channel,
+                    order_status,
+                    now,
+                ),
+            )
+
+    # 动态收敛：先记录所有已被用户忽略（dismissed）的消息 ID，清理上一轮未确认的 ai|* 建议，再写入最新未闭环建议
+    dismissed_msg_ids = {
+        r[0]
+        for r in conn.execute(
+            "SELECT evidence_msg_id FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='dismissed' AND evidence_msg_id IS NOT NULL",
+            (key.account_id, key.contact_id),
+        ).fetchall()
+    }
+    _sweep_unconfirmed_ai_todos(conn, key.account_id, key.contact_id)
+    if final_stage != "待破冰":
+        conn.execute(
+            """
+            DELETE FROM merchant_todos
+            WHERE account_id = ?
+              AND contact_id = ?
+              AND status = 'suggested'
+              AND COALESCE(dedupe_key, '') LIKE 'icebreak:%'
+            """,
+            (key.account_id, key.contact_id),
+        )
+
+    if final_stage != "暂缓":
+        for todo in parsed.suggested_todos[:2]:
+            todo_title = todo.title.strip()
+            if not todo_title:
+                continue
+            ev_mid = todo.evidence_msg_id if todo.evidence_msg_id in valid_ids else None
+            if ev_mid and ev_mid in dismissed_msg_ids:
+                continue
+            due = _valid_iso_day(todo.due_date)
+            dedupe_key = f"ai|{ev_mid or 'none'}|{hashlib.sha1(todo_title.encode('utf-8')).hexdigest()[:12]}"
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO merchant_todos (
+                    todo_id, account_id, contact_id, title, due_date,
+                    status, source, evidence_msg_id, completion_note, dedupe_key,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'suggested', 'ai', ?, '', ?, ?, ?)
+                """,
+                (
+                    f"td-{uuid.uuid4().hex[:12]}",
+                    key.account_id,
+                    key.contact_id,
+                    todo_title[:200],
+                    due,
+                    ev_mid,
+                    dedupe_key,
+                    now,
+                    now,
+                ),
+            )
+
     conn.commit()
     row = conn.execute(
         "SELECT * FROM merchant_cards WHERE account_id=? AND contact_id=?",
@@ -333,10 +671,11 @@ async def refresh_merchant_card(
     key: ContactKey,
     credentials: CredentialStore,
     *,
+    force: bool = False,
     caller=call_chat_json,
 ) -> dict:
     """单次调用更新一个商家的促单卡片（测试/兼容入口）。"""
-    empty, prepared = _prepare_refresh(conn, key)
+    empty, prepared = _prepare_refresh(conn, key, force=force)
     if empty is not None:
         return empty
     raw = await caller(conn, key.account_id, credentials, SUMMARIZE_PROMPT, prepared[3])
@@ -347,11 +686,13 @@ async def refresh_merchant_card_short_conn(
     db_path: Path,
     key: ContactKey,
     credentials: CredentialStore,
+    *,
+    force: bool = False,
 ) -> dict:
     """生产短连接入口：读取上下文后立即释放 SQLite 连接，HTTP 完成后再短连接落库。"""
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        empty, prepared = _prepare_refresh(conn, key)
+        empty, prepared = _prepare_refresh(conn, key, force=force)
         if empty is not None:
             return empty
         model_cfg = _load_model_request_config(conn, key.account_id, credentials)

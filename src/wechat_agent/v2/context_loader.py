@@ -1,4 +1,4 @@
-"""v2 极简上下文加载器：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 必催信号（过滤礼貌结束语）。"""
+"""v2 上下文加载器：私聊全取 + 单商专群全量带入服务商/平台同事回复（含跨夜）+ 多商大群防串台 + 私聊/群聊待回信号拆分。"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,15 +11,16 @@ from ..contacts.conversations import CONTACT_CONVERSATIONS_SQL, conversation_par
 from ..contacts.names import fallback_group_titles
 from ..source.contracts import ContactKey
 
-GROUP_REPLY_WINDOW_SECONDS = 600
+# 多商家共用大群（>=2 位商家）内的回复窗口（4 小时），单商家专群不受此时间窗限制
+GROUP_REPLY_WINDOW_SECONDS = 14400
 
-# 可选放行三方群服务商消息时的欧区头程业务白名单关键词
-FREIGHT_SIGNAL_RE = re.compile(
-    r"(?:欧区|德国|法国|英国|意大利|西班牙|波兰|荷兰|欧洲|海外仓|头程|备货|海卡|海派|空派|铁派|截单|入仓|清关|报价|运费|cbm|立方|公斤|kg|箱|托盘)",
+# 明显属于尾程/面单机器播报的发货后杂项（群内服务商自动通知过滤）
+POST_SHIPMENT_PROVIDER_NOISE_RE = re.compile(
+    r"(?:尾程退件|退件面单|面单已处理|面单已生成)",
     re.IGNORECASE,
 )
 
-# 商家最后一句只是礼貌收尾/确认词时，不判定为“紧急待回复”
+# 商家最后一句只是礼貌收尾/确认词时，不判定为“待回复”
 CLOSING_ACK_RE = re.compile(
     r"^(?:(?:好的|好|好嘞|好的呢|收到|谢谢|多谢|感谢|辛苦|辛苦了|嗯|嗯嗯|哦|行|可以|明白|了解|没问题|ok|okay|thx|thanks|\[[^\]]+\]|[🙏👌👍🤝😊😄]+)[，,。！!~.～\s]*)+$",
     re.IGNORECASE,
@@ -33,7 +34,7 @@ class ChatLine:
     room_kind: str
     room_title: str
     sender_id: str
-    sender_label: str  # "商家" | "我方" | "同事/服务方"
+    sender_label: str  # "商家" | "我方" | "服务商" | "平台同事" | "同事/服务方"
     is_self: bool
     sent_at: str
     text: str
@@ -73,15 +74,52 @@ def is_closing_ack(text: str) -> bool:
     return bool(CLOSING_ACK_RE.match(cleaned))
 
 
+def _count_merchants_by_group(conn: sqlite3.Connection, account_id: str, group_ids: set[str]) -> dict[str, int]:
+    """统计每个群聊中已知 role='merchant' 的成员/发言人数，用于区分单商专群与多商大群。"""
+    if not group_ids:
+        return {}
+    placeholders = ",".join("?" for _ in group_ids)
+    merchants_per_room: dict[str, set[str]] = {gid: set() for gid in group_ids}
+    for room, cid in conn.execute(
+        f"""
+        SELECT s.conversation_id, s.contact_id
+        FROM members s
+        JOIN contacts c
+          ON c.account_id = s.account_id AND c.contact_id = s.contact_id
+        WHERE s.account_id = ?
+          AND s.conversation_id IN ({placeholders})
+          AND c.role = 'merchant' AND c.is_self = 0
+        """,
+        [account_id, *group_ids],
+    ):
+        merchants_per_room.setdefault(room, set()).add(cid)
+
+    for room, cid in conn.execute(
+        f"""
+        SELECT DISTINCT m.conversation_id, m.sender_id
+        FROM messages m
+        JOIN contacts c
+          ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+        WHERE m.account_id = ?
+          AND m.conversation_id IN ({placeholders})
+          AND c.role = 'merchant' AND c.is_self = 0
+        """,
+        [account_id, *group_ids],
+    ):
+        if cid:
+            merchants_per_room.setdefault(room, set()).add(cid)
+    return {room: len(cids) for room, cids in merchants_per_room.items()}
+
+
 def load_merchant_context(
     conn: sqlite3.Connection,
     key: ContactKey,
     *,
     limit: int = 80,
     now: datetime | None = None,
-    include_provider_freight: bool = False,
+    include_provider_freight: bool = True,
 ) -> MerchantContext:
-    """加载单个商家近期有效沟通，并计算跟进/催单状态信号。"""
+    """加载单个商家近期有效沟通（专群完整保留服务商与平台同事跨夜回复，多商大群防串台）。"""
     contact = conn.execute(
         "SELECT COALESCE(NULLIF(trim(remark),''), NULLIF(trim(nickname),''), contact_id) "
         "FROM contacts WHERE account_id=? AND contact_id=?",
@@ -114,6 +152,9 @@ def load_merchant_context(
         (key.account_id, *conversation_params(key)),
     ).fetchall()
 
+    group_ids = {r["conversation_id"] for r in rows if r["room_kind"] == "group"}
+    merchant_count_by_room = _count_merchants_by_group(conn, key.account_id, group_ids)
+
     revoked_ids = {r["reply_to"] for r in rows if r["kind"] == "revoke" and r["reply_to"]}
 
     kept_ids_by_room: dict[str, set[str]] = {}
@@ -133,7 +174,8 @@ def load_merchant_context(
         is_private = r["room_kind"] == "private"
         is_target_merchant = r["sender_id"] == key.contact_id
         is_self = bool(r["is_self"])
-        is_other_merchant = (r["sender_role"] == "merchant") and not is_target_merchant
+        sender_role = r["sender_role"]
+        is_other_merchant = (sender_role == "merchant") and not is_target_merchant
         sent_dt = _parse_iso(r["sent_at"])
 
         if not is_target_merchant and not is_self and is_bot_name(r["sender_name"]):
@@ -142,6 +184,8 @@ def load_merchant_context(
         text = _format_body(r["kind"], r["body"], r["att_mime"], r["att_path"])
         if not text:
             continue
+
+        is_dedicated_group = merchant_count_by_room.get(room, 0) <= 1
 
         if is_private:
             include = True
@@ -153,34 +197,51 @@ def load_merchant_context(
             other_merchant_spoke[room] = True
             include = False
         elif is_self:
-            replied_to_target = r["reply_to"] in kept_ids_by_room.get(room, set())
-            prev_dt = last_merchant_dt_by_room.get(room)
-            in_window = (
-                prev_dt is not None
-                and sent_dt is not None
-                and not other_merchant_spoke.get(room, False)
-                and 0 <= (sent_dt - prev_dt).total_seconds() <= GROUP_REPLY_WINDOW_SECONDS
-            )
-            include = replied_to_target or in_window
-        elif include_provider_freight and r["sender_role"] == "provider":
-            replied_to_target = r["reply_to"] in kept_ids_by_room.get(room, set())
-            prev_dt = last_merchant_dt_by_room.get(room)
-            in_window = (
-                prev_dt is not None
-                and sent_dt is not None
-                and not other_merchant_spoke.get(room, False)
-                and 0 <= (sent_dt - prev_dt).total_seconds() <= GROUP_REPLY_WINDOW_SECONDS
-            )
-            include = (replied_to_target or in_window) and bool(FREIGHT_SIGNAL_RE.search(text))
+            if is_dedicated_group:
+                include = True
+            else:
+                replied_to_target = r["reply_to"] in kept_ids_by_room.get(room, set())
+                prev_dt = last_merchant_dt_by_room.get(room)
+                in_window = (
+                    prev_dt is not None
+                    and sent_dt is not None
+                    and not other_merchant_spoke.get(room, False)
+                    and 0 <= (sent_dt - prev_dt).total_seconds() <= GROUP_REPLY_WINDOW_SECONDS
+                )
+                include = replied_to_target or in_window
+        elif include_provider_freight and sender_role in {"provider", "platform"}:
+            if POST_SHIPMENT_PROVIDER_NOISE_RE.search(text):
+                include = False
+            elif is_dedicated_group:
+                include = True
+            else:
+                replied_to_target = r["reply_to"] in kept_ids_by_room.get(room, set())
+                prev_dt = last_merchant_dt_by_room.get(room)
+                in_window = (
+                    prev_dt is not None
+                    and sent_dt is not None
+                    and not other_merchant_spoke.get(room, False)
+                    and 0 <= (sent_dt - prev_dt).total_seconds() <= GROUP_REPLY_WINDOW_SECONDS
+                )
+                include = replied_to_target or in_window
         else:
-            # 群聊中其他 unknown / 无关 provider / platform 发言一律隔离，避免串台
+            # 群聊中其他 unknown 发言一律隔离，避免串台
             include = False
 
         if not include:
             continue
 
         kept_ids_by_room.setdefault(room, set()).add(mid)
-        label = "商家" if is_target_merchant else ("我方" if is_self else "同事/服务方")
+        if is_target_merchant:
+            label = "商家"
+        elif is_self:
+            label = "我方"
+        elif sender_role == "provider":
+            label = "服务商"
+        elif sender_role == "platform":
+            label = "平台同事"
+        else:
+            label = "同事/服务方"
         lines.append(
             ChatLine(
                 message_id=mid,
@@ -254,6 +315,7 @@ class MerchantSignal:
     last_message_at: str | None
     awaiting_reply: bool
     silent_hours: float | None
+    private_awaiting_reply: bool = False
 
 
 def batch_merchant_signals(
@@ -263,7 +325,7 @@ def batch_merchant_signals(
     *,
     now: datetime | None = None,
 ) -> dict[str, MerchantSignal]:
-    """批量计算多个商家的最近互动时间与待回复信号（走索引倒序 LIMIT，避免全表窗口排序）。"""
+    """批量计算多个商家的最近互动时间、总待回与私聊待回信号。"""
     if not contact_ids:
         return {}
 
@@ -296,17 +358,32 @@ def batch_merchant_signals(
         elif r["kind"] == "group":
             group_members.setdefault(r["conversation_id"], []).append(cid)
 
-    # 每个商家记录 (sent_at, message_id, is_target_merchant, text)
-    best: dict[str, tuple[str, str, bool, str]] = {}
+    # 同时兼容私聊会话 conversation_id == contact_id 但尚未写入 members 的场景
+    seen_priv = {(conv_id, cid) for conv_id, cid in private_rooms}
+    for r in conn.execute(
+        "SELECT conversation_id FROM conversations WHERE account_id=? AND kind='private'",
+        (account_id,),
+    ):
+        cid = r["conversation_id"]
+        if cid in contact_ids and (cid, cid) not in seen_priv:
+            private_rooms.append((cid, cid))
+            seen_priv.add((cid, cid))
 
-    def _consider(cid: str, sent_at: str, mid: str, is_target: bool, text: str) -> None:
+    best: dict[str, tuple[str, str, bool, str]] = {}
+    private_best: dict[str, tuple[str, str, bool, str]] = {}
+
+    def _consider(cid: str, sent_at: str, mid: str, is_target: bool, text: str, *, is_private: bool = False) -> None:
         if not text:
             return
         cur = best.get(cid)
         if cur is None or (sent_at, mid) > (cur[0], cur[1]):
             best[cid] = (sent_at, mid, is_target, text)
+        if is_private:
+            pcur = private_best.get(cid)
+            if pcur is None or (sent_at, mid) > (pcur[0], pcur[1]):
+                private_best[cid] = (sent_at, mid, is_target, text)
 
-    # 1. 私聊：走 messages_chronology(account_id, conversation_id, sent_at, message_id) 倒序 LIMIT 5
+    # 1. 私聊
     for conv_id, cid in private_rooms:
         for r in conn.execute(
             """
@@ -325,25 +402,33 @@ def batch_merchant_signals(
             if r["message_id"] in revoked_ids:
                 continue
             text = _format_body(r["kind"], r["body"], r["att_mime"], r["att_path"])
-            _consider(cid, r["sent_at"], r["message_id"], r["sender_id"] == cid, text)
+            _consider(cid, r["sent_at"], r["message_id"], r["sender_id"] == cid, text, is_private=True)
 
-    # 2. 群聊：每个含目标商家的群走 messages_chronology 倒序取最新 30 条，
-    #    并补充每个目标商家走 messages_sender 倒序的最新 5 条消息，合并后按时间判断窗口回复。
+    # 2. 群聊
     if group_members:
-        merchant_ids = {
-            r[0]
-            for r in conn.execute(
-                "SELECT contact_id FROM contacts WHERE account_id=? AND role='merchant'",
-                (account_id,),
-            )
-        }
-        self_ids = {
-            r[0]
-            for r in conn.execute(
-                "SELECT contact_id FROM contacts WHERE account_id=? AND is_self=1",
-                (account_id,),
-            )
-        }
+        merchant_count_by_room = _count_merchants_by_group(conn, account_id, set(group_members.keys()))
+        merchant_ids: set[str] = set()
+        responder_ids: set[str] = set()
+        bot_ids: set[str] = set()
+        for r in conn.execute(
+            """
+            SELECT contact_id, is_self, role,
+                   COALESCE(NULLIF(trim(remark),''), NULLIF(trim(nickname),''), '') AS display_name
+            FROM contacts
+            WHERE account_id = ?
+            """,
+            (account_id,),
+        ):
+            cid = r["contact_id"]
+            if r["is_self"]:
+                responder_ids.add(cid)
+            elif is_bot_name(r["display_name"]):
+                bot_ids.add(cid)
+            elif r["role"] == "merchant":
+                merchant_ids.add(cid)
+            elif r["role"] in {"provider", "platform"}:
+                responder_ids.add(cid)
+
         by_room: dict[str, dict[str, sqlite3.Row]] = {}
         for room in group_members:
             room_map: dict[str, sqlite3.Row] = {}
@@ -392,6 +477,7 @@ def batch_merchant_signals(
         for room, room_map in by_room.items():
             if not room_map:
                 continue
+            is_dedicated_group = merchant_count_by_room.get(room, 0) <= 1
             rows = sorted(room_map.values(), key=lambda x: (x["sent_at"], x["message_id"]))
             for cid in group_members.get(room, []):
                 kept_ids: set[str] = set()
@@ -399,6 +485,11 @@ def batch_merchant_signals(
                 other_spoke = False
                 for r in rows:
                     sender = r["sender_id"]
+                    if sender in bot_ids and sender != cid:
+                        continue
+                    text = _format_body(r["kind"], r["body"], r["att_mime"], r["att_path"])
+                    if not text:
+                        continue
                     is_target = sender == cid
                     is_other_merchant = (sender in merchant_ids) and not is_target
                     sent_dt = _parse_iso(r["sent_at"])
@@ -409,30 +500,39 @@ def batch_merchant_signals(
                     elif is_other_merchant:
                         other_spoke = True
                         include = False
-                    elif sender in self_ids:
-                        replied = r["reply_to"] in kept_ids
-                        in_window = (
-                            last_m_dt is not None
-                            and sent_dt is not None
-                            and not other_spoke
-                            and 0 <= (sent_dt - last_m_dt).total_seconds() <= GROUP_REPLY_WINDOW_SECONDS
-                        )
-                        include = replied or in_window
+                    elif sender in responder_ids:
+                        if POST_SHIPMENT_PROVIDER_NOISE_RE.search(text):
+                            include = False
+                        elif is_dedicated_group:
+                            include = True
+                        else:
+                            replied = r["reply_to"] in kept_ids
+                            in_window = (
+                                last_m_dt is not None
+                                and sent_dt is not None
+                                and not other_spoke
+                                and 0 <= (sent_dt - last_m_dt).total_seconds() <= GROUP_REPLY_WINDOW_SECONDS
+                            )
+                            include = replied or in_window
                     else:
                         include = False
                     if not include:
                         continue
-                    text = _format_body(r["kind"], r["body"], r["att_mime"], r["att_path"])
-                    if not text:
-                        continue
                     kept_ids.add(r["message_id"])
-                    _consider(cid, r["sent_at"], r["message_id"], is_target, text)
+                    _consider(cid, r["sent_at"], r["message_id"], is_target, text, is_private=False)
 
     signals: dict[str, MerchantSignal] = {}
     for cid in contact_ids:
         item = best.get(cid)
+        p_item = private_best.get(cid)
+        priv_awaiting = bool(p_item and p_item[2] and not is_closing_ack(p_item[3]))
         if not item:
-            signals[cid] = MerchantSignal(last_message_at=None, awaiting_reply=False, silent_hours=None)
+            signals[cid] = MerchantSignal(
+                last_message_at=None,
+                awaiting_reply=False,
+                silent_hours=None,
+                private_awaiting_reply=False,
+            )
             continue
         sent_at, _mid, is_target, text = item
         silent_hours: float | None = None
@@ -443,5 +543,6 @@ def batch_merchant_signals(
             last_message_at=sent_at,
             awaiting_reply=awaiting,
             silent_hours=silent_hours,
+            private_awaiting_reply=priv_awaiting,
         )
     return signals

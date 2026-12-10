@@ -1,14 +1,15 @@
 # 本项目开发约定
 
-## 产品依据（v2 极简跟进工作台）
+## 产品依据（欧区半托CRM）
 
 以 `docs/README.md` 指向的当前文档为准，用户后续明确调整优先。
 
-- **当前产品核心**：围绕跨境电商欧区半托管头程备货的**转化漏斗（7 阶段）、今日必跟队列、核心卡点摘要与闭环跟进状态管理（排期 + 打卡 + 时间轴）**，追求“单机轻量、跑得通、每天用得上”。
+- **当前产品核心**：围绕跨境电商欧区半托管头程备货的**6 阶段转化模型（5 活跃阶段 + 静默暂缓）、可折叠按时排期跟进日程、待办闭环、EU-FH 备货档案与统一联系人身份治理**，追求“单机轻量、信息克制、每天用得上”。
 - **架构边界**：
-  - 核心业务能力统一在 `src/wechat_agent/v2/` 与 `src/wechat_agent/api/v2_workspace.py` 演进，采用“1 商家 = 1 行 `merchant_cards` + 1 次 LLM 调用 + `follow_up_logs` 跟进流水”的极简架构（Schema 28）。
-  - `source/`（微信拉取与导入）、`model/`（配置与 Keychain 凭证）、`messages/`（原文查阅）、`contacts/`（联系人范围与身份）为稳定底座，继续复用。
-  - 旧版 v1 的 `analysis/`、`profiles/`、`context/`、`discovery/`、话术生成模块与前端旧档案组件已彻底清理，不再引入重型快照或复杂多轮 Agent 状态机。
+  - 核心业务能力统一在 `src/wechat_agent/v2/`（`context_loader.py`、`summarizer.py`、`auto_pipeline.py`、`auto_patrol.py`、`shipment_scanner.py`、`follow_up_rules.py`、`direct_comm.py`）与 `src/wechat_agent/api/v2_workspace.py` 演进，采用“1 商家 = 1 行 `merchant_cards` + 结构化 `merchant_todos` / `merchant_demand_entries` / `follow_up_logs` + 1 次增量 LLM 调用”的轻量架构（**Schema 34**）。
+  - 数据库枚举值（`待破冰 / 需求沟通 / 询价中 / 方案对接 / 备货中 / 暂缓`）保持向后兼容，前端通过 `STAGE_LABELS` / `formatStageLabel` 统一展示为 `新建联 / 聊需求 / 已报价 / 待下单 / 已下单 / 已暂缓`。
+  - `source/`（微信拉取与导入）、`model/`（配置与 Keychain 凭证）、`messages/`（原文查阅与跨群定位）、`contacts/`（联系人范围与身份锁）为稳定底座，继续复用。
+  - 旧版 v1 的 `analysis/`、`profiles/`、`context/`、`discovery/`、话术模块与前端旧档案组件已彻底清理，不再引入重型快照或复杂多轮 Agent 状态机。
 
 ## Superpowers
 

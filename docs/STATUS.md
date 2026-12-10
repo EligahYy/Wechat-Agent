@@ -1,15 +1,16 @@
-# 项目状态（v2）
+# 项目状态（欧区半托CRM）
 
 | 模块 | 当前状态 |
 | --- | --- |
-| 数据库 Schema | Schema 28（`024_merchant_cards.sql` + `025_v2_stage_and_role_hint.sql` + `026_follow_up_management.sql`） |
-| v2 AI 整理引擎（`v2/context_loader.py`、`v2/summarizer.py`） | 已交付：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 单次 LLM 刷新 + AI 身份辅助判断（已兼容 DeepSeek/OpenAI 网关与 400 自动降级） |
-| v2 工作台 API（`api/v2_workspace.py`） | 已交付：7 阶段漏斗计数、今日必跟队列、逾期/到期置顶与未来排期延后、单/批量刷新、阶段变更自动记流水、跟进打卡与时间轴查询 |
-| 前端工作台与设置页（`V2WorkspacePage.tsx`、`SettingsPage.tsx`） | 已交付：Antigravity 左右分栏、5 步可视化阶段进度条、快捷排期与跟进打卡、跟进时间轴、AI 身份纠正横幅、设置页对称 3 行 Bento 布局 |
-| 旧版 v1 与废弃项清理 | 已彻底移除 `analysis/`、`profiles/`、`context/`、`discovery/`、`model/prompts/`、`api/profiles.py`、`api/shipments.py`、话术功能、旧版前端档案组件、失效旧测试及过时 CRM 调研文档 |
+| 数据库 Schema | **Schema 34**（最新迁移 `033_merge_invalid_into_paused.sql`：合并 `无效` 至静默 `暂缓`；此前已完成 `028` 自动身份、`029` 时间线与待办、`030` `EU-FH` 备货批次、`031` 分析版本与自动流水线、`032` 零消息污染清理，并优化无迁移启动跳过写锁） |
+| 增量 AI 与自动流水线（`v2/context_loader.py`、`v2/summarizer.py`、`v2/auto_pipeline.py`、`v2/auto_patrol.py`、`v2/shipment_scanner.py`） | 已交付：私聊全取 + 群聊 10 分钟窗口关联 + 附件占位 + 单次 LLM 刷新 + AI 待办建议 + `EU-FH` 单据识别 + 后台自动同步 + 暂缓静默仅 `EU-FH`/人工唤醒 |
+| 后端 API（`api/v2_workspace.py`、`api/messages.py`、`api/contacts.py`、`api/settings.py`） | 已交付：4 态工作台聚合、单/批量刷新、阶段变更与一键恢复、AI 身份忽略/纠偏、待办确认与打卡、`GET /api/v2/source/status` 2 秒超时 `wx-cli` 探活、群聊 `focus_id` 跨会话定位修复 |
+| 前端工作台与设置页（`App.tsx`、`V2WorkspacePage.tsx`、`MerchantQueuePane.tsx`、`V2IdentityDirectoryPage.tsx`、`SettingsPage.tsx`） | 已交付：更名 **欧区半托CRM**、Apple × Antigravity 极简悬浮风格、可折叠 4 分组跟进日程、顶栏内联单点阶段流转条（`新建联 › 聊需求 › 已报价 › 待下单 › 已下单`）、统一联系人身份页、3 卡 Bento 设置页与 DeepSeek/OpenAI 快捷预设 |
+| 旧版 v1 清理 | 已彻底移除旧版 `analysis/`、`profiles/`、`context/`、`discovery/`、话术模块、过时设置卡片与失效测试 |
 
-## 本地验收与同步清单
+## 本地验收与推送清单
 
-1. 执行 `.venv/bin/pytest tests/test_v2_workspace.py -q` 与 `cd frontend && npm run build` 确认前后端通过。
-2. 启动服务自动完成 Schema 28 迁移，验证 `GET /api/health` 返回 `schema_version=28`。
-3. 在本地确认无误后执行 `git add -A && git commit && git push origin main` 同步至 GitHub 私有仓库。
+1. 后端测试：`.venv/bin/pytest -q`（核心关注 `test_v2_workspace.py`、`test_paused_silence_and_schedule_order.py`、`test_v2_source_status.py`、`test_identity_management_and_reactivate.py`、`test_message_focus_navigation.py`）。
+2. 前端测试与构建：`cd frontend && npx vitest run src/features/v2/workspaceState.test.ts && npm run build && cd ..`。
+3. 启动服务验证 `GET /api/health` 返回 `status=ok` 且 `schema_version=34`，确认 `GET /api/v2/source/status` 正常返回。
+4. 核对 `git status` 无多余临时文件后提交并推送至 `origin main`。

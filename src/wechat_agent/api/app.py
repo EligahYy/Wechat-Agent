@@ -14,6 +14,7 @@ from ..accounts import AccountError, selected_account
 from ..contacts.service import ContactError
 from ..operations.service import OperationError
 from ..operations.worker import WorkerRuntime
+from ..v2.auto_pipeline import AutoPipelineCoordinator
 from ..services import Services
 from ..source.adapter import WXCLIAdapter, SourceError
 from ..source.probe import SourceConfig
@@ -39,9 +40,12 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             app.state.worker = WorkerRuntime(database_path, app.state.services,
                 lambda conn: selected_account(conn, app.state.settings, app.state.services))
             app.state.worker.start()
+            app.state.auto_pipeline.start()
         try:
             yield
         finally:
+            if app.state.auto_pipeline:
+                await app.state.auto_pipeline.close()
             if app.state.worker:
                 await app.state.worker.close()
 
@@ -50,6 +54,12 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
     app.state.services = services if services is not None else Services()
     app.state.database_path = database_path
     app.state.worker = None
+    app.state.auto_pipeline = AutoPipelineCoordinator(
+        database_path=database_path,
+        settings=app.state.settings,
+        services=app.state.services,
+        worker_getter=lambda: app.state.worker,
+    )
     if services is None:
         def source_factory(account_id):
             path = app.state.settings.source_config

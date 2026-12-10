@@ -35,14 +35,15 @@ def timeline_sources(conn,account_id,contact_id,conversation_id=None):
     return sources
 
 
-def message_scope(conn,account,contact,*,sources,conversation_id=None,bounds=None):
+def message_scope(conn,account,contact,*,sources,conversation_id=None,bounds=None,preserve_rooms=None):
     """Resolve eligible rooms once, then reuse simple indexed predicates per read."""
     rooms={row['conversation_id'] for row in sources}
     if bounds:
         authored={row[0] for row in conn.execute("""SELECT DISTINCT conversation_id FROM messages
             WHERE account_id=? AND sender_id=? AND kind NOT IN ('system','revoke')
             AND julianday(sent_at)>=julianday(?) AND julianday(sent_at)<julianday(?)""",(account,contact,*bounds))}
-        rooms&=authored|{row['conversation_id'] for row in sources if row['kind']=='private'}
+        pinned=set(preserve_rooms or ())&rooms
+        rooms&=authored|{row['conversation_id'] for row in sources if row['kind']=='private'}|pinned
     if conversation_id is not None:rooms&={conversation_id}
     where="m.account_id=? AND m.kind NOT IN ('system','revoke') AND julianday(m.sent_at) IS NOT NULL"
     params=[account]

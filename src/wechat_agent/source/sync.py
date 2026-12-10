@@ -193,7 +193,8 @@ async def sync_scope(conn, source, scope, cancellation, *, conversation_ids=None
                         raise SourceError("source_message_scope_mismatch")
                     page_gaps = set(page.gaps)
                     ids = {record.message_id for record in page.records}
-                    recoverable = {"source_message_id_unavailable"}
+                    from .coverage import QUARANTINABLE_MESSAGE_GAPS
+                    recoverable = set(QUARANTINABLE_MESSAGE_GAPS)
                     if not page_gaps - recoverable:
                         if ids and ids <= seen_messages:
                             page_gaps.add("source_page_no_progress")
@@ -201,15 +202,17 @@ async def sync_scope(conn, source, scope, cancellation, *, conversation_ids=None
                             page_gaps.add("source_cursor_no_progress")
                         if page.next_cursor is not None and (page.next_cursor == cursor or page.next_cursor in seen_cursors):
                             page_gaps.add("source_cursor_no_progress")
-                    # Numberless rows remain quarantined. While reading later
-                    # pages, keep the saved cursor at the first gap and persist
-                    # the incomplete status, including if this read is stopped.
-                    prior_gap = bool(gaps)
+                    # Quarantinable single-message anomalies stay in source_issues
+                    # without halting pagination or failing the conversation.
                     gaps.extend(sorted(page_gaps - set(gaps)))
+                    blocking_gaps = set(gaps) - recoverable
+                    reached_end = not blocking_gaps and (page.complete or page.next_cursor is None)
                     stored_page = page
-                    if gaps:
+                    if blocking_gaps:
                         stored_page = page.model_copy(update={"gaps": sorted(gaps), "complete": False})
-                    archive_cursor = saved_cursor if prior_gap else cursor
+                    elif gaps:
+                        stored_page = page.model_copy(update={"gaps": sorted(gaps), "complete": reached_end})
+                    archive_cursor = saved_cursor if blocking_gaps else cursor
                     delta = archive_page(conn, stored_page, expected_cursor=saved_cursor, start_cursor=archive_cursor,
                                          lease_owner=owner, cancellation=cancellation)
                     result.inserted += delta.inserted
@@ -218,9 +221,9 @@ async def sync_scope(conn, source, scope, cancellation, *, conversation_ids=None
                     result.pages_processed += 1
                     if on_progress:
                         on_progress(result, conversation_id)
-                    saved_cursor = archive_cursor if gaps else page.next_cursor
-                    if set(gaps) - recoverable or page.complete or page.next_cursor is None:
-                        completed = page.complete and not gaps
+                    saved_cursor = archive_cursor if blocking_gaps else page.next_cursor
+                    if blocking_gaps or page.complete or page.next_cursor is None:
+                        completed = reached_end
                         break
                     seen_messages.update(ids)
                     seen_cursors.add(page.next_cursor)
@@ -250,8 +253,8 @@ async def sync_scope(conn, source, scope, cancellation, *, conversation_ids=None
             result.failed_conversations.append(conversation_id)
         result.conversation_gaps[conversation_id]=sorted(set(gaps))
         result.gaps.extend(gaps)
-        from .coverage import GLOBAL,LOCAL,WARNINGS
-        if any(g in GLOBAL or g not in LOCAL|WARNINGS|{'source_sync_stopped'} for g in gaps):
+        from .coverage import GLOBAL, LOCAL, QUARANTINABLE_MESSAGE_GAPS, WARNINGS
+        if any(g in GLOBAL or g not in LOCAL | WARNINGS | QUARANTINABLE_MESSAGE_GAPS | {'source_sync_stopped'} for g in gaps):
             break
         if on_progress:
             on_progress(result, conversation_id)

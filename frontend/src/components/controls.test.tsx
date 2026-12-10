@@ -40,7 +40,7 @@ describe("shared controls", () => {
     render(<TimePicker value="08:30" onCommit={save} />);
     const trigger = screen.getByRole("button", { name: "选择开始时间" });
     await user.click(trigger);
-    expect(screen.getByText("北京时间")).toBeVisible();
+    await waitFor(() => expect(screen.getByText("北京时间")).toBeVisible());
     await user.click(screen.getByRole("option", { name: "09 时" }));
     await user.click(screen.getByRole("button", { name: "取消" }));
     expect(save).not.toHaveBeenCalled();

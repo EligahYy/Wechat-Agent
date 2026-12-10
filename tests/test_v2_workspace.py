@@ -28,7 +28,7 @@ def test_schema_28_triggers_removed_and_group_10min_window(tmp_path):
     conn = open_db(tmp_path / "test.sqlite3")
     migrate(conn)
     assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
-    assert SCHEMA_VERSION == 28
+    assert SCHEMA_VERSION >= 28
 
     cols = {row[1] for row in conn.execute("PRAGMA table_info(merchant_cards)")}
     assert {"next_follow_up_at", "next_action", "last_followed_at"}.issubset(cols)
@@ -112,7 +112,7 @@ def test_summarizer_stage_lock_and_validation_error(tmp_path):
         return {"stage": "询价中", "evidence_msg_ids": "not-a-list"}
 
     with pytest.raises(ModelCallError) as exc_info:
-        asyncio.run(refresh_merchant_card(conn, key, None, caller=bad_shape_caller))
+        asyncio.run(refresh_merchant_card(conn, key, None, caller=bad_shape_caller, force=True))
     assert exc_info.value.code == "output_invalid"
     conn.close()
 
@@ -129,7 +129,7 @@ def test_follow_up_priority_with_due_snooze_and_check_in():
         stage="询价中", awaiting_reply=False, silent_hours=80.0,
         has_messages=True, next_follow_up_at="2026-12-08", today=today,
     )
-    assert p_today == 0 and badge_today == "今日必跟"
+    assert p_today == 0 and badge_today == "今日待办"
     assert sort_overdue < sort_today
 
     # 商家刚发消息但人工已打卡跟进并延后 3 天 -> 应移出 P0
@@ -211,7 +211,7 @@ def test_v2_merchants_returns_evidence_snippets(tmp_path):
     from wechat_agent.config import Settings
     from wechat_agent.storage.db import migrate, open_db
 
-    db_path = tmp_path / "ev.db"
+    db_path = tmp_path / "archive.sqlite3"
     conn = open_db(db_path)
     migrate(conn)
     conn.execute("INSERT INTO accounts(account_id, display_name) VALUES('acct-1', 'Me')")
@@ -233,7 +233,7 @@ def test_v2_merchants_returns_evidence_snippets(tmp_path):
     conn.commit()
     conn.close()
 
-    client = TestClient(create_app(Settings(data_dir=tmp_path, database_path=db_path)))
+    client = TestClient(create_app(Settings(data_dir=tmp_path)))
     resp = client.get("/api/v2/merchants", params={"account_id": "acct-1", "stage": "everything"})
     assert resp.status_code == 200
     items = resp.json()["items"]

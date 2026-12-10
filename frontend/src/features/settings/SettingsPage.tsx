@@ -1,12 +1,24 @@
-import { ModelConnectionStatus } from "./ModelConnectionStatus";
-import { ModelConfigDialog } from "./ModelConfigDialog";
-import { ImportDialog } from "./ImportDialog";
-import { useState } from "react";
-import { Clock3, ExternalLink, Monitor, ShieldCheck, Upload, Users } from "lucide-react";
-import { TimePicker } from "../../components/TimePicker";
-import { SegmentedControl } from "../../components/SegmentedControl";
+import { useCallback, useEffect, useState } from "react";
+import {
+  Cpu,
+  ExternalLink,
+  Monitor,
+  RefreshCw,
+  ShieldCheck,
+  Upload,
+} from "lucide-react";
+import { messageFor, request } from "../../api/client";
+import type {
+  AppSettings,
+  Preferences,
+  V2SourceLiveStatus,
+} from "../../api/types";
 import { Dialog } from "../../components/Dialog";
-import type { AppSettings, Preferences } from "../../api/types";
+import { SegmentedControl } from "../../components/SegmentedControl";
+import { formatBeijingShortTime } from "../v2/beijingTime";
+import { ImportDialog } from "./ImportDialog";
+import { ModelConfigDialog } from "./ModelConfigDialog";
+import { ModelConnectionStatus } from "./ModelConnectionStatus";
 
 export function SettingsPage({
   settings,
@@ -14,192 +26,181 @@ export function SettingsPage({
   onSave,
   onImported,
   onModelChanged,
-  onManageContacts,
 }: {
   settings: AppSettings;
   saving: boolean;
   onSave: (changes: Partial<Preferences>) => Promise<void>;
   onImported?: () => void;
   onModelChanged?: () => void;
-  onManageContacts?: () => void;
 }) {
   const [modelOpen, setModelOpen] = useState(false);
-  const [info, setInfo] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
-  const disabled = saving || !settings.account_id;
+  const [sourceLive, setSourceLive] = useState<V2SourceLiveStatus | null>(null);
+  const [probing, setProbing] = useState(false);
+  const [probeError, setProbeError] = useState("");
+
+  const accountId = settings.account_id;
+  const disabled = saving || !accountId;
+
+  const probeSource = useCallback(async () => {
+    if (!accountId) return;
+    setProbing(true);
+    setProbeError("");
+    try {
+      const res = await request<V2SourceLiveStatus>(
+        `/api/v2/source/status?${new URLSearchParams({ account_id: accountId })}`,
+      );
+      setSourceLive(res);
+    } catch (reason) {
+      setProbeError(messageFor(reason));
+    } finally {
+      setProbing(false);
+    }
+  }, [accountId]);
+
+  useEffect(() => {
+    void probeSource();
+  }, [probeSource]);
+
+  const sourceBadgeClass = probing
+    ? "ag-status-badge off"
+    : sourceLive?.ready
+      ? "ag-status-badge ok"
+      : sourceLive?.reachable
+        ? "ag-status-badge warn"
+        : "ag-status-badge off";
+
+  const sourceBadgeLabel = probing
+    ? "检测中…"
+    : sourceLive?.ready
+      ? "在线就绪"
+      : sourceLive?.reachable
+        ? "已连接未就绪"
+        : sourceLive
+          ? "未连接"
+          : "待检测";
 
   return (
-    <div className="settings-stack">
-      {modelOpen && settings.account_id && (
+    <div className="ag-settings-bento">
+      {modelOpen && accountId && (
         <ModelConfigDialog
-          accountId={settings.account_id}
+          accountId={accountId}
           onClose={() => setModelOpen(false)}
           onChanged={() => onModelChanged?.()}
         />
       )}
 
-      {/* 第 1 行：核心连接与模型（通栏） */}
-      <section className="settings-card span-2">
-        <header>
-          <ShieldCheck size={20} aria-hidden="true" />
-          <h3>本机数据与模型</h3>
+      {/* 1. 微信数据源 (wx-cli) */}
+      <section className="ag-settings-card">
+        <header className="ag-settings-card-head">
+          <span className="ag-settings-card-title">
+            <ShieldCheck size={18} aria-hidden="true" />
+            微信数据源（wx-cli）
+          </span>
+          <span className={sourceBadgeClass} role="status">
+            {sourceBadgeLabel}
+          </span>
         </header>
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>工作微信 / wx-cli</strong>
-            <p>{settings.account_id ? "工作账号已绑定" : "工作账号未绑定"}</p>
+
+        <div className="ag-kv-list">
+          <div className="ag-kv-row">
+            <span>绑定账号</span>
+            <strong>{accountId || "未绑定"}</strong>
           </div>
-          <div className="config-status">
-            <span className="info-chip">
-              {{
-                last_metadata_succeeded: "上次联系人刷新完成",
-                last_metadata_failed: "上次联系人刷新未完成",
-                last_metadata_stopped: "上次联系人刷新已停止",
-                last_metadata_running: "正在刷新联系人",
-                last_metadata_queued: "联系人刷新已排队",
-                last_sync_succeeded: "上次同步成功",
-                last_sync_failed: "上次同步未完成",
-                last_sync_stopped: "上次同步已停止",
-                last_sync_running: "正在同步",
-                last_sync_queued: "同步已排队",
-              }[settings.source.state] || "连接未检查"}
-            </span>
-            <button
-              type="button"
-              className="button secondary"
-              onClick={() => setInfo(true)}
-            >
-              连接说明 <ExternalLink size={14} />
-            </button>
+          <div className="ag-kv-row">
+            <span>本地服务地址</span>
+            <code>{sourceLive?.base_url || "http://127.0.0.1:9100"}</code>
+          </div>
+          <div className="ag-kv-row">
+            <span>最近同步</span>
+            <strong>
+              {sourceLive?.last_sync_at
+                ? formatBeijingShortTime(sourceLive.last_sync_at)
+                : "尚无记录"}
+            </strong>
           </div>
         </div>
 
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>{settings.model.model_id || "模型服务"}</strong>
-            {settings.model.state === "configured" ? (
-              <>
-                <ModelConnectionStatus state={settings.model.connection_state} />
-                <p>
-                  {settings.model.runtime_ready
-                    ? "文本预算已核对；容量与视觉尚未实测"
-                    : "文本预算尚未核对，整理未启用"}
-                </p>
-              </>
-            ) : (
-              <p>模型整理尚未接入</p>
-            )}
-          </div>
+        <p className="field-hint">
+          {probeError ||
+            sourceLive?.message ||
+            "通过本机 loopback 接口只读同步微信聊天记录，不向微信发送消息。"}
+        </p>
+
+        <div className="ag-preset-row">
           <button
             type="button"
             className="button secondary"
-            disabled={!settings.account_id}
+            disabled={!accountId || probing}
+            onClick={() => void probeSource()}
+          >
+            <RefreshCw size={14} className={probing ? "spin" : undefined} />
+            {probing ? "正在检测…" : "检测连接"}
+          </button>
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => setInfoOpen(true)}
+          >
+            连接说明 <ExternalLink size={14} />
+          </button>
+        </div>
+      </section>
+
+      {/* 2. AI 模型服务 */}
+      <section className="ag-settings-card">
+        <header className="ag-settings-card-head">
+          <span className="ag-settings-card-title">
+            <Cpu size={18} aria-hidden="true" />
+            AI 模型服务
+          </span>
+          {settings.model.state === "configured" ? (
+            <ModelConnectionStatus state={settings.model.connection_state} />
+          ) : (
+            <span className="ag-status-badge off">未配置</span>
+          )}
+        </header>
+
+        <div className="ag-kv-list">
+          <div className="ag-kv-row">
+            <span>当前模型</span>
+            <strong>{settings.model.model_id || "尚未接入模型"}</strong>
+          </div>
+          <div className="ag-kv-row">
+            <span>用途</span>
+            <strong>联系人身份识别 · 待办提炼 · 备货档案提取</strong>
+          </div>
+        </div>
+
+        <p className="field-hint">
+          支持 DeepSeek 及任意 OpenAI 兼容接口；API 密钥仅保存在本机 Keychain。
+        </p>
+
+        <div className="ag-preset-row">
+          <button
+            type="button"
+            className="button primary"
+            disabled={!accountId}
             onClick={() => setModelOpen(true)}
           >
-            配置模型
-          </button>
-        </div>
-
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>图片与文件</strong>
-            <p>原文和附件引用已归档，文件获取与解析尚未接入</p>
-          </div>
-          <span className="info-chip">待接入</span>
-        </div>
-      </section>
-
-      {/* 第 2 行：联系人管理 + 消息导入（对称双列） */}
-      <section className="settings-card">
-        <header>
-          <Users size={20} aria-hidden="true" />
-          <h3>联系人管理</h3>
-        </header>
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>全部联系人</strong>
-            <p>查看全部归档，单个或批量调整业务范围与身份</p>
-          </div>
-          <button
-            type="button"
-            className="button secondary"
-            onClick={onManageContacts}
-          >
-            管理全部联系人
+            {settings.model.state === "configured" ? "修改模型配置" : "配置模型"}
           </button>
         </div>
       </section>
 
-      <section className="settings-card">
-        <header>
-          <Upload size={20} aria-hidden="true" />
-          <h3>消息导入</h3>
+      {/* 3. 外观与历史数据 */}
+      <section className="ag-settings-card">
+        <header className="ag-settings-card-head">
+          <span className="ag-settings-card-title">
+            <Monitor size={18} aria-hidden="true" />
+            外观与历史数据
+          </span>
         </header>
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>导入聊天原文</strong>
-            <p>CSV / JSON 先预览，核对字段后导入本地库</p>
-          </div>
-          <button
-            type="button"
-            className="button secondary"
-            disabled={disabled}
-            onClick={() => setImportOpen(true)}
-          >
-            导入消息
-          </button>
-        </div>
-      </section>
 
-      {/* 第 3 行：每日整理 + 外观（对称双列） */}
-      <section className="settings-card">
-        <header>
-          <Clock3 size={20} aria-hidden="true" />
-          <h3>每日整理</h3>
-          <span className="info-chip">调度待接入</span>
-        </header>
         <div className="settings-row">
           <div className="settings-row-copy">
-            <strong>每日自动整理</strong>
-            <p>当前仅保存配置，自动执行在调度接入后启用</p>
-          </div>
-          <button
-            type="button"
-            className="switch"
-            role="switch"
-            aria-label="每日自动整理"
-            aria-checked={settings.preferences.daily_enabled}
-            disabled={disabled}
-            onClick={() =>
-              void onSave({
-                daily_enabled: !settings.preferences.daily_enabled,
-              }).catch(() => {})
-            }
-          >
-            <span />
-          </button>
-        </div>
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>每天开始时间</strong>
-            <p>每日自动同步与整理的触发时间</p>
-          </div>
-          <TimePicker
-            value={settings.preferences.daily_time}
-            disabled={disabled || !settings.preferences.daily_enabled}
-            onCommit={(value) => onSave({ daily_time: value })}
-          />
-        </div>
-      </section>
-
-      <section className="settings-card">
-        <header>
-          <Monitor size={20} aria-hidden="true" />
-          <h3>外观</h3>
-        </header>
-        <div className="settings-row">
-          <div className="settings-row-copy">
-            <strong>主题</strong>
+            <strong>主题外观</strong>
             <p>切换界面明暗风格</p>
           </div>
           <div inert={disabled}>
@@ -217,6 +218,7 @@ export function SettingsPage({
             />
           </div>
         </div>
+
         <div className="settings-row">
           <div className="settings-row-copy">
             <strong>减少动态效果</strong>
@@ -238,37 +240,42 @@ export function SettingsPage({
             <span />
           </button>
         </div>
+
+        <div className="settings-row">
+          <div className="settings-row-copy">
+            <strong>导入历史聊天记录</strong>
+            <p>支持 CSV / JSON 预览核对后导入本地库</p>
+          </div>
+          <button
+            type="button"
+            className="button secondary"
+            disabled={disabled}
+            onClick={() => setImportOpen(true)}
+          >
+            <Upload size={14} />
+            导入文件
+          </button>
+        </div>
       </section>
 
-      {importOpen && settings.account_id && (
+      {importOpen && accountId && (
         <ImportDialog
-          accountId={settings.account_id}
+          accountId={accountId}
           onClose={() => setImportOpen(false)}
           onImported={() => onImported?.()}
         />
       )}
 
       <Dialog
-        open={info}
-        title="连接说明"
-        onClose={() => setInfo(false)}
-        footer={
-          <button
-            type="button"
-            className="button primary"
-            onClick={() => setInfo(false)}
-          >
-            完成
-          </button>
-        }
+        open={infoOpen}
+        title="本机 wx-cli 连接说明"
+        onClose={() => setInfoOpen(false)}
       >
-        <p className="muted">
-          wx-cli 是独立的只读来源服务。当前界面只展示配置，实际连接由显式同步验证。
+        <p className="field-hint">
+          EU Desk 通过本机回环地址（默认 <code>http://127.0.0.1:9100</code>）以只读方式拉取微信消息，所有数据仅保存在本机 SQLite 数据库中。
         </p>
-        <p style={{ margin: "20px 0 10px" }}>在本机启动并确认来源状态：</p>
-        <div className="code-line">wx-cli server status</div>
-        <p className="muted" style={{ marginTop: 16 }}>
-          来源地址与账号固定配置在项目的 .local/config/source.json。模型凭据保存在后端，界面不读取密钥。
+        <p className="field-hint">
+          如需自定义端口或令牌，可在运行目录 <code>.local/config/source.json</code> 中配置 <code>base_url</code> 与 <code>token_env</code>，随后点击「检测连接」验证即可。
         </p>
       </Dialog>
     </div>

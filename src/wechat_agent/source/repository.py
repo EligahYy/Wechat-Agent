@@ -205,9 +205,11 @@ def _archive_page_locked(conn,page,*,expected_cursor=_UNSET,start_cursor=_UNSET,
                      (page.account_id, str(uuid4()), page.conversation_id, issue.message_id,
                       hashlib.sha256(raw.encode()).hexdigest(), issue.code, raw))
     if not preserve_cursor:
-        cursor = (saved_cursor if start_cursor is _UNSET else start_cursor) if page.gaps else page.next_cursor
+        from .coverage import QUARANTINABLE_MESSAGE_GAPS
+        has_blocking_gaps = any(g not in QUARANTINABLE_MESSAGE_GAPS for g in page.gaps)
+        cursor = (saved_cursor if start_cursor is _UNSET else start_cursor) if has_blocking_gaps else page.next_cursor
         conn.execute("""INSERT INTO sync_cursors(account_id,conversation_id,cursor,complete,gaps_json) VALUES (?,?,?,?,?)
                         ON CONFLICT(account_id,conversation_id) DO UPDATE SET cursor=excluded.cursor,complete=excluded.complete,
                         gaps_json=excluded.gaps_json,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')""",
-                     (page.account_id, page.conversation_id, cursor, int(page.complete and not page.gaps), json.dumps(page.gaps)))
+                     (page.account_id, page.conversation_id, cursor, int(page.complete and not has_blocking_gaps), json.dumps(page.gaps)))
     return delta

@@ -8,13 +8,13 @@ from wechat_agent.storage.db import migrate, open_db
 
 
 def _make_client(tmp_path):
-    db_path = tmp_path / "app.db"
+    db_path = tmp_path / "archive.sqlite3"
     conn = open_db(db_path)
     migrate(conn)
     conn.execute("INSERT INTO accounts(account_id, display_name) VALUES('acct-1', 'Me')")
     conn.commit()
     conn.close()
-    app = create_app(Settings(data_dir=tmp_path, database_path=db_path))
+    app = create_app(Settings(data_dir=tmp_path))
     return TestClient(app)
 
 

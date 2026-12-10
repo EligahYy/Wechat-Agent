@@ -13,7 +13,7 @@ from .contracts import CancellationToken, SyncOptions
 from .service import get_operation, initial_counts, now
 from ..source.adapter import SourceError
 from ..model.contracts import ModelCallError
-from ..source.coverage import assess_sync
+from ..source.coverage import QUARANTINABLE_MESSAGE_GAPS, WARNINGS, assess_sync
 from ..source.repository import transaction
 from ..source.sync import SyncResult, sync_scope
 from ..storage.db import open_existing_db
@@ -246,7 +246,7 @@ async def run_next(conn, services, *, account_id=None, on_claim=None):
                                 WHERE account_id=? AND id=?""", (operation.scope.account_id,operation.id))
         if result.stopped:
             _stop(conn, operation, owner)
-        elif (result.gaps and operation.action != 'sync_and_organize') or assess_sync(conn,operation.scope.account_id,set(),result).global_blocked:
+        elif (any(g not in (QUARANTINABLE_MESSAGE_GAPS | WARNINGS) for g in result.gaps) and operation.action != 'sync_and_organize') or assess_sync(conn,operation.scope.account_id,set(),result).global_blocked:
             unavailable = {"source_unavailable", "source_unreachable", "source_timeout", "source_not_ready",
                            "source_authentication_failed", "source_server_error", "source_account_mismatch"}
             code = "source_unavailable" if unavailable.intersection(result.gaps) else "source_incomplete"

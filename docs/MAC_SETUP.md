@@ -1,6 +1,6 @@
 # 在 Mac 上运行
 
-应用使用 Python 3.12、Node 24.14.1 或更高的 24.x 版本。以下命令均在项目根目录执行。应用监听 `127.0.0.1:8766`，wx-cli 来源服务监听 `127.0.0.1:9100`。
+应用（**欧区半托CRM**）使用 Python 3.12、Node 24.14.1 或更高的 24.x 版本。以下命令均在项目根目录执行。应用监听 `127.0.0.1:8766`，`wx-cli` 来源服务监听 `127.0.0.1:9100`。
 
 ## 更新已有安装
 
@@ -11,7 +11,7 @@ git status --short --branch
 git switch main && git pull --ff-only origin main
 ```
 
-已有安装可沿用来源服务和配置，直接执行下方构建与启动步骤。应用启动时会自动将本地 SQLite 数据库升级至 **Schema 28**（保留全部历史原文、人工备注与单号，自动补齐 `merchant_cards` 跟进排期字段与 `follow_up_logs` 流水表）。
+已有安装可沿用来源服务和配置，直接执行下方构建与启动步骤。应用启动时会自动将本地 SQLite 数据库平滑升级至 **Schema 34**（保留全部历史原文、人工备注、单号与待办，并将历史 `无效` 商家自动合并至静默 `暂缓`）。
 
 ## 首次安装
 
@@ -54,8 +54,9 @@ curl -fsS http://127.0.0.1:9100/api/v1/health
   set -e
   .venv/bin/python -m pip install --require-hashes -r requirements-dev.lock
   .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
-  .venv/bin/pytest tests/test_v2_workspace.py -q
+  .venv/bin/pytest -q
   npm --prefix frontend ci --engine-strict
+  npm --prefix frontend run test:unit -- --run
   npm --prefix frontend run build
 )
 ```
@@ -67,13 +68,13 @@ curl -fsS http://127.0.0.1:9100/api/v1/health
   --host 127.0.0.1 --port 8766
 ```
 
-浏览器打开 <http://127.0.0.1:8766>。在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，确认返回 `status=ok` 且 `schema_version=28`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`（若设置了 `WECHAT_AGENT_DATA_DIR` 则使用指定目录）。
+浏览器打开 <http://127.0.0.1:8766>。在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，确认返回 `status=ok` 且 `schema_version=34`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`（若设置了 `WECHAT_AGENT_DATA_DIR` 则使用指定目录）。
 
 ## 配置模型与日常验证
 
-1. 在**设置页**的「本机数据与模型」卡片中点击**配置模型**，填写兼容 OpenAI/DeepSeek 的接口地址、模型 ID 与 API Key（保存在本机 Keychain）。
-2. 返回**工作台**，点击任意商家右侧的**AI 刷新**或顶部**批量刷新 Top10**，核对卡点、报价提取与 AI 身份辅助判断。
-3. 使用 5 步转化进度条推进阶段，设定下次跟进日期并点击**完成本次跟进**，确认跟进时间轴与「今日必跟」队列排序准确更新。
+1. 在**设置页**的「微信数据源（wx-cli）」卡片确认连通状态正常；在「AI 分析引擎」卡片点击**配置模型**，可选用 DeepSeek / OpenAI 预设或自定义网关，填写 API Key（保存在本机 Keychain）。
+2. 返回**工作台**，开启顶部右侧「自动同步」或点击任意商家顶栏的**刷新**，核对 AI 待确认建议、EU-FH 备货档案与身份判断。
+3. 在商家顶栏直接点击阶段条（`新建联 › 聊需求 › 已报价 › 待下单 › 已下单`）推进阶段，新增或勾选待办，确认左侧可折叠「跟进日程」分组与时间轴实时更新。
 4. 若需重读单个历史会话，可执行：
 
 ```sh

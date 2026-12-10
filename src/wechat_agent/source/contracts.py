@@ -139,7 +139,9 @@ class SourcePage(BaseModel):
         if any(r.account_id != self.account_id or r.conversation_id != self.conversation_id
                for r in self.records):
             raise ValueError("page_scope_mismatch")
-        if self.complete and (self.next_cursor is not None or self.gaps):
+        from .coverage import QUARANTINABLE_MESSAGE_GAPS
+        blocking_gaps = [g for g in self.gaps if g not in QUARANTINABLE_MESSAGE_GAPS]
+        if self.complete and (self.next_cursor is not None or blocking_gaps):
             raise ValueError("incomplete_page_cannot_claim_complete")
         if any(issue.code not in self.gaps for issue in self.issues):
             raise ValueError("unreported_source_issue")

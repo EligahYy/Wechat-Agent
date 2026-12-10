@@ -6,17 +6,17 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 34
 
 
 def open_db(path: Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=5)
+    conn = sqlite3.connect(path, timeout=15)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("PRAGMA journal_mode=WAL")
     except BaseException:
         conn.close()
@@ -27,11 +27,11 @@ def open_db(path: Path) -> sqlite3.Connection:
 def open_existing_db(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     """Runtime requests use an existing database; only explicit startup may create it."""
     mode = "ro" if readonly else "rw"
-    conn = sqlite3.connect(Path(path).resolve().as_uri() + f"?mode={mode}", uri=True, timeout=5)
+    conn = sqlite3.connect(Path(path).resolve().as_uri() + f"?mode={mode}", uri=True, timeout=15)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=15000")
     except BaseException:
         conn.close()
         raise
@@ -110,6 +110,11 @@ _MIGRATIONS = (
     (27, "026_follow_up_management.sql"),
     (28, "027_v2_cleanup_and_indexes.sql"),
     (29, "028_contact_role_auto.sql"),
+    (30, "029_merchant_timeline_and_todos.sql"),
+    (31, "030_preshipment_eu_fh_batches.sql"),
+    (32, "031_analysis_version_and_auto_pipeline.sql"),
+    (33, "032_cleanup_zero_msg_icebreaks.sql"),
+    (34, "033_merge_invalid_into_paused.sql"),
 )
 
 
@@ -117,6 +122,15 @@ def migrate(conn: sqlite3.Connection) -> None:
     if conn.in_transaction:
         raise RuntimeError("migration_requires_idle_connection")
     conn.create_function("wechat_person_id_valid", 1, lambda value: int(is_person_identifier(value)), deterministic=True)
+    try:
+        fast_row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
+    except sqlite3.OperationalError:
+        fast_row = None
+    if fast_row is not None:
+        if fast_row[0] > SCHEMA_VERSION:
+            raise RuntimeError("database_schema_newer_than_app")
+        if fast_row[0] == SCHEMA_VERSION:
+            return
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("""CREATE TABLE IF NOT EXISTS schema_version (

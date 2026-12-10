@@ -16,10 +16,12 @@ function date(value:string,day=false) {
   const parsed=new Date(value);if(!Number.isFinite(parsed.getTime())) return "时间待核实";
   return (day?dateFormat:timeFormat).format(parsed);
 }
-export function MessageTimeline({contact,revision,visible=true,scrollBookmark=null,day,latestVersion=0,onSourceChange}:{contact:ContactKey;revision:number;visible?:boolean;scrollBookmark?:number|null;day?:string;latestVersion?:number;onSourceChange?:(value:string)=>void}) {
+export function MessageTimeline({contact,revision,visible=true,scrollBookmark=null,day,latestVersion=0,focusTarget=null,onSourceChange}:{contact:ContactKey;revision:number;visible?:boolean;scrollBookmark?:number|null;day?:string;latestVersion?:number;focusTarget?:{messageId:string;seq:number}|null;onSourceChange?:(value:string)=>void}) {
   const [query,setQuery]=useState("");const [source,setSource]=useState("");const [reload,setReload]=useState(0);
+  const [focusedMessageId,setFocusedMessageId]=useState<string|null>(focusTarget?.messageId??null);
   const contactKey=`${contact.account_id}:${contact.contact_id}`;
-  const scopeKey=JSON.stringify([contact.account_id,contact.contact_id,day,query,source,revision,reload]);
+  const activeFocusId=focusTarget?.messageId||"";
+  const scopeKey=JSON.stringify([contact.account_id,contact.contact_id,day,query,source,revision,reload,activeFocusId]);
   const [dataState,setDataState]=useState<{contact:string;scope:string;value:TimelinePage}|null>(null);
   const isScopeCurrent=dataState?.scope===scopeKey;
   const data=isScopeCurrent?dataState.value:null;
@@ -33,15 +35,25 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
   const [resultVersion,setResultVersion]=useState(0);
   const [error,setError]=useState("");const [stale,setStale]=useState(false);const [downloadError,setDownloadError]=useState("");
   const pending=loading||(!isScopeCurrent&&!error);
-  const position=useRef<'start'|'latest'|'speech'|'restore'>('start');
+  const position=useRef<'start'|'latest'|'speech'|'focus'|'restore'>('start');
   const scrollRef=useRef<HTMLDivElement>(null),ownScroll=useRef(0);
   const wasVisible=useRef(visible);
   const root=useRef<HTMLElement>(null),navLock=useRef(false);
   const [jumping,setJumping]=useState(false);
   const lastLatest=useRef(latestVersion),restoreTop=useRef(0);
+  const lastFocusSeq=useRef(0);
+  const skippedFocusKey=useRef("");
   const generation=useRef(0);const loadController=useRef<AbortController|null>(null);
   const path=(cursor?:string,before=false,focus?:string)=>`/api/contacts/${encodeURIComponent(contact.contact_id)}/messages?${new URLSearchParams({account_id:contact.account_id,q:query,...(day?{day}:{}), ...(source?{conversation_id:source}:{}),...(cursor?{[before?"before_cursor":"cursor"]:cursor}:focus?{focus_id:focus}:(day?(latestVersion?{date_latest:"true"}:{}):{focus_latest:"true"}))})}`;
   useEffect(()=>{cache.current.clear();},[revision,reload]);
+  useEffect(()=>{
+    if(!focusTarget){setFocusedMessageId(null);return;}
+    if(focusTarget.seq===lastFocusSeq.current)return;
+    lastFocusSeq.current=focusTarget.seq;
+    setFocusedMessageId(focusTarget.messageId);
+    if(query)setQuery("");
+    if(source){setSource("");onSourceChange?.("");}
+  },[focusTarget?.seq,focusTarget?.messageId]);
   useEffect(()=>{
     const id=++generation.current;const controller=new AbortController();loadController.current?.abort();setLoadingMore(false);navLock.current=false;setJumping(false);
     if(!visible)return;
@@ -54,15 +66,23 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
         const last=page.speech.positions?.reduce((latest,item)=>!latest||item.index>latest.index?item:latest,undefined as NonNullable<typeof page.speech.positions>[number]|undefined);
         page={...page,speech:{...page.speech,...(last||{current_id:null,index:0,next_id:null})}};
       }
-      position.current=latestAction?'latest':'restore';restoreTop.current=cached.top;setData(page);setResultVersion(value=>value+1);setLoading(false);setStale(false);setError("");return;
+      position.current=activeFocusId?'focus':latestAction?'latest':'restore';restoreTop.current=cached.top;setData(page);setResultVersion(value=>value+1);setLoading(false);setStale(false);setError("");return;
     }
     setLoading(true);setStale(false);setError("");
-    const timer=setTimeout(()=>{request<TimelinePage>(path(),{signal:controller.signal}).then(result=>{
-      if(id===generation.current){position.current=day?(latestVersion?'latest':'start'):'speech';setData(result,true);setResultVersion(version=>version+1);setError("");}
+    const focusKey=`${contactKey}:${day||""}:${activeFocusId}`;
+    const effectiveFocus=(activeFocusId&&skippedFocusKey.current!==focusKey)?activeFocusId:undefined;
+    const timer=setTimeout(()=>{request<TimelinePage>(path(undefined,false,effectiveFocus),{signal:controller.signal}).catch(async reason=>{
+      if(!controller.signal.aborted&&effectiveFocus&&reason instanceof ApiError&&reason.status===404){
+        skippedFocusKey.current=focusKey;
+        return request<TimelinePage>(path(undefined,false,undefined),{signal:controller.signal});
+      }
+      throw reason;
+    }).then(result=>{
+      if(id===generation.current){position.current=effectiveFocus?'focus':day?(latestVersion?'latest':'start'):'speech';setData(result,true);setResultVersion(version=>version+1);setError("");}
     }).catch(reason=>{if(!controller.signal.aborted&&id===generation.current)setError(messageFor(reason));})
       .finally(()=>{if(!controller.signal.aborted&&id===generation.current)setLoading(false);});},query?180:0);
     return ()=>{controller.abort();clearTimeout(timer);loadController.current?.abort();};
-  },[contact.account_id,contact.contact_id,query,source,revision,reload,day,latestVersion,visible]);
+  },[contact.account_id,contact.contact_id,query,source,revision,reload,day,latestVersion,visible,activeFocusId,focusTarget?.seq]);
   const more=async(before=false)=>{
     const cursor=before?data?.previous_cursor:data?.next_cursor;
     if(!cursor||!data||loading||loadingMore||jumping)return;
@@ -90,20 +110,21 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
     if(!visible)return;
     if(!data)return;
     const scroll=scrollRef.current;
-    if(returning&&scroll){scroll.scrollTop=scrollBookmark??ownScroll.current;return;}
+    if(returning&&scroll&&position.current!=='focus'){scroll.scrollTop=scrollBookmark??ownScroll.current;return;}
     if(position.current==='restore'&&scroll){scroll.scrollTop=restoreTop.current;return;}
     if(position.current==='start'&&scroll){scroll.scrollTop=0;return;}
     if(position.current==='latest'&&scroll){scroll.scrollTop=scroll.scrollHeight;return;}
+    const targetMsgId=position.current==='focus'?focusedMessageId:data.speech?.current_id;
     const frame=requestAnimationFrame(()=>{
-      const node=Array.from(root.current?.querySelectorAll<HTMLElement>('[data-message]')||[]).find(item=>item.dataset.message===data.speech?.current_id);
+      const node=Array.from(root.current?.querySelectorAll<HTMLElement>('[data-message]')||[]).find(item=>item.dataset.message===targetMsgId);
       const currentScroll=scrollRef.current;
       if(node&&currentScroll&&node.getBoundingClientRect().height){
         const reduce=document.documentElement.dataset.reduceMotion==='true'||window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         currentScroll.scrollTo({top:currentScroll.scrollTop+node.getBoundingClientRect().top-currentScroll.getBoundingClientRect().top-currentScroll.clientHeight/2+Math.min(node.offsetHeight,currentScroll.clientHeight/2)/2,behavior:reduce?'instant':'smooth'});
       }
     });return()=>cancelAnimationFrame(frame);
-  },[data?.speech?.current_id,visible,resultVersion]);
-  useMessageEdges(scrollRef,data?.items,data?.previous_cursor,data?.next_cursor,pending||loadingMore||jumping||stale||!!error||!visible,more,`${day}:${query}:${source}:${revision}:${latestVersion}:${data?.speech?.current_id}`);
+  },[data?.speech?.current_id,focusedMessageId,visible,resultVersion]);
+  useMessageEdges(scrollRef,data?.items,data?.previous_cursor,data?.next_cursor,pending||loadingMore||jumping||stale||!!error||!visible,more,`${day}:${query}:${source}:${revision}:${latestVersion}:${data?.speech?.current_id}:${focusedMessageId}`);
   const download=async(attachment:TimelineItem["attachments"][number])=>{
     setDownloadError("");
     try {const response=await fetch(`/api/attachments/${encodeURIComponent(attachment.id)}?${new URLSearchParams({account_id:contact.account_id})}`,{credentials:"same-origin"});
@@ -131,7 +152,7 @@ export function MessageTimeline({contact,revision,visible=true,scrollBookmark=nu
     <div className="timeline-items" aria-busy={pending}>
       {displayData?.items.length ? displayData.items.map((item,index)=><div key={item.message_id}>
         {(index>0&&date(item.sent_at,true)!==date(displayData.items[index-1].sent_at,true))&&<div className="timeline-day">{date(item.sent_at,true)}</div>}
-        <article className={`timeline-message ${item.sender.is_self?"is-self":""} ${item.sender.contact_id===contact.contact_id?"is-contact":""} ${item.message_id===displayData.speech?.current_id?"is-current-speech":""}`} data-message={item.message_id}>
+        <article className={`timeline-message ${item.sender.is_self?"is-self":""} ${item.sender.contact_id===contact.contact_id?"is-contact":""} ${item.message_id===displayData.speech?.current_id?"is-current-speech":""} ${item.message_id===focusedMessageId?"is-evidence-focus":""}`} data-message={item.message_id}>
           <div className="timeline-meta"><strong className={item.sender.is_self?"self-speaker":""}>{item.sender.display_name}</strong>{item.sender.role&&<RoleTag role={item.sender.role}/>}<time dateTime={item.sent_at}>{date(item.sent_at)}</time>{item.origin==="import"&&<span>手动导入</span>}</div>
           <p className="original-body">{item.body||`${kinds[item.kind]||"消息"}（暂无文本）`}</p>
           {!!item.attachments.length&&<div className="message-attachments">{item.attachments.map(attachment=><span className="info-chip" key={attachment.id}><FileText size={13}/>{attachment.mime?.startsWith("image/")?"图片":"附件"} · {stateNames[attachment.state]||"状态待核实"}{attachment.downloadable&&<button className="text-button" aria-label="下载附件" onClick={()=>void download(attachment)}><Download size={13}/></button>}</span>)}</div>}

@@ -1,6 +1,5 @@
 import {OperationHistory} from '../components/OperationHistory';
 import {Toast} from "../components/Toast";
-import { ContactManager } from "../features/settings/ContactManager";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
@@ -8,23 +7,29 @@ import {
   Sun,
   Moon,
   RefreshCw,
+  Pause,
+  Play,
+  Users,
   Inbox,
 } from "lucide-react";
 import { MotionConfig, motion } from "motion/react";
 import { request, messageFor } from "../api/client";
-import type { AppSettings, Preferences, Operation } from "../api/types";
+import type { AppSettings, Preferences, Operation, V2AutoPipelineStatus } from "../api/types";
 import { V2WorkspacePage } from "../features/v2/V2WorkspacePage";
+import { V2IdentityDirectoryPage } from "../features/v2/V2IdentityDirectoryPage";
+import { evaluateAutoPipelineTransition } from "../features/v2/workspaceState";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { Dialog } from "../components/Dialog";
 import { OperationDetails } from "../components/OperationDetails";
-import { active, useOperations } from "./useOperations";
+import { useOperations } from "./useOperations";
 export function App() {
-  const [manageContacts,setManageContacts]=useState(false);
+  const [focusContactId, setFocusContactId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null),
     [loadError, setLoadError] = useState(""),
     [prefError, setPrefError] = useState(""),
-    [page, setPage] = useState<"workspace" | "settings">("workspace"),
+    [page, setPage] = useState<"workspace" | "contacts" | "settings">("workspace"),
     [revision, setRevision] = useState(0),
+    [syncCompletedSeq, setSyncCompletedSeq] = useState(0),
     [saving, setSaving] = useState(false),
     [toast, setToast] = useState(""),
     [theme, setTheme] = useState("light");
@@ -54,9 +59,119 @@ export function App() {
   }, [loadSettings]);
   const finished = useCallback(() => {
     setRevision((value) => value + 1);
+    setSyncCompletedSeq((value) => value + 1);
     void loadSettings();
   }, [loadSettings]);
   const operations = useOperations(settings?.account_id || null, finished);
+  const [autoEnabled, setAutoEnabled] = useState(true);
+  const [autoRunning, setAutoRunning] = useState(false);
+  const [autoStatusText, setAutoStatusText] = useState("自动同步运行中 · 每60分钟");
+  const [autoToggling, setAutoToggling] = useState(false);
+  const lastAutoSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    lastAutoSeqRef.current = null;
+  }, [settings?.account_id]);
+
+  useEffect(() => {
+    const accountId = settings?.account_id;
+    if (!accountId || !autoEnabled) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const applyAutoSnapshot = (snap: V2AutoPipelineStatus) => {
+      const tr = evaluateAutoPipelineTransition(lastAutoSeqRef.current, snap);
+      lastAutoSeqRef.current = tr.nextSeq;
+      setAutoEnabled(tr.enabled);
+      setAutoRunning(tr.running);
+      setAutoStatusText(tr.badgeText);
+      if (tr.shouldReload) {
+        setRevision((v) => v + 1);
+        setSyncCompletedSeq((v) => v + 1);
+      }
+      return tr;
+    };
+
+    void request<V2AutoPipelineStatus>("/api/v2/pipeline/auto-tick", {
+      method: "POST",
+      body: JSON.stringify({ account_id: accountId, force: false }),
+    })
+      .then((snap) => {
+        if (!cancelled) applyAutoSnapshot(snap);
+      })
+      .catch(() => {});
+
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => void pollAutoStatus(), delayMs);
+    };
+
+    const pollAutoStatus = async () => {
+      if (cancelled) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        scheduleNext(120000);
+        return;
+      }
+      try {
+        const params = new URLSearchParams({ account_id: accountId });
+        const snap = await request<V2AutoPipelineStatus>(`/api/v2/pipeline/auto-status?${params}`);
+        if (cancelled) return;
+        const tr = applyAutoSnapshot(snap);
+        if (!tr.enabled) {
+          // Paused: stop background status polling completely until user clicks resume
+          return;
+        }
+        scheduleNext(tr.running ? 5000 : 120000);
+      } catch {
+        scheduleNext(120000);
+      }
+    };
+
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden && !cancelled) {
+        scheduleNext(1500);
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+
+    scheduleNext(3000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+  }, [settings?.account_id, autoEnabled]);
+
+  const toggleAutoPipeline = async () => {
+    if (!settings?.account_id || autoToggling) return;
+    const targetEnabled = !autoEnabled;
+    setAutoToggling(true);
+    try {
+      const snap = await request<V2AutoPipelineStatus>("/api/v2/pipeline/auto-toggle", {
+        method: "POST",
+        body: JSON.stringify({ account_id: settings.account_id, enabled: targetEnabled }),
+      });
+      const tr = evaluateAutoPipelineTransition(lastAutoSeqRef.current, snap);
+      lastAutoSeqRef.current = tr.nextSeq;
+      setAutoEnabled(tr.enabled);
+      setAutoRunning(tr.running);
+      setAutoStatusText(tr.badgeText);
+      if (tr.shouldReload) {
+        setRevision((v) => v + 1);
+        setSyncCompletedSeq((v) => v + 1);
+      }
+      setToast(targetEnabled ? "已启动全自动同步与待办整理" : "已暂停后台自动同步");
+    } catch (reason) {
+      setToast(messageFor(reason));
+    } finally {
+      setAutoToggling(false);
+    }
+  };
   useEffect(() => {
     if (recordsOpen && revealRecord.current && recordDetailRef.current) {
       recordDetailRef.current.scrollIntoView({block:"start", behavior:"instant"});
@@ -143,16 +258,6 @@ export function App() {
       if (!controller.signal.aborted) setRecordDetailLoading(false);
     }
   };
-  const showOperation = (operation: Operation) => {
-    revealRecord.current = true;
-    recordRequest.current?.abort();
-    setRecordDetailLoading(false);
-    setRecordDetailError("");
-    setRecordsError("");
-    operations.remember(operation);
-    setSelectedJob(operation);
-    setRecordsOpen(true);
-  };
   const showRecords = async () => {
     revealRecord.current = false;
     recordRequest.current?.abort();
@@ -203,7 +308,7 @@ export function App() {
       {recordDetailLoading ? <p className="muted" role="status">正在读取记录详情…</p> : recordDetailError ? (
         <div className="error-banner" role="alert"><span>{recordDetailError}</span><button className="text-button" onClick={() => void selectRecord(current, true)}>重试</button></div>
       ) : <>
-        <OperationDetails operation={current} onReview={current.scope.contact_id ? refs => void operations.start(current.scope.contact_id || undefined, "relevance", refs) : undefined} onAction={(action)=>{if(action==='open_model_settings'){setRecordsOpen(false);setManageContacts(false);setPage('settings');}else if(action==='review_contact'){setRecordsOpen(false);setManageContacts(true);setPage('settings');}else if(action==='retry_sync'){void operations.start(current.scope.contact_id || undefined, current.options?.text_strategy === 'relevance' ? 'relevance' : undefined, current.options?.relevance_review_refs);}}} />
+        <OperationDetails operation={current} onReview={current.scope.contact_id ? refs => void operations.start(current.scope.contact_id || undefined, "relevance", refs) : undefined} onAction={(action)=>{if(action==='open_model_settings'){setRecordsOpen(false);setPage('settings');}else if(action==='review_contact'){setRecordsOpen(false);setPage('contacts');}else if(action==='retry_sync'){void operations.start(current.scope.contact_id || undefined, current.options?.text_strategy === 'relevance' ? 'relevance' : undefined, current.options?.relevance_review_refs);}}} />
         {current.available_actions.includes("resume") && (
           <button className="button secondary" disabled={operations.submitting} onClick={() => void operations.resume(current)}>{current.error_code === "agent_result_unknown" ? "重新提交（可能再次计费）" : "继续整理"}</button>
         )}
@@ -234,16 +339,16 @@ export function App() {
             </span>
             <div className="ag-brand-copy">
               <div className="ag-brand-title">
-                <strong>EU Desk</strong>
-                <span className="ag-ver-tag">v2</span>
+                <strong>欧区半托CRM</strong>
               </div>
-              <small>半托欧区促单助手</small>
+              <small>头程促单工作台</small>
             </div>
           </div>
           <nav aria-label="主导航">
             {(
               [
                 { value: "workspace", label: "工作台", icon: LayoutDashboard },
+                { value: "contacts", label: "联系人身份", icon: Users },
                 { value: "settings", label: "设置", icon: SettingsIcon },
               ] as const
             ).map((item) => (
@@ -309,41 +414,12 @@ export function App() {
             </div>
           </div>
         </aside>
-        <main className="main">
-          <header className="page-header">
-            <h1>{page === "workspace" ? "工作台" : "设置"}</h1>
-            {page === "workspace" && (
-              <div className="header-actions">
-                <button
-                  className="button primary"
-                  disabled={
-                    operations.submitting ||
-                    !settings.account_id ||
-                    job?.state === "stop_requested"
-                  }
-                  onClick={() =>
-                    void (active(job) ? operations.stop() : operations.start())
-                  }
-                >
-                  <RefreshCw size={17} className={active(job) ? "spin" : ""} />
-                  {operations.submitting
-                    ? "提交中…"
-                    : active(job)
-                      ? job?.state === "stop_requested"
-                        ? "正在停止"
-                        : "停止本次"
-                      : "同步微信消息"}
-                </button>
-                <button
-                  className="button secondary"
-                  disabled={!settings.account_id}
-                  onClick={() => void showRecords()}
-                >
-                  同步记录
-                </button>
-              </div>
-            )}
-          </header>
+        <main className={`main${page !== "settings" ? " ag-main-immersive" : ""}`}>
+          {page === "settings" && (
+            <header className="page-header">
+              <h1>设置</h1>
+            </header>
+          )}
           {prefError && (
             <div className="error-banner" role="alert">
               <span>{prefError}</span>
@@ -359,21 +435,88 @@ export function App() {
             <V2WorkspacePage
               settings={settings}
               revision={revision}
+              syncCompletedSeq={syncCompletedSeq}
+              focusContactId={focusContactId}
+              onFocusConsumed={() => setFocusContactId(null)}
+              onOpenDirectory={() => setPage("contacts")}
+              autoSyncControl={
+                <button
+                  type="button"
+                  className={`ag-sync-compact${!autoEnabled ? " is-paused" : autoRunning ? " is-running" : " is-active"}`}
+                  disabled={autoToggling || !settings.account_id}
+                  onClick={() => void toggleAutoPipeline()}
+                  title={`${autoStatusText}（点击${autoEnabled ? "暂停" : "启动"}自动同步）`}
+                >
+                  {autoRunning ? (
+                    <RefreshCw size={12} className="spin" />
+                  ) : (
+                    <span className="ag-auto-dot" aria-hidden="true" />
+                  )}
+                  <span>
+                    {autoToggling
+                      ? "切换中…"
+                      : autoRunning
+                        ? autoStatusText
+                        : autoEnabled
+                          ? "自动同步"
+                          : "已暂停"}
+                  </span>
+                  {autoEnabled ? <Pause size={11} /> : <Play size={11} />}
+                </button>
+              }
               notify={setToast}
             />
           </div>
+          {page === "contacts" && (
+            <div className="page-enter">
+              <V2IdentityDirectoryPage
+                settings={settings}
+                revision={revision}
+                onRoleChanged={() => setRevision((v) => v + 1)}
+                onOpenInWorkspace={(cid) => {
+                  setFocusContactId(cid);
+                  setPage("workspace");
+                }}
+                autoSyncControl={
+                  <button
+                    type="button"
+                    className={`ag-sync-compact${!autoEnabled ? " is-paused" : autoRunning ? " is-running" : " is-active"}`}
+                    disabled={autoToggling || !settings.account_id}
+                    onClick={() => void toggleAutoPipeline()}
+                    title={`${autoStatusText}（点击${autoEnabled ? "暂停" : "启动"}自动同步）`}
+                  >
+                    {autoRunning ? (
+                      <RefreshCw size={12} className="spin" />
+                    ) : (
+                      <span className="ag-auto-dot" aria-hidden="true" />
+                    )}
+                    <span>
+                      {autoToggling
+                        ? "切换中…"
+                        : autoRunning
+                          ? autoStatusText
+                          : autoEnabled
+                            ? "自动同步"
+                            : "已暂停"}
+                    </span>
+                    {autoEnabled ? <Pause size={11} /> : <Play size={11} />}
+                  </button>
+                }
+                notify={setToast}
+              />
+            </div>
+          )}
           <div
             hidden={page !== "settings"}
             className={page === "settings" ? "page-enter" : undefined}
           >
-            {manageContacts?<><button className="text-button" onClick={()=>setManageContacts(false)}>返回设置</button><ContactManager settings={settings} revision={revision} onScopeChanged={()=>setRevision(value=>value+1)} onSync={operations.start} operation={job} syncSubmitting={operations.submitting} syncError={operations.error} syncErrorScope={operations.errorScope} onStop={()=>void operations.stop()} onShowOperation={showOperation} notify={setToast}/></>:<SettingsPage
+            <SettingsPage
               settings={settings}
               saving={saving}
               onSave={savePreferences}
               onImported={finished}
-              onModelChanged={()=>void loadSettings()}
-              onManageContacts={()=>setManageContacts(true)}
-            />}
+              onModelChanged={() => void loadSettings()}
+            />
           </div>
         </main>
         <Dialog

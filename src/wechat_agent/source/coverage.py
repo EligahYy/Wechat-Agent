@@ -26,6 +26,13 @@ class SyncAssessment(BaseModel):
     issues:list[OperationIssue]=Field(default_factory=list)
 
 NUMBERLESS_MESSAGE = 'source_message_id_unavailable'
+QUARANTINABLE_MESSAGE_GAPS = frozenset({
+    'source_message_id_unavailable',
+    'message_sender_missing',
+    'message_sender_invalid',
+    'message_sender_conflict',
+    'message_contract_invalid',
+})
 
 WARNINGS={'source_group_membership_unverified','source_name_read_failed','source_group_members_unreadable','source_group_members_unavailable'}
 GLOBAL={'source_account_mismatch','source_changed_during_sync','source_metadata_changed','archive_write_failed','source_metadata_refresh_failed','source_metadata_refresh_timeout','source_contract_invalid','source_authentication_failed'}
@@ -39,14 +46,14 @@ def assess_sync(conn,account_id,contact_ids,result):
     for code in result.gaps:
         warning=code in WARNINGS
         local=code in LOCAL and bool(failed)
-        partial_warning = local and code == NUMBERLESS_MESSAGE
+        partial_warning = code in QUARANTINABLE_MESSAGE_GAPS
         issue=OperationIssue(code=code,stage='metadata' if warning or 'metadata' in code else 'messages',severity='warning' if warning or partial_warning else 'blocker',scope='operation',suggested_action='none' if warning else 'retry_sync')
         if local:
             for room in sorted(failed):
                 if code in result.conversation_gaps.get(room,result.gaps):
                     assessment.issues.append(issue.model_copy(update={'scope':'conversation','conversation_id':room}))
         else:assessment.issues.append(issue)
-        if not warning and not local:assessment.global_blocked=True
+        if not warning and not local and not partial_warning:assessment.global_blocked=True
     for contact in sorted(contact_ids):
         required=resolve_contact_conversations(conn,ContactKey(account_id=account_id,contact_id=contact))
         complete=set(result.successful_conversations)&required
@@ -62,7 +69,7 @@ def assess_sync(conn,account_id,contact_ids,result):
                 'SELECT DISTINCT code FROM source_issues WHERE account_id=? AND conversation_id=? AND resolved=0',
                 (account_id, room),
             )}
-            if stored:
+            if stored - QUARANTINABLE_MESSAGE_GAPS:
                 missing.add(room)
             if room not in missing:
                 continue
@@ -74,12 +81,12 @@ def assess_sync(conn,account_id,contact_ids,result):
             elif room not in complete and not current:
                 current.add('source_not_complete')
             codes = current | stored
-            if codes != {NUMBERLESS_MESSAGE} or room in result.incomplete_conversations:
+            if not (codes <= QUARANTINABLE_MESSAGE_GAPS) or room in result.incomplete_conversations:
                 blockers.add(room)
             for code in sorted(codes):
                 issues.append(OperationIssue(
                     code=code, stage='messages',
-                    severity='warning' if code == NUMBERLESS_MESSAGE else 'blocker',
+                    severity='warning' if code in QUARANTINABLE_MESSAGE_GAPS else 'blocker',
                     scope='conversation', contact_id=contact, conversation_id=room,
                     suggested_action='retry_sync',
                 ))

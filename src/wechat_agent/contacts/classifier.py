@@ -1,4 +1,4 @@
-"""联系人角色自动识别引擎：0-Token 硬规则/无信号快速跳过 + 20 人打包短连接并发 LLM 分类 + 断点续扫。"""
+"""联系人角色自动识别引擎：0-Token 硬规则/直接沟通预筛 + 20 人打包短连接并发 LLM 分类 + 断点续扫。"""
 from __future__ import annotations
 
 import asyncio
@@ -25,23 +25,24 @@ BOT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
-CLASSIFY_PROMPT = """你是跨境电商“欧区半托管头程备货”业务助手，负责根据微信联系人的备注、昵称、所在群聊及近期发言，识别其真实业务身份。
+CLASSIFY_PROMPT = """你是跨境电商“欧区半托管头程备货”业务助手，负责根据微信联系人的备注、昵称、所在群聊、近期发言及直接互动上下文（direct_context），识别其真实业务身份。
 
 身份定义（role 只能选其一）：
-- merchant：跨境电商卖家/商家/工厂/贸易商（有发货、头程备货、海外仓入仓、询价需求）
+- merchant：跨境电商卖家/商家/工厂/贸易商（有发货、头程备货、海外仓入仓、询价需求，或由平台同事/买手拉群介绍来对接欧区头程的卖家，即便卖家本人暂未发言仅被 @ 介绍）
 - provider：物流货代、报关行、海外仓服务商、同行物流销售、发面单/客服人员
-- platform：平台官方运营、类目小二（如 TEMU/TikTok/Amazon 官方人员）
-- unknown：生活好友、广告号、信息不足无法判断
+- platform：平台官方运营、买手、招商经理、类目小二（如负责拉群介绍商家的平台同事、TEMU/TikTok/Amazon 官方人员）
+- unknown：生活好友、非头程相关的内部闲聊、广告号、信息不足无法判断
 
 置信度定义（confidence）：
-- high：备注/群名/发言中有明确证据可确认身份
+- high：备注/群名/发言/拉群介绍上下文中有明确证据可确认身份
 - medium：有一定倾向但证据不够充分
 - low：几乎无有效线索
 
 规则：
-1. 严禁臆测；证据不足时必须给 role="unknown" 或 confidence="low"。
-2. 若对方明显是发面单机器人、自动通知号、广告号或与跨境业务完全无关的生活好友，可设 exclude_scope=true。
-3. reason 用 15 字以内简述判断依据（例如：“欧区群内询德国海卡报价”）。
+1. 结合 direct_context 区分拉群角色：在三方对接群中，发起拉群介绍“@某总 对接欧区头程”的通常是 platform（买手/平台同事），报物流价格/自称物流服务商的是 provider，被介绍有备货发货需求的客户是 merchant。
+2. 严禁臆测；证据不足时必须给 role="unknown" 或 confidence="low"。
+3. 若对方明显是发面单机器人、自动通知号、广告号或与跨境头程业务完全无关的生活好友，可设 exclude_scope=true。
+4. reason 用 15 字以内简述判断依据（例如：“买手拉群对接德国头程卖家”）。
 
 仅返回合法 JSON 对象：
 {"items": [{"contact_id": "...", "role": "merchant|provider|platform|unknown", "confidence": "high|medium|low", "reason": "...", "exclude_scope": false}]}"""
@@ -79,21 +80,76 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _count_remaining(conn: sqlite3.Connection, account_id: str) -> int:
-    row = conn.execute(
+def _count_remaining(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    skip_zero_messages: bool = False,
+    require_direct_communication: bool = False,
+) -> int:
+    if not skip_zero_messages and not require_direct_communication:
+        row = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM contacts
+            WHERE account_id = ?
+              AND is_self = 0
+              AND identity_state = 'active'
+              AND role = 'unknown'
+              AND role_locked = 0
+              AND role_classified_at IS NULL
+            """,
+            (account_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    rows = conn.execute(
         """
-        SELECT COUNT(*)
-        FROM contacts
-        WHERE account_id = ?
-          AND is_self = 0
-          AND identity_state = 'active'
-          AND role = 'unknown'
-          AND role_locked = 0
-          AND role_classified_at IS NULL
+        SELECT
+            c.contact_id,
+            COALESCE(NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name
+        FROM contacts c
+        WHERE c.account_id = ?
+          AND c.is_self = 0
+          AND c.identity_state = 'active'
+          AND c.role = 'unknown'
+          AND c.role_locked = 0
+          AND c.role_classified_at IS NULL
         """,
         (account_id,),
-    ).fetchone()
-    return int(row[0]) if row else 0
+    ).fetchall()
+    if not rows:
+        return 0
+
+    if require_direct_communication:
+        from ..v2.direct_comm import collect_direct_communications
+
+        direct_map = collect_direct_communications(conn, account_id)
+        return sum(
+            1
+            for r in rows
+            if r["contact_id"] in direct_map or classify_by_rules(r["display_name"]) is not None
+        )
+
+    speakers = {
+        r[0]
+        for r in conn.execute(
+            """
+            SELECT DISTINCT sender_id
+            FROM messages
+            WHERE account_id = ?
+              AND sender_id IS NOT NULL
+              AND kind IN ('text', 'quote')
+              AND trim(COALESCE(body, '')) != ''
+            """,
+            (account_id,),
+        )
+    }
+    return sum(
+        1
+        for r in rows
+        if r["contact_id"] in speakers or classify_by_rules(r["display_name"]) is not None
+    )
 
 
 def _load_candidates(
@@ -102,8 +158,10 @@ def _load_candidates(
     limit: int,
     *,
     rescan: bool = False,
+    skip_zero_messages: bool = False,
+    require_direct_communication: bool = False,
 ) -> list[dict]:
-    """按最近发言时间倒序挑选最多 limit 位未加锁且未扫描的 unknown 联系人及其紧凑画像。"""
+    """按最近互动/发言时间倒序挑选最多 limit 位未加锁且未扫描的 unknown 联系人及其紧凑画像。"""
     classified_clause = "" if rescan else "AND c.role_classified_at IS NULL"
     rows = conn.execute(
         f"""
@@ -127,18 +185,47 @@ def _load_candidates(
 
     sender_last: dict[str, str] = dict(
         conn.execute(
-            "SELECT sender_id, MAX(sent_at) FROM messages WHERE account_id=? AND sender_id IS NOT NULL GROUP BY sender_id",
+            """
+            SELECT sender_id, MAX(sent_at)
+            FROM messages
+            WHERE account_id = ?
+              AND sender_id IS NOT NULL
+              AND kind IN ('text', 'quote')
+              AND trim(COALESCE(body, '')) != ''
+            GROUP BY sender_id
+            """,
             (account_id,),
         )
     )
-    rows.sort(
-        key=lambda r: (
-            r["contact_id"] in sender_last,
-            sender_last.get(r["contact_id"], ""),
-            r["contact_id"],
-        ),
-        reverse=True,
-    )
+
+    direct_map = None
+    if require_direct_communication:
+        from ..v2.direct_comm import collect_direct_communications
+
+        direct_map = collect_direct_communications(conn, account_id)
+        rows = [
+            r
+            for r in rows
+            if r["contact_id"] in direct_map or classify_by_rules(r["display_name"]) is not None
+        ]
+        if not rows:
+            return []
+    elif skip_zero_messages:
+        rows = [
+            r
+            for r in rows
+            if r["contact_id"] in sender_last or classify_by_rules(r["display_name"]) is not None
+        ]
+        if not rows:
+            return []
+
+    def _sort_key(r: sqlite3.Row) -> tuple[bool, str, str]:
+        cid = r["contact_id"]
+        if direct_map is not None and cid in direct_map:
+            return (True, direct_map[cid].last_activity_at or sender_last.get(cid, ""), cid)
+        return (cid in sender_last, sender_last.get(cid, ""), cid)
+
+    rows.sort(key=_sort_key, reverse=True)
     selected = rows[:limit]
     selected_ids = {r["contact_id"] for r in selected}
 
@@ -179,12 +266,18 @@ def _load_candidates(
                 samples.append(text[:100])
         has_remark = bool((r["remark"] or "").strip())
         has_nickname = bool((r["nickname"] or "").strip())
+        direct_ctx = (
+            list(direct_map[cid].interaction_snippets)
+            if (direct_map is not None and cid in direct_map)
+            else []
+        )
         candidates.append(
             {
                 "contact_id": cid,
                 "display_name": r["display_name"],
                 "groups": rooms_by_contact.get(cid, []),
                 "samples": samples,
+                "direct_context": direct_ctx,
                 "_has_remark": has_remark,
                 "_has_nickname": has_nickname,
             }
@@ -201,12 +294,21 @@ async def classify_unknown_contacts_short_conn(
     batch_size: int = 20,
     auto_exclude_bots: bool = True,
     rescan: bool = False,
+    skip_zero_messages: bool = False,
+    require_direct_communication: bool = False,
     caller=None,
 ) -> dict:
-    """短连接批量识别未加锁 unknown 联系人角色（硬规则 + 无信号跳过 + 20 人打包 3 路并发 LLM + 断点续扫）。"""
+    """短连接批量识别未加锁 unknown 联系人角色（硬规则 + 直接沟通预筛 + 20 人打包 3 路并发 LLM + 断点续扫）。"""
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        candidates = _load_candidates(conn, account_id, max(1, min(limit, 500)), rescan=rescan)
+        candidates = _load_candidates(
+            conn,
+            account_id,
+            max(1, min(limit, 500)),
+            rescan=rescan,
+            skip_zero_messages=skip_zero_messages,
+            require_direct_communication=require_direct_communication,
+        )
         if not candidates:
             return {
                 "scanned": 0,
@@ -215,7 +317,13 @@ async def classify_unknown_contacts_short_conn(
                 "auto_excluded": 0,
                 "skipped": 0,
                 "failed_batches": 0,
-                "remaining": _count_remaining(conn, account_id),
+                "remaining": _count_remaining(
+                    conn,
+                    account_id,
+                    skip_zero_messages=skip_zero_messages,
+                    require_direct_communication=require_direct_communication,
+                ),
+                "new_merchant_ids": [],
             }
 
         rule_hits: list[tuple[str, RuleDecision]] = []
@@ -225,18 +333,24 @@ async def classify_unknown_contacts_short_conn(
             decision = classify_by_rules(item["display_name"], item["samples"])
             if decision is not None:
                 rule_hits.append((item["contact_id"], decision))
-            elif not item["samples"] and not item["_has_remark"] and not item["_has_nickname"] and not item["groups"]:
-                # 既无发言、又无备注、又无群聊名称的静默归档人，0-Token 直接标记已扫描
+            elif (
+                not item["samples"]
+                and not item.get("direct_context")
+                and not item["_has_remark"]
+                and not item["_has_nickname"]
+                and not item["groups"]
+            ):
                 no_signal_ids.append(item["contact_id"])
             else:
-                llm_queue.append(
-                    {
-                        "contact_id": item["contact_id"],
-                        "display_name": item["display_name"],
-                        "groups": item["groups"],
-                        "samples": item["samples"],
-                    }
-                )
+                payload_item = {
+                    "contact_id": item["contact_id"],
+                    "display_name": item["display_name"],
+                    "groups": item["groups"],
+                    "samples": item["samples"],
+                }
+                if item.get("direct_context"):
+                    payload_item["direct_context"] = item["direct_context"]
+                llm_queue.append(payload_item)
 
         model_cfg = None
         if llm_queue and caller is None:
@@ -248,7 +362,7 @@ async def classify_unknown_contacts_short_conn(
 
     # Phase 2: 释放数据库连接后并发执行打包 LLM 分类
     ai_hits: list[tuple[str, str, str, bool]] = []  # (cid, role, reason, exclude_scope)
-    checked_unknown_ids: list[tuple[str, str]] = []  # (cid, reason) 已扫描但置信度不足/仍为 unknown
+    checked_unknown_ids: list[tuple[str, str]] = []  # (cid, reason)
     failed_batches = 0
     if llm_queue:
         size = max(1, min(batch_size, 30))
@@ -305,7 +419,6 @@ async def classify_unknown_contacts_short_conn(
                     ai_hits.append((cid, "unknown", reason, True))
                     applied_cids.add(cid)
 
-            # 本批成功返回但未达到高置信度自动落库的联系人，也标记为已扫描，避免重复死循环扫描
             for cid in valid_cids - applied_cids:
                 checked_unknown_ids.append((cid, reason_by_cid.get(cid) or "信息不足，待人工确认"))
 
@@ -316,6 +429,7 @@ async def classify_unknown_contacts_short_conn(
     rule_updated = 0
     ai_updated = 0
     auto_excluded = 0
+    new_merchant_ids: list[str] = []
 
     with closing(open_existing_db(db_path)) as conn:
         for cid, dec in rule_hits:
@@ -330,6 +444,8 @@ async def classify_unknown_contacts_short_conn(
             )
             if cur.rowcount:
                 rule_updated += 1
+                if dec.role == "merchant":
+                    new_merchant_ids.append(cid)
             if auto_exclude_bots and dec.exclude_scope:
                 ex = conn.execute(
                     """
@@ -364,6 +480,8 @@ async def classify_unknown_contacts_short_conn(
                 )
                 if cur.rowcount:
                     ai_updated += 1
+                    if role == "merchant" and not exclude:
+                        new_merchant_ids.append(cid)
             else:
                 conn.execute(
                     """
@@ -395,7 +513,12 @@ async def classify_unknown_contacts_short_conn(
             )
 
         conn.commit()
-        remaining = _count_remaining(conn, account_id)
+        remaining = _count_remaining(
+            conn,
+            account_id,
+            skip_zero_messages=skip_zero_messages,
+            require_direct_communication=require_direct_communication,
+        )
 
     skipped = max(0, len(candidates) - rule_updated - ai_updated)
     return {
@@ -406,4 +529,5 @@ async def classify_unknown_contacts_short_conn(
         "skipped": skipped,
         "failed_batches": failed_batches,
         "remaining": remaining,
+        "new_merchant_ids": new_merchant_ids,
     }
