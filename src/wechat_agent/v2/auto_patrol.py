@@ -398,6 +398,8 @@ def run_preshipment_patrol(
         intent_todos_cleaned += int(cur_clean.rowcount or 0)
 
     for cid, group in qualifying_by_cid.items():
+        cluster_ids = [cid, *primary_to_members.get(cid, [])]
+        c_ph = ",".join("?" for _ in cluster_ids)
         latest_row, latest_ev_id = group[0]
         target_key = f"verify_intent:{latest_row['dedupe_key']}"
         summary_clean = (latest_row["summary"] or "").strip()
@@ -407,23 +409,30 @@ def run_preshipment_patrol(
             merged_title = f"核实平台未下单（共{len(group)}批）：{summary_clean[:30]}"
 
         existing_vi = conn.execute(
-            """
+            f"""
             SELECT todo_id, title, status, source, dedupe_key
             FROM merchant_todos
             WHERE account_id = ?
-              AND contact_id = ?
+              AND contact_id IN ({c_ph})
               AND COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
             ORDER BY created_at DESC, todo_id DESC
             """,
-            (account_id, cid),
+            [account_id, *cluster_ids],
         ).fetchall()
         active_vi = [r for r in existing_vi if r["status"] in {"open", "suggested"} and r["source"] == "ai"]
 
         dismissed_mids = {
             r[0]
             for r in conn.execute(
-                "SELECT evidence_msg_id FROM merchant_todos WHERE account_id=? AND contact_id=? AND status='dismissed' AND evidence_msg_id IS NOT NULL",
-                (account_id, cid),
+                f"""
+                SELECT evidence_msg_id
+                FROM merchant_todos
+                WHERE account_id = ?
+                  AND contact_id IN ({c_ph})
+                  AND evidence_msg_id IS NOT NULL
+                  AND (status IN ('dismissed', 'done') OR (status = 'open' AND source = 'manual'))
+                """,
+                [account_id, *cluster_ids],
             ).fetchall()
         }
         if (latest_ev_id and latest_ev_id in dismissed_mids) or any(
@@ -619,6 +628,27 @@ def run_preshipment_patrol(
             if answered:
                 continue
 
+            timeout_key = f"provider_timeout:{last_m['message_id']}"
+            already_tracked = conn.execute(
+                f"""
+                SELECT 1
+                FROM merchant_todos
+                WHERE account_id = ?
+                  AND contact_id IN ({c_ph})
+                  AND (
+                      dedupe_key = ?
+                      OR (
+                          evidence_msg_id = ?
+                          AND (status IN ('dismissed', 'done') OR (status = 'open' AND source = 'manual'))
+                      )
+                  )
+                LIMIT 1
+                """,
+                [account_id, *cluster_ids, timeout_key, last_m["message_id"]],
+            ).fetchone()
+            if already_tracked:
+                continue
+
             snippet = re.sub(r"\s+", " ", body)[:30]
             cur = conn.execute(
                 """
@@ -634,7 +664,7 @@ def run_preshipment_patrol(
                     cid,
                     f"催服务商响应：{snippet}",
                     last_m["message_id"],
-                    f"provider_timeout:{last_m['message_id']}",
+                    timeout_key,
                     now_str,
                     now_str,
                 ),

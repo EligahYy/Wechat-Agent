@@ -49,7 +49,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             if app.state.worker:
                 await app.state.worker.close()
 
-    app = FastAPI(title="Wechat-Agent", lifespan=lifespan)
+    app = FastAPI(title="EU Desk", lifespan=lifespan)
     app.state.settings = settings
     app.state.services = services if services is not None else Services()
     app.state.database_path = database_path

@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
-import { AnimatePresence, motion, useIsPresent, type HTMLMotionProps } from "motion/react";
+import { AnimatePresence, motion, useIsPresent, useReducedMotion, type HTMLMotionProps } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";
 
 type Option = { value:string; label:string };
@@ -11,6 +11,7 @@ export function SelectField({label,options,id,value,onValueChange,disabled=false
   label:string;options:Option[];id?:string;value:string;onValueChange:(value:string)=>void;disabled?:boolean;required?:boolean;
 }) {
   const generated=useId(),fieldId=id||generated,listId=`${fieldId}-list`;
+  const reduceMotion=Boolean(useReducedMotion()||document.documentElement.dataset.reduceMotion==="true");
   const trigger=useRef<HTMLButtonElement>(null),panel=useRef<HTMLDivElement>(null),root=useRef<HTMLDivElement>(null);
   const [open,setOpen]=useState(false),[highlight,setHighlight]=useState(0);
   const [placement,setPlacement]=useState({top:0,left:0,width:0,maxHeight:280});
@@ -77,7 +78,7 @@ export function SelectField({label,options,id,value,onValueChange,disabled=false
     </button>
     <AnimatePresence>{open&&<SelectMenu key="menu" ref={panel} popover={typeof HTMLElement.prototype.showPopover==='function'?'manual':undefined} id={listId} role="listbox"
       aria-labelledby={`${fieldId}-label`} className="select-menu" style={placement}
-      initial={{opacity:0,y:-4}} animate={{opacity:1,y:0}} exit={{opacity:0,y:-3}} transition={{duration:.16}}>
+      initial={reduceMotion?false:{opacity:0,y:-4}} animate={{opacity:1,y:0}} exit={reduceMotion?undefined:{opacity:0,y:-3}} transition={{duration:reduceMotion?0:.16}}>
       {options.map((option,index)=><div role="option" key={option.value} id={`${listId}-${index}`}
         aria-selected={option.value===value} data-highlight={highlight===index} className="select-option"
         onPointerMove={()=>setHighlight(index)} onMouseDown={event=>event.preventDefault()} onClick={()=>choose(index)}>

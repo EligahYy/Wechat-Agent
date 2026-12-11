@@ -37,7 +37,7 @@ def test_default_diagnostics_do_not_connect_or_create_data(tmp_path, monkeypatch
 
     data_dir = tmp_path / "not-created"
     report = build_report(data_dir=data_dir, source=None, model=None)
-    assert report["runtime"]["status"] == "passed"
+    assert report["runtime"]["status"] == ("passed" if sys.version_info >= (3, 12) else "failed")
     assert not data_dir.exists()
 
 

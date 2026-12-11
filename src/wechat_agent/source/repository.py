@@ -13,6 +13,7 @@ from .adapter import SourceError
 from .contracts import ContactKey, ContactRecord, ConversationRecord, SourcePage
 from ..identities import is_person_identifier
 from .names import start_metadata, archive_room_names, finish_metadata
+from ..v2.privacy_purge import load_purged_contact_ids
 
 
 @dataclass(slots=True)
@@ -61,6 +62,22 @@ def archive_metadata(conn, account_id, contacts, conversations, *, metadata=None
     if any(person.key.account_id != account_id for person in contacts) or any(
             room.account_id != account_id for room in conversations):
         raise SourceError("source_metadata_scope_mismatch")
+    purged_ids = load_purged_contact_ids(conn, account_id)
+    if purged_ids:
+        contacts = [p for p in contacts if p.key.contact_id not in purged_ids]
+        filtered_rooms = []
+        for room in conversations:
+            if room.kind != "group" and room.conversation_id in purged_ids:
+                continue
+            if room.kind == "group":
+                room = room.model_copy(
+                    update={
+                        "member_ids": [m for m in room.member_ids if m not in purged_ids],
+                        "name_evidence": [e for e in room.name_evidence if e.contact_id not in purged_ids],
+                    }
+                )
+            filtered_rooms.append(room)
+        conversations = filtered_rooms
     invalid = set()
     with transaction(conn):
         if cancellation_requested(conn, account_id, cancellation):
@@ -147,14 +164,19 @@ def _archive_page_locked(conn,page,*,expected_cursor=_UNSET,start_cursor=_UNSET,
     if expected_cursor is not _UNSET and saved_cursor != expected_cursor:
         raise SourceError("source_cursor_changed")
     _account(conn, page.account_id)
+    purged_ids = load_purged_contact_ids(conn, page.account_id)
     room = conn.execute("SELECT kind FROM conversations WHERE account_id=? AND conversation_id=?",
                         (page.account_id, page.conversation_id)).fetchone()
     kind = page.conversation_kind or ("group" if page.conversation_id.endswith("@chatroom") else "private")
+    if kind != "group" and page.conversation_id in purged_ids:
+        return delta
     if room is not None and page.conversation_kind is not None and room[0] != kind:
         raise SourceError("source_conversation_kind_mismatch")
     conn.execute("INSERT INTO conversations(account_id,conversation_id,kind) VALUES (?,?,?) ON CONFLICT DO NOTHING",
                  (page.account_id, page.conversation_id, kind))
     for item in page.records:
+        if item.sender_id is not None and item.sender_id in purged_ids:
+            continue
         if item.sender_id is not None:
             _person(conn, page.account_id, item.sender_id)
             conn.execute("INSERT INTO members(account_id,conversation_id,contact_id) VALUES (?,?,?) ON CONFLICT DO NOTHING",

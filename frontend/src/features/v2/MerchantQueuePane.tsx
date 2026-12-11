@@ -71,6 +71,14 @@ export function MerchantQueuePane({
         <div className="ag-queue-top">
           <span className={dotClass(m.follow_up_priority)} />
           <strong className="ag-queue-name">{m.display_name}</strong>
+          {(m.linked_members?.length ?? 0) > 0 && (
+            <span
+              className="ag-queue-company-tag"
+              title={`同公司已合并 ${(m.linked_members?.length ?? 0) + 1} 位联系人`}
+            >
+              共{(m.linked_members?.length ?? 0) + 1}人
+            </span>
+          )}
           {isSuspectedNonMerchant(m) && (
             <span className="ag-suspect-dot" title="AI 提示疑似非商家" aria-label="疑似非商家" />
           )}

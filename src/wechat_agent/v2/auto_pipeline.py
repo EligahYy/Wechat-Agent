@@ -1,4 +1,4 @@
-"""Background 60-minute single-flight AutoPipelineCoordinator with Start/Pause toggle and zero-window-leak dirty detection."""
+"""Background configurable single-flight AutoPipelineCoordinator with Start/Pause, interval floor, and manual cooldown."""
 from __future__ import annotations
 
 import asyncio
@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import json
 import logging
+import math
 from pathlib import Path
 import sqlite3
 import time
@@ -30,6 +31,11 @@ from .shipment_scanner import backfill_merchant_shipments
 from .summarizer import CURRENT_ANALYSIS_VERSION, refresh_merchant_card_short_conn
 
 logger = logging.getLogger(__name__)
+
+MIN_AUTO_INTERVAL_MINUTES = 5
+MAX_AUTO_INTERVAL_MINUTES = 1440
+DEFAULT_AUTO_INTERVAL_MINUTES = 60
+MIN_MANUAL_SYNC_GAP_SECONDS = 30.0
 
 
 def _utc_now_iso() -> str:
@@ -86,7 +92,7 @@ def find_dirty_merchants(conn: sqlite3.Connection, account_id: str) -> list[str]
 
 
 class AutoPipelineCoordinator:
-    """Single-flight background coordinator with persistent Start/Pause control."""
+    """Single-flight background coordinator with persistent Start/Pause, interval floor (5m), and manual cooldown (30s)."""
 
     def __init__(
         self,
@@ -97,6 +103,7 @@ class AutoPipelineCoordinator:
         worker_getter: Callable[[], object | None],
         interval_seconds: float = 3600.0,
         min_tick_gap_seconds: float = 300.0,
+        min_manual_gap_seconds: float = MIN_MANUAL_SYNC_GAP_SECONDS,
     ) -> None:
         self.database_path = database_path
         self.settings = settings
@@ -104,19 +111,24 @@ class AutoPipelineCoordinator:
         self.worker_getter = worker_getter
         self.interval_seconds = interval_seconds
         self.min_tick_gap_seconds = min_tick_gap_seconds
+        self.min_manual_gap_seconds = min_manual_gap_seconds
 
         self._lock = asyncio.Lock()
+        self._loop_wake = asyncio.Event()
         self._closed = False
+        self._cancel_requested = False
         self._loop_task: asyncio.Task | None = None
         self._active_cycle_task: asyncio.Task | None = None
 
         self._enabled_cache: dict[str, bool] = {}
+        self._interval_cache: dict[str, int] = {}
         self._running = False
         self._phase = "idle"
         self._remaining_cards = 0
         self._completed_seq = 0
         self._last_completed_at: str | None = None
         self._last_completed_mono: float = 0.0
+        self._last_manual_trigger_mono: float = 0.0
         self._last_note = ""
         self._last_summary: dict[str, int] = {
             "private_admitted": 0,
@@ -126,14 +138,15 @@ class AutoPipelineCoordinator:
             "patrol_todos": 0,
         }
 
-    def is_enabled(self, account_id: str | None = None) -> bool:
-        if not account_id:
-            if self._enabled_cache:
-                return next(iter(self._enabled_cache.values()))
-            return True
-        if account_id in self._enabled_cache:
-            return self._enabled_cache[account_id]
+    def _default_interval_minutes(self) -> int:
+        raw = int(round(self.interval_seconds / 60.0))
+        return max(MIN_AUTO_INTERVAL_MINUTES, min(MAX_AUTO_INTERVAL_MINUTES, raw or DEFAULT_AUTO_INTERVAL_MINUTES))
+
+    def _ensure_loaded(self, account_id: str) -> tuple[bool, int]:
+        if account_id in self._enabled_cache and account_id in self._interval_cache:
+            return self._enabled_cache[account_id], self._interval_cache[account_id]
         enabled = True
+        interval_min = self._default_interval_minutes()
         try:
             with closing(open_existing_db(self.database_path, readonly=True)) as conn, conn:
                 conn.execute("BEGIN")
@@ -143,34 +156,74 @@ class AutoPipelineCoordinator:
                 ).fetchone()
                 if row and row[0]:
                     data = json.loads(row[0])
-                    if isinstance(data, dict) and isinstance(data.get("enabled"), bool):
-                        enabled = data["enabled"]
+                    if isinstance(data, dict):
+                        if isinstance(data.get("enabled"), bool):
+                            enabled = data["enabled"]
+                        raw_int = data.get("interval_minutes")
+                        if type(raw_int) is int:
+                            interval_min = max(MIN_AUTO_INTERVAL_MINUTES, min(MAX_AUTO_INTERVAL_MINUTES, raw_int))
         except Exception:
-            enabled = True
+            pass
         self._enabled_cache[account_id] = enabled
-        return enabled
+        self._interval_cache[account_id] = interval_min
+        return enabled, interval_min
+
+    def is_enabled(self, account_id: str | None = None) -> bool:
+        if not account_id:
+            if self._enabled_cache:
+                return next(iter(self._enabled_cache.values()))
+            return True
+        return self._ensure_loaded(account_id)[0]
+
+    def get_interval_minutes(self, account_id: str | None = None) -> int:
+        if not account_id:
+            if self._interval_cache:
+                return next(iter(self._interval_cache.values()))
+            return self._default_interval_minutes()
+        return self._ensure_loaded(account_id)[1]
+
+    def manual_cooldown_remaining(self) -> int:
+        if self._last_manual_trigger_mono <= 0:
+            return 0
+        elapsed = time.monotonic() - self._last_manual_trigger_mono
+        if elapsed >= self.min_manual_gap_seconds:
+            return 0
+        return max(1, int(math.ceil(self.min_manual_gap_seconds - elapsed)))
+
+    def _should_continue(self, account_id: str, *, manual: bool) -> bool:
+        if self._closed or self._cancel_requested:
+            return False
+        if manual:
+            return True
+        return self.is_enabled(account_id)
 
     def _progress_text(self, enabled: bool) -> str:
+        if self._running:
+            if self._phase == "sync":
+                return "正在同步微信消息…"
+            if self._phase == "patrol":
+                return "正在扫描单号与待办线索…"
+            if self._phase == "classify":
+                return "正在识别新发言联系人…"
+            if self._phase == "refresh_cards":
+                if self._remaining_cards > 0:
+                    return f"正在整理待办（余 {self._remaining_cards} 位）…"
+                return "正在整理待办…"
+            return "自动整理中…"
         if not enabled:
             return "已暂停"
-        if not self._running:
-            return ""
-        if self._phase == "sync":
-            return "正在同步微信消息…"
-        if self._phase == "patrol":
-            return "正在扫描单号与待办线索…"
-        if self._phase == "classify":
-            return "正在识别新发言联系人…"
-        if self._phase == "refresh_cards":
-            if self._remaining_cards > 0:
-                return f"正在整理待办（余 {self._remaining_cards} 位）…"
-            return "正在整理待办…"
-        return "自动整理中…"
+        return ""
 
     def status_snapshot(self, account_id: str | None = None) -> dict:
         enabled = self.is_enabled(account_id)
+        interval_minutes = self.get_interval_minutes(account_id)
         return {
             "enabled": enabled,
+            "interval_minutes": interval_minutes,
+            "min_interval_minutes": MIN_AUTO_INTERVAL_MINUTES,
+            "manual_cooldown_seconds": int(self.min_manual_gap_seconds),
+            "manual_cooldown_remaining_seconds": self.manual_cooldown_remaining(),
+            "throttled": False,
             "running": self._running,
             "phase": self._phase,
             "progress_text": self._progress_text(enabled),
@@ -180,8 +233,27 @@ class AutoPipelineCoordinator:
             "last_summary": dict(self._last_summary),
         }
 
-    async def set_enabled(self, account_id: str, enabled: bool) -> dict:
-        self._enabled_cache[account_id] = enabled
+    async def set_config(
+        self,
+        account_id: str,
+        *,
+        enabled: bool | None = None,
+        interval_minutes: int | None = None,
+    ) -> dict:
+        if interval_minutes is not None:
+            if type(interval_minutes) is not int or not (
+                MIN_AUTO_INTERVAL_MINUTES <= interval_minutes <= MAX_AUTO_INTERVAL_MINUTES
+            ):
+                raise ValueError("interval_minutes_out_of_range")
+
+        prev_enabled, prev_interval = self._ensure_loaded(account_id)
+        next_enabled = prev_enabled if enabled is None else bool(enabled)
+        next_interval = prev_interval if interval_minutes is None else int(interval_minutes)
+
+        self._enabled_cache[account_id] = next_enabled
+        self._interval_cache[account_id] = next_interval
+        self.interval_seconds = float(next_interval * 60)
+
         try:
             with closing(open_existing_db(self.database_path)) as conn:
                 conn.execute(
@@ -192,10 +264,12 @@ class AutoPipelineCoordinator:
                         value_json = excluded.value_json,
                         version = settings.version + 1
                     """,
-                    (account_id, json.dumps({"enabled": enabled})),
+                    (
+                        account_id,
+                        json.dumps({"enabled": next_enabled, "interval_minutes": next_interval}),
+                    ),
                 )
-                if not enabled:
-                    # Also stop any queued/running sync operation immediately
+                if enabled is False:
                     active_ops = conn.execute(
                         "SELECT id FROM operations WHERE account_id=? AND state IN ('queued', 'running')",
                         (account_id,),
@@ -212,9 +286,12 @@ class AutoPipelineCoordinator:
                             pass
                 conn.commit()
         except Exception:
-            logger.debug("set_enabled persistence error", exc_info=True)
+            logger.debug("set_config persistence error", exc_info=True)
 
-        if not enabled:
+        self._loop_wake.set()
+
+        if enabled is False:
+            self._cancel_requested = True
             if self._active_cycle_task is not None and not self._active_cycle_task.done():
                 self._active_cycle_task.cancel()
                 try:
@@ -226,7 +303,13 @@ class AutoPipelineCoordinator:
             self._remaining_cards = 0
             return self.status_snapshot(account_id)
 
-        return self.trigger_tick(account_id, force=True)
+        if enabled is True and not prev_enabled:
+            return self.trigger_tick(account_id, force=True)
+
+        return self.status_snapshot(account_id)
+
+    async def set_enabled(self, account_id: str, enabled: bool) -> dict:
+        return await self.set_config(account_id, enabled=enabled)
 
     def start(self) -> None:
         if self._loop_task is None:
@@ -234,6 +317,8 @@ class AutoPipelineCoordinator:
 
     async def close(self) -> None:
         self._closed = True
+        self._cancel_requested = True
+        self._loop_wake.set()
         if self._active_cycle_task is not None and not self._active_cycle_task.done():
             self._active_cycle_task.cancel()
             try:
@@ -247,19 +332,38 @@ class AutoPipelineCoordinator:
             except (asyncio.CancelledError, Exception):
                 pass
 
-    def trigger_tick(self, account_id: str, *, force: bool = False) -> dict:
+    def trigger_tick(self, account_id: str, *, force: bool = False, manual: bool = False) -> dict:
         if self._closed or self._running or self._lock.locked():
             return self.status_snapshot(account_id)
+        if manual:
+            rem = self.manual_cooldown_remaining()
+            if rem > 0:
+                snap = self.status_snapshot(account_id)
+                snap["throttled"] = True
+                snap["manual_cooldown_remaining_seconds"] = rem
+                return snap
+            self._last_manual_trigger_mono = time.monotonic()
+            self._cancel_requested = False
+            self._active_cycle_task = asyncio.create_task(self.run_cycle(account_id, manual=True))
+            snap = self.status_snapshot(account_id)
+            snap["running"] = True
+            snap["phase"] = "sync"
+            snap["progress_text"] = "正在同步微信消息…"
+            snap["throttled"] = False
+            return snap
+
         if not self.is_enabled(account_id):
             return self.status_snapshot(account_id)
         now_m = time.monotonic()
+        effective_gap = min(self.min_tick_gap_seconds, float(self.get_interval_minutes(account_id) * 60))
         if (
             not force
             and self._last_completed_mono > 0
-            and (now_m - self._last_completed_mono) < self.min_tick_gap_seconds
+            and (now_m - self._last_completed_mono) < effective_gap
         ):
             return self.status_snapshot(account_id)
-        self._active_cycle_task = asyncio.create_task(self.run_cycle(account_id))
+        self._cancel_requested = False
+        self._active_cycle_task = asyncio.create_task(self.run_cycle(account_id, manual=False))
         snap = self.status_snapshot(account_id)
         snap["running"] = True
         snap["phase"] = "sync"
@@ -272,13 +376,16 @@ class AutoPipelineCoordinator:
         except asyncio.CancelledError:
             return
         while not self._closed:
+            sleep_seconds = self.interval_seconds
             try:
                 account_id = None
                 with closing(open_existing_db(self.database_path, readonly=True)) as conn, conn:
                     conn.execute("BEGIN")
                     account_id = selected_account(conn, self.settings, self.services)
-                if account_id and self.is_enabled(account_id):
-                    await self.run_cycle(account_id)
+                if account_id:
+                    sleep_seconds = float(self.get_interval_minutes(account_id) * 60)
+                    if self.is_enabled(account_id):
+                        await self.run_cycle(account_id, manual=False)
             except AccountError:
                 pass
             except asyncio.CancelledError:
@@ -286,65 +393,96 @@ class AutoPipelineCoordinator:
             except Exception:
                 logger.debug("periodic auto-pipeline skipped", exc_info=True)
 
+            self._loop_wake.clear()
             try:
-                await asyncio.sleep(self.interval_seconds)
+                await asyncio.wait_for(self._loop_wake.wait(), timeout=max(1.0, sleep_seconds))
+            except TimeoutError:
+                pass
             except asyncio.CancelledError:
                 return
 
-    async def _try_local_wechat_sync(self, account_id: str) -> str:
-        if not self.is_enabled(account_id):
+    async def _try_local_wechat_sync(self, account_id: str, *, manual: bool = False) -> str:
+        if not self._should_continue(account_id, manual=manual):
             return "paused"
         worker = self.worker_getter()
         if worker is None:
             return "worker_inactive"
-        op_id: str | None = None
-        try:
-            with closing(open_existing_db(self.database_path)) as conn:
-                active_row = conn.execute(
-                    """
-                    SELECT id FROM operations
-                    WHERE account_id = ? AND state IN ('queued', 'running', 'stop_requested')
-                    ORDER BY created_at DESC LIMIT 1
-                    """,
-                    (account_id,),
-                ).fetchone()
-                if active_row:
-                    op_id = active_row[0]
-                else:
-                    op = create_operation(
-                        conn,
-                        "sync",
-                        OperationScope(account_id=account_id),
-                        f"auto-sync-{uuid.uuid4()}",
-                    )
-                    op_id = op.id
-            wake = getattr(worker, "wake", None)
-            if wake is not None:
-                wake.set()
-        except (OperationError, SourceError, AccountError, sqlite3.Error) as exc:
-            return f"sync_skipped:{exc}"
 
-        if not op_id:
-            return "sync_noop"
+        transient_meta_codes = {"source_metadata_changed", "source_changed_during_sync"}
+        last_terminal_state = "noop"
 
-        deadline = time.monotonic() + 180.0
-        while not self._closed and self.is_enabled(account_id) and time.monotonic() < deadline:
+        for attempt in range(2):
+            if not self._should_continue(account_id, manual=manual):
+                return "paused"
+            op_id: str | None = None
             try:
-                with closing(open_existing_db(self.database_path, readonly=True)) as conn, conn:
-                    conn.execute("BEGIN")
-                    cur_op = get_operation(conn, account_id, op_id, include_items=False)
-                if cur_op.state not in {"queued", "running", "stop_requested"}:
-                    return f"sync_{cur_op.state}"
-            except Exception:
-                return "sync_poll_ended"
-            await asyncio.sleep(0.5)
-        return "sync_timeout_continued"
+                with closing(open_existing_db(self.database_path)) as conn:
+                    active_row = (
+                        conn.execute(
+                            """
+                            SELECT id FROM operations
+                            WHERE account_id = ? AND state IN ('queued', 'running', 'stop_requested')
+                            ORDER BY created_at DESC LIMIT 1
+                            """,
+                            (account_id,),
+                        ).fetchone()
+                        if attempt == 0
+                        else None
+                    )
+                    if active_row:
+                        op_id = active_row[0]
+                    else:
+                        op = create_operation(
+                            conn,
+                            "sync",
+                            OperationScope(account_id=account_id),
+                            f"auto-sync-{uuid.uuid4()}",
+                        )
+                        op_id = op.id
+                wake = getattr(worker, "wake", None)
+                if wake is not None:
+                    wake.set()
+            except (OperationError, SourceError, AccountError, sqlite3.Error) as exc:
+                return f"sync_skipped:{exc}"
 
-    async def run_cycle(self, account_id: str) -> dict:
-        if self._closed or not self.is_enabled(account_id):
+            if not op_id:
+                return "sync_noop"
+
+            deadline = time.monotonic() + 180.0
+            should_retry = False
+            while self._should_continue(account_id, manual=manual) and time.monotonic() < deadline:
+                try:
+                    with closing(open_existing_db(self.database_path, readonly=True)) as conn, conn:
+                        conn.execute("BEGIN")
+                        cur_op = get_operation(conn, account_id, op_id, include_items=True)
+                    if cur_op.state not in {"queued", "running", "stop_requested"}:
+                        last_terminal_state = cur_op.state
+                        if cur_op.state == "failed" and attempt == 0:
+                            op_gaps = {
+                                gap
+                                for item in (cur_op.items or [])
+                                for gap in (item.gaps or [])
+                            }
+                            if cur_op.error_code in transient_meta_codes or bool(
+                                op_gaps & transient_meta_codes
+                            ):
+                                should_retry = True
+                                break
+                        return f"sync_{cur_op.state}"
+                except Exception:
+                    return "sync_poll_ended"
+                await asyncio.sleep(0.5)
+
+            if not should_retry:
+                return "sync_timeout_continued"
+
+        return f"sync_{last_terminal_state}"
+
+    async def run_cycle(self, account_id: str, *, manual: bool = False) -> dict:
+        if not self._should_continue(account_id, manual=manual):
             return self.status_snapshot(account_id)
         async with self._lock:
-            if not self.is_enabled(account_id):
+            if not self._should_continue(account_id, manual=manual):
                 return self.status_snapshot(account_id)
             self._running = True
             self._phase = "sync"
@@ -358,9 +496,9 @@ class AutoPipelineCoordinator:
             }
             note_parts: list[str] = []
             try:
-                sync_note = await self._try_local_wechat_sync(account_id)
+                sync_note = await self._try_local_wechat_sync(account_id, manual=manual)
                 note_parts.append(sync_note)
-                if not self.is_enabled(account_id):
+                if not self._should_continue(account_id, manual=manual):
                     return self.status_snapshot(account_id)
 
                 # Step 2: 0-Token deterministic pass
@@ -378,7 +516,7 @@ class AutoPipelineCoordinator:
                 summary["patrol_todos"] += pt["intent_todos_created"] + pt["provider_timeout_todos_created"]
 
                 # Step 3: AI role classification (speakers only) + dirty merchant refresh
-                if model_ready and not self._closed and self.is_enabled(account_id):
+                if model_ready and self._should_continue(account_id, manual=manual):
                     self._phase = "classify"
                     creds = (
                         getattr(self.services, "credentials", None)
@@ -387,7 +525,7 @@ class AutoPipelineCoordinator:
                     )
                     new_merchant_ids: list[str] = []
                     for _ in range(10):
-                        if self._closed or not self.is_enabled(account_id):
+                        if not self._should_continue(account_id, manual=manual):
                             break
                         c_res = await classify_unknown_contacts_short_conn(
                             self.database_path,
@@ -402,7 +540,7 @@ class AutoPipelineCoordinator:
                         if c_res["remaining"] == 0 or c_res["scanned"] == 0 or c_res["failed_batches"] > 0:
                             break
 
-                    if summary["roles_updated"] > 0 and self.is_enabled(account_id):
+                    if summary["roles_updated"] > 0 and self._should_continue(account_id, manual=manual):
                         with closing(open_existing_db(self.database_path)) as conn:
                             bf2 = backfill_merchant_shipments(conn, account_id)
                             summary["orders_inserted"] += bf2["orders_inserted"]
@@ -416,17 +554,17 @@ class AutoPipelineCoordinator:
                     sem = asyncio.Semaphore(3)
                     chunk_size = 20
                     for i in range(0, len(dirty_ids), chunk_size):
-                        if self._closed or not self.is_enabled(account_id):
+                        if not self._should_continue(account_id, manual=manual):
                             break
                         chunk = dirty_ids[i : i + chunk_size]
                         chunk_ok = 0
 
                         async def _refresh_one(cid: str) -> None:
                             nonlocal chunk_ok
-                            if not self.is_enabled(account_id):
+                            if not self._should_continue(account_id, manual=manual):
                                 return
                             async with sem:
-                                if not self.is_enabled(account_id):
+                                if not self._should_continue(account_id, manual=manual):
                                     return
                                 try:
                                     await refresh_merchant_card_short_conn(
@@ -448,7 +586,7 @@ class AutoPipelineCoordinator:
                         if chunk_ok > 0 and (i + chunk_size) < len(dirty_ids):
                             self._completed_seq += 1
 
-                    if self.is_enabled(account_id):
+                    if self._should_continue(account_id, manual=manual):
                         with closing(open_existing_db(self.database_path)) as conn:
                             seeded = seed_new_merchant_icebreaks(conn, account_id, new_merchant_ids)
                             pt2 = run_preshipment_patrol(conn, account_id)

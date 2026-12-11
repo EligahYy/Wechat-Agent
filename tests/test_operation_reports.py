@@ -52,7 +52,7 @@ def test_analysis_issue_does_not_copy_model_free_text_into_report():
     assert issue.code=='analysis_review_required'
     assert '敏感信息' not in issue.model_dump_json()
     field=analysis_issue('goods.volume:evidence_invalid','merchant-a')
-    assert field.code=='profile_field_invalid' and field.field_path=='goods.volume'
+    assert field.code=='analysis_review_required' and 'goods.volume' not in field.model_dump_json()
 
 
 def test_stopped_batch_keeps_completed_contact_but_is_not_reported_complete(db):

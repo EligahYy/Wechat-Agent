@@ -8,7 +8,9 @@ import {
   Lock,
   Pencil,
   RefreshCw,
+  AlertTriangle,
   Search,
+  Trash2,
   Users,
 } from "lucide-react";
 import { messageFor, request } from "../../api/client";
@@ -17,6 +19,7 @@ import type {
   Role,
   V2ContactDirectoryItem,
   V2ContactDirectoryResponse,
+  V2ContactsPurgeResponse,
   V2DirectoryRoleFilter,
   V2RoleUpdateResponse,
 } from "../../api/types";
@@ -70,8 +73,25 @@ export function V2IdentityDirectoryPage({
   const [renderLimit, setRenderLimit] = useState(120);
   const [remarkOpen, setRemarkOpen] = useState(false);
   const [customRemarkInput, setCustomRemarkInput] = useState("");
-  const [contactNoteInput, setContactNoteInput] = useState("");
   const [savingRemark, setSavingRemark] = useState(false);
+  const dirRemarkPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const [purgeTargets, setPurgeTargets] = useState<V2ContactDirectoryItem[]>([]);
+  const [purgeConfirmInput, setPurgeConfirmInput] = useState("");
+  const [purging, setPurging] = useState(false);
+  const [purgeError, setPurgeError] = useState("");
+
+  useEffect(() => {
+    if (!remarkOpen) return;
+    const onDown = (ev: MouseEvent) => {
+      const t = ev.target as Node | null;
+      if (t && dirRemarkPopoverRef.current && !dirRemarkPopoverRef.current.contains(t)) {
+        setRemarkOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [remarkOpen]);
 
   const seq = useRef(0);
 
@@ -119,6 +139,7 @@ export function V2IdentityDirectoryPage({
           (item.display_name || "").toLowerCase().includes(needle) ||
           (item.copy_name || "").toLowerCase().includes(needle) ||
           (item.contact_note || "").toLowerCase().includes(needle) ||
+          (item.primary_display_name || "").toLowerCase().includes(needle) ||
           (item.preview_snippet || "").toLowerCase().includes(needle) ||
           (item.role_reason || "").toLowerCase().includes(needle) ||
           (item.suggested_reason || "").toLowerCase().includes(needle)
@@ -153,7 +174,6 @@ export function V2IdentityDirectoryPage({
   const openDirRemark = () => {
     if (!selected) return;
     setCustomRemarkInput(selected.custom_remark || "");
-    setContactNoteInput(selected.contact_note || "");
     setRemarkOpen((v) => !v);
   };
 
@@ -172,7 +192,6 @@ export function V2IdentityDirectoryPage({
         body: JSON.stringify({
           account_id: account,
           custom_remark: customRemarkInput,
-          contact_note: contactNoteInput,
         }),
       });
       setData((prev) => {
@@ -185,7 +204,6 @@ export function V2IdentityDirectoryPage({
                   ...it,
                   display_name: res.display_name,
                   custom_remark: res.custom_remark,
-                  contact_note: res.contact_note,
                 }
               : it,
           ),
@@ -193,7 +211,7 @@ export function V2IdentityDirectoryPage({
       });
       onRoleChanged();
       setRemarkOpen(false);
-      notify("已保存联系人备注");
+      notify("已更新联系人备注名");
     } catch (reason) {
       notify(messageFor(reason));
     } finally {
@@ -303,6 +321,83 @@ export function V2IdentityDirectoryPage({
     }
   };
 
+  useEffect(() => {
+    if (purgeTargets.length === 0 || purging) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        setPurgeTargets([]);
+        setPurgeConfirmInput("");
+        setPurgeError("");
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [purgeTargets.length, purging]);
+
+  const openPurgeModal = (targets: V2ContactDirectoryItem[]) => {
+    if (!targets.length || purging) return;
+    setPurgeTargets(targets);
+    setPurgeConfirmInput("");
+    setPurgeError("");
+  };
+
+  const closePurgeModal = () => {
+    if (purging) return;
+    setPurgeTargets([]);
+    setPurgeConfirmInput("");
+    setPurgeError("");
+  };
+
+  const submitPermanentPurge = async () => {
+    if (!account || !purgeTargets.length || purging) return;
+    if (purgeConfirmInput.trim() !== "确认永久移除") return;
+    const targetIds = purgeTargets.map((t) => t.contact_id);
+    setPurging(true);
+    setPurgeError("");
+    try {
+      const res = await request<V2ContactsPurgeResponse>("/api/v2/contacts/purge", {
+        method: "POST",
+        body: JSON.stringify({
+          account_id: account,
+          contact_ids: targetIds,
+          confirm_phrase: purgeConfirmInput.trim(),
+        }),
+      });
+      const removedSet = new Set(res.purged_contact_ids);
+      if (activeId && removedSet.has(activeId)) {
+        const curIdx = filteredItems.findIndex((it) => it.contact_id === activeId);
+        const nextCandidate =
+          filteredItems.slice(Math.max(0, curIdx)).find((it) => !removedSet.has(it.contact_id)) ||
+          filteredItems.find((it) => !removedSet.has(it.contact_id)) ||
+          null;
+        setActiveId(nextCandidate?.contact_id ?? null);
+      }
+      setData((prev) => {
+        if (!prev) return prev;
+        const nextItems = prev.items.filter((it) => !removedSet.has(it.contact_id));
+        return {
+          ...prev,
+          total: nextItems.length,
+          counts: recomputeCounts(nextItems),
+          items: nextItems,
+        };
+      });
+      setCheckedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of removedSet) next.delete(id);
+        return next;
+      });
+      setPurgeTargets([]);
+      setPurgeConfirmInput("");
+      onRoleChanged();
+      notify(`已永久移除 ${res.purged_count} 位联系人，今后不再纳入 wx-cli 采集`);
+    } catch (reason) {
+      setPurgeError(messageFor(reason));
+    } finally {
+      setPurging(false);
+    }
+  };
+
   const copyText = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -403,6 +498,18 @@ export function V2IdentityDirectoryPage({
                   {opt.label}
                 </button>
               ))}
+              <button
+                type="button"
+                className="ag-btn danger-ghost"
+                disabled={Boolean(updatingKey) || purging}
+                onClick={() => {
+                  const targets = (data?.items || []).filter((it) => checkedIds.has(it.contact_id));
+                  openPurgeModal(targets);
+                }}
+              >
+                <Trash2 size={13} />
+                永久移除 ({checkedIds.size})
+              </button>
               <button
                 type="button"
                 className="text-button"
@@ -571,6 +678,74 @@ export function V2IdentityDirectoryPage({
               <header className="ag-inspector-header">
                 <div className="ag-inspector-title">
                   <h2>{selected.display_name}</h2>
+                  <div className="ag-popover-wrap" ref={dirRemarkPopoverRef}>
+                    <button
+                      type="button"
+                      className={`ag-remark-trigger-pill${remarkOpen ? " active" : ""}`}
+                      onClick={openDirRemark}
+                      aria-label="编辑联系人备注名"
+                      aria-expanded={remarkOpen}
+                    >
+                      <Pencil size={11} />
+                      <span>备注</span>
+                    </button>
+                    {remarkOpen && (
+                      <div className="ag-remark-bubble" role="dialog" aria-label="修改联系人备注名">
+                        <div className="ag-remark-bubble-head">
+                          <strong>修改备注名字</strong>
+                          <span className="ag-hint">微信原名：{selected.copy_name}</span>
+                        </div>
+                        <input
+                          type="text"
+                          aria-label="联系人备注名"
+                          autoFocus
+                          value={customRemarkInput}
+                          onChange={(e) => setCustomRemarkInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void saveDirRemark();
+                            } else if (e.key === "Escape") {
+                              setRemarkOpen(false);
+                            }
+                          }}
+                          placeholder={`留空恢复显示 ${selected.copy_name}`}
+                        />
+                        <div className="ag-remark-bubble-foot">
+                          {customRemarkInput ? (
+                            <button
+                              type="button"
+                              className="text-button"
+                              disabled={savingRemark}
+                              onClick={() => setCustomRemarkInput("")}
+                            >
+                              清空
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+                          <div className="ag-remark-bubble-btns">
+                            <button
+                              type="button"
+                              className="ag-btn ghost ag-btn-xs"
+                              disabled={savingRemark}
+                              onClick={() => setRemarkOpen(false)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="ag-btn solid ag-btn-xs"
+                              disabled={savingRemark}
+                              onClick={() => void saveDirRemark()}
+                            >
+                              {savingRemark ? "保存中…" : "保存备注名"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   {selected.custom_remark && selected.custom_remark !== selected.copy_name && (
                     <span className="ag-wechat-subname">微信: {selected.copy_name}</span>
                   )}
@@ -587,11 +762,12 @@ export function V2IdentityDirectoryPage({
                 <div className="ag-inspector-actions">
                   <button
                     type="button"
-                    className={`ag-btn ghost${remarkOpen ? " active" : ""}`}
-                    onClick={openDirRemark}
+                    className="ag-btn danger-ghost"
+                    disabled={purging}
+                    onClick={() => openPurgeModal([selected])}
                   >
-                    <Pencil size={13} />
-                    备注
+                    <Trash2 size={14} />
+                    永久移除
                   </button>
                   <button
                     type="button"
@@ -613,64 +789,6 @@ export function V2IdentityDirectoryPage({
                   )}
                 </div>
               </header>
-
-              {selected.contact_note && !remarkOpen && (
-                <div className="ag-contact-context-strip">
-                  <button
-                    type="button"
-                    className="ag-contact-note-chip"
-                    onClick={openDirRemark}
-                  >
-                    <Pencil size={11} />
-                    <span>备注：{selected.contact_note}</span>
-                  </button>
-                </div>
-              )}
-
-              {remarkOpen && (
-                <div className="ag-inline-drawer" role="region" aria-label="编辑联系人备注">
-                  <div className="ag-inline-drawer-row">
-                    <input
-                      type="text"
-                      aria-label="联系人备注名"
-                      value={customRemarkInput}
-                      onChange={(e) => setCustomRemarkInput(e.target.value)}
-                      placeholder={`备注名（可选，留空显示微信名 ${selected.copy_name}）`}
-                    />
-                    <input
-                      type="text"
-                      aria-label="联系人备注说明"
-                      value={contactNoteInput}
-                      onChange={(e) => setContactNoteInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void saveDirRemark();
-                        } else if (e.key === "Escape") {
-                          setRemarkOpen(false);
-                        }
-                      }}
-                      placeholder="填写联系人备注说明…"
-                    />
-                    <button
-                      type="button"
-                      className="ag-btn solid"
-                      disabled={savingRemark}
-                      onClick={() => void saveDirRemark()}
-                    >
-                      {savingRemark ? "保存中…" : "保存联系人备注"}
-                    </button>
-                    <button
-                      type="button"
-                      className="ag-btn ghost"
-                      disabled={savingRemark}
-                      onClick={() => setRemarkOpen(false)}
-                    >
-                      取消
-                    </button>
-                  </div>
-                </div>
-              )}
 
               {selected.is_suspected && (
                 <div className="ag-role-banner" role="status">
@@ -722,6 +840,85 @@ export function V2IdentityDirectoryPage({
           )}
         </section>
       </div>
+
+      {purgeTargets.length > 0 && (
+        <div
+          className="ag-purge-modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) closePurgeModal();
+          }}
+        >
+          <div
+            className="ag-purge-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认永久移除联系人"
+          >
+            <div className="ag-purge-modal-head">
+              <span className="ag-purge-warn-icon" aria-hidden="true">
+                <AlertTriangle size={18} />
+              </span>
+              <div>
+                <h3>永久移除并禁止后续采集</h3>
+                <p>
+                  目标：
+                  <strong>
+                    {purgeTargets.length === 1
+                      ? purgeTargets[0].display_name
+                      : `${purgeTargets[0].display_name} 等 ${purgeTargets.length} 位联系人`}
+                  </strong>
+                </p>
+              </div>
+            </div>
+            <ul className="ag-purge-consequences">
+              <li>当场物理删除该联系人的全部已同步私聊消息、搜索索引、跟进卡片与待办记录（不可恢复）；</li>
+              <li>加入永久隔离黑名单，本机后续同步直接跳过该联系人，永远不再从 wx-cli 读取其私聊。</li>
+            </ul>
+            <label className="ag-purge-input-group">
+              <span>
+                为防误删，请在下方输入 <strong>确认永久移除</strong> 以继续：
+              </span>
+              <input
+                type="text"
+                aria-label="永久移除确认口令"
+                autoFocus
+                value={purgeConfirmInput}
+                onChange={(e) => setPurgeConfirmInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && purgeConfirmInput.trim() === "确认永久移除") {
+                    e.preventDefault();
+                    void submitPermanentPurge();
+                  }
+                }}
+                placeholder="请输入：确认永久移除"
+              />
+            </label>
+            {purgeError && (
+              <p className="ag-purge-error" role="alert">
+                {purgeError}
+              </p>
+            )}
+            <div className="ag-purge-modal-foot">
+              <button
+                type="button"
+                className="ag-btn ghost"
+                disabled={purging}
+                onClick={closePurgeModal}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="ag-btn danger-solid"
+                disabled={purging || purgeConfirmInput.trim() !== "确认永久移除"}
+                onClick={() => void submitPermanentPurge()}
+              >
+                {purging ? "正在彻底移除…" : "确认永久移除"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

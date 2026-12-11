@@ -43,6 +43,16 @@ export function Dialog({
       );
       target?.focus();
     } else if (dialog.open) {
+      const reduceMotion =
+        document.documentElement.dataset.reduceMotion === "true" ||
+        Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      if (reduceMotion) {
+        setClosing(false);
+        if (dialog.close) dialog.close();
+        else dialog.removeAttribute("open");
+        previous.current?.focus();
+        return;
+      }
       setClosing(true);
       const timer = window.setTimeout(() => {
         if (dialog.close) dialog.close();

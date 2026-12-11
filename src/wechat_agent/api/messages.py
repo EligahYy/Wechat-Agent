@@ -11,12 +11,70 @@ from fastapi import APIRouter, Query, Request
 from .archive_access import authorize_archive
 from ..contacts.names import load_catalog, resolve_name
 from ..operations.service import OperationError
+from ..source.wx_cli import parse_wx_cli_media_attachment_id
 from ..storage.db import open_existing_db
 from ..messages.presentation import display_body
 from ..messages.queries import timeline_sources,message_scope,ORDER
 from ..messages.calendar import day_bounds,read_calendar
 
 router=APIRouter()
+
+
+def extract_message_media_filename(kind: str, body: str | None, raw_json: str | None) -> str:
+    """Extract safe human-readable filename for file/media messages."""
+    clean = ""
+    if kind == "file":
+        candidate = (body or "").strip()
+        if candidate and not candidate.startswith(("{", "[", "<")) and candidate != "[文件]":
+            clean = candidate
+        elif raw_json:
+            try:
+                raw_obj = json.loads(raw_json)
+                content = raw_obj.get("content") if isinstance(raw_obj, dict) else None
+                if isinstance(content, dict) and isinstance(content.get("File"), dict):
+                    clean = str(content["File"].get("title") or "").strip()
+            except (ValueError, TypeError):
+                clean = ""
+    if clean:
+        sanitized = "".join(ch for ch in clean if ch.isprintable() and ch not in {"/", "\\"})[:120].strip()
+        if sanitized:
+            return sanitized
+    return {
+        "image": "wechat-image.jpg",
+        "voice": "wechat-voice.mp3",
+        "video": "wechat-video.mp4",
+        "file": "attachment",
+    }.get(kind, "attachment")
+
+
+def _serialize_attachment(row, attachment) -> dict:
+    has_local = attachment["state"] in ("original", "thumbnail") and bool(attachment["local_path"])
+    msg_id = str(row["message_id"] or "")
+    att_id = str(attachment["attachment_id"] or "")
+    is_live_wx_cli = (
+        not msg_id.startswith("import:")
+        and att_id == f"media:{msg_id}"
+        and parse_wx_cli_media_attachment_id(att_id) is not None
+    )
+    downloadable = bool(has_local or is_live_wx_cli)
+    kind = str(row["kind"] or "")
+    media_kind = kind if kind in {"image", "file", "voice", "video"} else "other"
+    mime = attachment["mime"]
+    previewable = downloadable and (
+        media_kind in {"image", "voice", "video"}
+        or (isinstance(mime, str) and mime.startswith(("image/", "audio/", "video/")))
+    )
+    filename = extract_message_media_filename(kind, row["body"], row["raw_json"])
+    return {
+        "id": att_id,
+        "state": attachment["state"],
+        "mime": mime,
+        "reason": attachment["reason"],
+        "downloadable": downloadable,
+        "previewable": previewable,
+        "media_kind": media_kind,
+        "filename": filename,
+    }
 
 
 def _cursor(value,scope,marker):
@@ -155,9 +213,7 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
             name=resolve_name(person,catalog[row['sender_id']])
             sender={'contact_id':row['sender_id'],'display_name':'我方' if is_self else name['display_name'],
                     'role':None if is_self else person['role'],'is_self':is_self,'identity_state':'active','name_status':name['name_status']}
-        attachments=[{'id':a['attachment_id'],'state':a['state'],'mime':a['mime'],'reason':a['reason'],
-                      'downloadable':a['state'] in ('original','thumbnail') and bool(a['local_path'])}
-            for a in attachment_map.get(row['message_id'],[])]
+        attachments=[_serialize_attachment(row, a) for a in attachment_map.get(row['message_id'],[])]
         source=source_map[row['conversation_id']]
         items.append({'message_id':row['message_id'],'conversation_id':row['conversation_id'],'source_title':source['title'],
             'source_kind':source['kind'],'sender':sender,'sent_at':row['sent_at'],'kind':row['kind'],

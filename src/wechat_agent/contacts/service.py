@@ -237,14 +237,24 @@ def set_roles(conn, keys: list[ContactKey], role: str, expected_versions: dict[s
                 conn.execute("""UPDATE contacts SET role_locked=1,role_source='manual',role_reason=''
                                 WHERE account_id=? AND contact_id=?""",
                              (key.account_id, key.contact_id))
-                if role != "merchant":
-                    cancelled_items = conn.execute("""UPDATE operation_items SET state='stopped',generation=generation+1,
-                        error_code='contact_not_merchant' WHERE account_id=? AND contact_id=? AND state='queued'
-                        AND phase='analysis'""", (key.account_id, key.contact_id)).rowcount
-                    cancelled_operations = conn.execute("""UPDATE operations SET state='stopped',generation=generation+1,
-                        error_code='contact_not_merchant',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                        WHERE account_id=? AND contact_id=? AND state='queued' AND phase='analysis'""",
-                        (key.account_id, key.contact_id)).rowcount
+            if role != "merchant":
+                if changed:
+                    from ..v2.company_links import detach_contact_from_company_on_non_merchant
+                    from ..v2.follow_up_rules import clear_presales_ai_todos
+                    detach_contact_from_company_on_non_merchant(
+                        conn,
+                        key.account_id,
+                        key.contact_id,
+                        excluding_non_merchant_ids={k.contact_id for k in keys},
+                    )
+                    clear_presales_ai_todos(conn, key.account_id, key.contact_id)
+                cancelled_items = conn.execute("""UPDATE operation_items SET state='stopped',generation=generation+1,
+                    error_code='contact_not_merchant' WHERE account_id=? AND contact_id=? AND state='queued'
+                    AND phase='analysis'""", (key.account_id, key.contact_id)).rowcount
+                cancelled_operations = conn.execute("""UPDATE operations SET state='stopped',generation=generation+1,
+                    error_code='contact_not_merchant',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE account_id=? AND contact_id=? AND state='queued' AND phase='analysis'""",
+                    (key.account_id, key.contact_id)).rowcount
             result.updated.append(RoleChange(key=key, role=role, role_version=expected + int(changed), changed=changed,
                                              cancelled_analysis_items=cancelled_items, cancelled_operations=cancelled_operations))
         conn.commit()

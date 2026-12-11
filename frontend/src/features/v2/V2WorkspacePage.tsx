@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   Building2,
   Check,
@@ -59,7 +59,7 @@ import {
 const ROLE_LABELS: Record<Role, string> = {
   merchant: "商家",
   provider: "服务商/货代",
-  platform: "平台",
+  platform: "平台同事",
   unknown: "非业务",
 };
 
@@ -67,10 +67,7 @@ const SPRING_PILL = { type: "spring" as const, stiffness: 500, damping: 38, mass
 
 function defaultDraft(card: V2MerchantCard): ContactDraft {
   return {
-    nextDate: card.next_follow_up_at || "",
-    nextAction: card.next_action || "",
-    logNote: "",
-    manualNote: card.contact_note || card.manual_note || "",
+    manualNote: card.manual_note || "",
     dirty: false,
   };
 }
@@ -95,6 +92,8 @@ export function V2WorkspacePage({
   notify: (text: string) => void;
 }) {
   const account = settings.account_id;
+  const systemReducedMotion = useReducedMotion();
+  const reduceMotion = Boolean(settings.preferences.reduce_motion || systemReducedMotion);
   const [statusFilter, setStatusFilter] = useState<V2StatusFilter>("todo");
   const [stageFilter, setStageFilter] = useState<V2Stage | "all">("all");
   const [suspectedOnly, setSuspectedOnly] = useState(false);
@@ -117,27 +116,72 @@ export function V2WorkspacePage({
   const [jumpTarget, setJumpTarget] = useState<{ contactId: string; target: MessageJumpTarget } | null>(null);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
 
-  // Header inline contact remark & note editor
+  // Header inline contact remark-name editor (archive note stays in 备货档案 bottom)
   const [remarkEditorOpen, setRemarkEditorOpen] = useState(false);
   const [customRemarkInput, setCustomRemarkInput] = useState("");
-  const [contactNoteInput, setContactNoteInput] = useState("");
   const [savingRemark, setSavingRemark] = useState(false);
 
-  // Header same-company linking panel
+  // Header same-company multi-member & primary-switch panel
   const [companyPickerOpen, setCompanyPickerOpen] = useState(false);
   const [companyQuery, setCompanyQuery] = useState("");
-  const [companyRoleLabel, setCompanyRoleLabel] = useState("");
   const [companyCandidates, setCompanyCandidates] = useState<V2CompanyCandidate[]>([]);
-  const [companyBusy, setCompanyBusy] = useState(false);
+  const [companyCandidatesReload, setCompanyCandidatesReload] = useState(0);
+  const [companyLoading, setCompanyLoading] = useState(false);
+  const [companyMutating, setCompanyMutating] = useState(false);
+  const keepCompanyOpenForRef = useRef<string | null>(null);
+  const paneMotionKeyRef = useRef<{ contactId: string; motionKey: string } | null>(null);
+  const stageFilterPopoverRef = useRef<HTMLDivElement | null>(null);
+  const remarkPopoverRef = useRef<HTMLDivElement | null>(null);
+  const companyPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  const activeIdRef = useRef<string | null>(activeId);
+  activeIdRef.current = activeId;
+  const filtersRef = useRef({
+    statusFilter,
+    stageFilter,
+    query,
+    suspectedOnly,
+  });
+  filtersRef.current = { statusFilter, stageFilter, query, suspectedOnly };
+
+  useEffect(() => {
+    if (!remarkEditorOpen && !companyPickerOpen && !stageFilterMenuOpen) return;
+    const handleDocMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (remarkEditorOpen && remarkPopoverRef.current && !remarkPopoverRef.current.contains(target)) {
+        setRemarkEditorOpen(false);
+      }
+      if (companyPickerOpen && companyPopoverRef.current && !companyPopoverRef.current.contains(target)) {
+        setCompanyPickerOpen(false);
+      }
+      if (
+        stageFilterMenuOpen &&
+        stageFilterPopoverRef.current &&
+        !stageFilterPopoverRef.current.contains(target)
+      ) {
+        setStageFilterMenuOpen(false);
+      }
+    };
+    const handleDocKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      if (remarkEditorOpen) setRemarkEditorOpen(false);
+      if (companyPickerOpen) setCompanyPickerOpen(false);
+      if (stageFilterMenuOpen) setStageFilterMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleDocMouseDown);
+    document.addEventListener("keydown", handleDocKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleDocMouseDown);
+      document.removeEventListener("keydown", handleDocKeyDown);
+    };
+  }, [remarkEditorOpen, companyPickerOpen, stageFilterMenuOpen]);
 
   const lastSyncSeqRef = useRef(syncCompletedSeq);
   const initialTabAdjustedRef = useRef(false);
 
   const draftsRef = useRef<Map<string, ContactDraft>>(new Map());
   const [draft, setDraft] = useState<ContactDraft>({
-    nextDate: "",
-    nextAction: "",
-    logNote: "",
     manualNote: "",
     dirty: false,
   });
@@ -244,9 +288,12 @@ export function V2WorkspacePage({
 
   useEffect(() => {
     setRemarkEditorOpen(false);
-    setCompanyPickerOpen(false);
-    setCompanyQuery("");
-    setCompanyRoleLabel("");
+    if (selected && keepCompanyOpenForRef.current === selected.contact_id) {
+      keepCompanyOpenForRef.current = null;
+    } else {
+      setCompanyPickerOpen(false);
+      setCompanyQuery("");
+    }
     setMessageMemberId(selected?.contact_id ?? null);
   }, [selected?.contact_id]);
 
@@ -276,16 +323,16 @@ export function V2WorkspacePage({
     selected?.next_follow_up_at,
     selected?.next_action,
     selected?.manual_note,
-    selected?.contact_note,
   ]);
 
   useEffect(() => {
     if (!account || !selected || !companyPickerOpen) {
       setCompanyCandidates([]);
+      setCompanyLoading(false);
       return;
     }
     const controller = new AbortController();
-    setCompanyBusy(true);
+    setCompanyLoading((prev) => prev || companyCandidates.length === 0);
     const params = new URLSearchParams({ account_id: account });
     if (companyQuery.trim()) params.set("q", companyQuery.trim());
     request<{ items: V2CompanyCandidate[] }>(
@@ -299,10 +346,10 @@ export function V2WorkspacePage({
         if (!controller.signal.aborted) setCompanyCandidates([]);
       })
       .finally(() => {
-        if (!controller.signal.aborted) setCompanyBusy(false);
+        if (!controller.signal.aborted) setCompanyLoading(false);
       });
     return () => controller.abort();
-  }, [account, selected?.contact_id, companyPickerOpen, companyQuery]);
+  }, [account, selected?.contact_id, companyPickerOpen, companyQuery, companyCandidatesReload]);
 
   useEffect(() => {
     if (!account || !selected) {
@@ -391,26 +438,60 @@ export function V2WorkspacePage({
 
   const applyCardAndAdvanceIfOut = (
     card: V2MerchantCard,
-    extraRemoveIds: string[] = [],
+    options?: {
+      extraRemoveIds?: string[];
+      preferredActiveId?: string;
+      sourceContactId?: string;
+      alsoMergeCard?: V2MerchantCard;
+    },
   ) => {
-    if (!data) return;
-    const prevVisible = items;
-    let nextList = mergeMerchantList(data, card);
-    for (const rid of extraRemoveIds) {
-      if (rid !== card.contact_id) {
-        nextList = removeMerchantFromList(nextList, rid);
+    const extraRemoveIds = options?.extraRemoveIds ?? [];
+    const preferredActiveId = options?.preferredActiveId;
+    const sourceContactId = options?.sourceContactId;
+    const alsoMergeCard = options?.alsoMergeCard;
+
+    setData((prevData) => {
+      if (!prevData) return prevData;
+      const liveFilters = filtersRef.current;
+      const liveActiveId = activeIdRef.current;
+      const prevVisible = filterMerchants(prevData.items, {
+        ...liveFilters,
+        pinnedContactId: null,
+      }).items;
+
+      let nextList = mergeMerchantList(prevData, card);
+      if (alsoMergeCard && alsoMergeCard.contact_id) {
+        nextList = mergeMerchantList(nextList, alsoMergeCard);
       }
-    }
-    const nextVisible = filterMerchants(nextList.items, {
-      statusFilter,
-      stageFilter,
-      query,
-      pinnedContactId: null,
-      suspectedOnly,
-    }).items;
-    const nextActive = resolveNextActiveIdAfterUpdate(prevVisible, nextVisible, activeId);
-    setData(nextList);
-    setActiveId(nextActive);
+      for (const rid of extraRemoveIds) {
+        if (rid !== card.contact_id) {
+          nextList = removeMerchantFromList(nextList, rid);
+        }
+      }
+
+      const nextVisible = filterMerchants(nextList.items, {
+        ...liveFilters,
+        pinnedContactId: null,
+      }).items;
+
+      const userStayedOnTarget =
+        !sourceContactId ||
+        liveActiveId === sourceContactId ||
+        liveActiveId === card.contact_id ||
+        liveActiveId === null;
+
+      if (userStayedOnTarget) {
+        const nextActive =
+          preferredActiveId && nextVisible.some((x) => x.contact_id === preferredActiveId)
+            ? preferredActiveId
+            : resolveNextActiveIdAfterUpdate(prevVisible, nextVisible, liveActiveId);
+        if (nextActive !== liveActiveId) {
+          activeIdRef.current = nextActive;
+          setActiveId(nextActive);
+        }
+      }
+      return nextList;
+    });
   };
 
   const copyText = async (text: string, tip: string) => {
@@ -428,10 +509,11 @@ export function V2WorkspacePage({
     lockStage = true,
   ) => {
     if (!account || merchant.stage === nextStage) return;
+    const targetId = merchant.contact_id;
     const wasArchived = merchant.stage === "暂缓" || merchant.stage === "无效";
     try {
       const updated = await request<V2MerchantCard>(
-        `/api/v2/merchants/${encodeURIComponent(merchant.contact_id)}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({
@@ -441,9 +523,11 @@ export function V2WorkspacePage({
           }),
         },
       );
-      applyCardAndAdvanceIfOut(updated);
-      setTodosReload((v) => v + 1);
-      setLogsReload((v) => v + 1);
+      applyCardAndAdvanceIfOut(updated, { sourceContactId: targetId });
+      if (activeIdRef.current === updated.contact_id) {
+        setTodosReload((v) => v + 1);
+        setLogsReload((v) => v + 1);
+      }
       notify(
         nextStage === "无效" || nextStage === "暂缓"
           ? `已将 ${merchant.display_name} 移入「已暂缓」（静默不提醒，有新 EU-FH 单或手动恢复时唤醒）`
@@ -463,17 +547,18 @@ export function V2WorkspacePage({
 
   const confirmMerchantRole = async (merchant: V2MerchantCard) => {
     if (!account) return;
+    const targetId = merchant.contact_id;
     try {
       const res = await request<V2RoleUpdateResponse>("/api/v2/contacts/roles", {
         method: "POST",
         body: JSON.stringify({
           account_id: account,
-          contact_ids: [merchant.contact_id],
+          contact_ids: [targetId],
           role: "merchant",
         }),
       });
       if (res.card) {
-        applyCardAndAdvanceIfOut(res.card);
+        applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
       }
       notify(`已确认 ${merchant.display_name} 为「商家」身份，不再提示疑似非商家`);
     } catch (reason) {
@@ -487,31 +572,47 @@ export function V2WorkspacePage({
       await confirmMerchantRole(merchant);
       return;
     }
+    const targetId = merchant.contact_id;
     try {
-      await request<V2RoleUpdateResponse>("/api/v2/contacts/roles", {
+      const res = await request<V2RoleUpdateResponse>("/api/v2/contacts/roles", {
         method: "POST",
         body: JSON.stringify({
           account_id: account,
-          contact_ids: [merchant.contact_id],
+          contact_ids: [targetId],
           role: nextRole,
         }),
       });
-      clearDraft(merchant.contact_id);
-      if (data) {
-        const prevVisible = items;
-        const nextList = removeMerchantFromList(data, merchant.contact_id);
-        const nextVisible = filterMerchants(nextList.items, {
-          statusFilter,
-          stageFilter,
-          query,
-          pinnedContactId: null,
-          suspectedOnly,
-        }).items;
-        setData(nextList);
-        setActiveId(resolveNextActiveIdAfterUpdate(prevVisible, nextVisible, activeId));
+      clearDraft(targetId);
+      if (res.promoted_primary_card) {
+        applyCardAndAdvanceIfOut(res.promoted_primary_card, {
+          extraRemoveIds: [targetId],
+          preferredActiveId: res.promoted_primary_card.contact_id,
+          sourceContactId: targetId,
+        });
+      } else {
+        setData((prevData) => {
+          if (!prevData) return prevData;
+          const liveFilters = filtersRef.current;
+          const liveActiveId = activeIdRef.current;
+          const prevVisible = filterMerchants(prevData.items, {
+            ...liveFilters,
+            pinnedContactId: null,
+          }).items;
+          const nextList = removeMerchantFromList(prevData, targetId);
+          const nextVisible = filterMerchants(nextList.items, {
+            ...liveFilters,
+            pinnedContactId: null,
+          }).items;
+          if (liveActiveId === targetId || liveActiveId === null) {
+            const nextActive = resolveNextActiveIdAfterUpdate(prevVisible, nextVisible, liveActiveId);
+            activeIdRef.current = nextActive;
+            setActiveId(nextActive);
+          }
+          return nextList;
+        });
       }
       setUndoBanner({
-        contactId: merchant.contact_id,
+        contactId: targetId,
         displayName: merchant.display_name,
         newRole: nextRole,
       });
@@ -547,15 +648,18 @@ export function V2WorkspacePage({
 
   const refreshOne = async (merchant: V2MerchantCard) => {
     if (!account || refreshingId) return;
-    setRefreshingId(merchant.contact_id);
+    const targetId = merchant.contact_id;
+    setRefreshingId(targetId);
     try {
       const updated = await request<V2MerchantCard>(
-        `/api/v2/merchants/${encodeURIComponent(merchant.contact_id)}/refresh`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/refresh`,
         { method: "POST", body: JSON.stringify({ account_id: account, force: true }) },
       );
-      applyCardAndAdvanceIfOut(updated);
-      setTodosReload((v) => v + 1);
-      setDemandReload((v) => v + 1);
+      applyCardAndAdvanceIfOut(updated, { sourceContactId: targetId });
+      if (activeIdRef.current === updated.contact_id) {
+        setTodosReload((v) => v + 1);
+        setDemandReload((v) => v + 1);
+      }
       notify(`已更新 ${merchant.display_name} 的跟进待办与备货档案`);
     } catch (reason) {
       notify(messageFor(reason));
@@ -575,12 +679,12 @@ export function V2WorkspacePage({
     if (!selected) return;
     setCompanyPickerOpen(false);
     setCustomRemarkInput(selected.custom_remark || "");
-    setContactNoteInput(selected.contact_note || selected.manual_note || "");
     setRemarkEditorOpen((v) => !v);
   };
 
   const saveContactRemark = async () => {
     if (!account || !selected || savingRemark) return;
+    const targetId = selected.contact_id;
     setSavingRemark(true);
     try {
       const res = await request<{
@@ -590,20 +694,20 @@ export function V2WorkspacePage({
         copy_name: string;
         contact_note: string;
         card: V2MerchantCard | null;
-      }>(`/api/v2/contacts/${encodeURIComponent(selected.contact_id)}/remark`, {
+      }>(`/api/v2/contacts/${encodeURIComponent(targetId)}/remark`, {
         method: "PATCH",
         body: JSON.stringify({
           account_id: account,
           custom_remark: customRemarkInput,
-          contact_note: contactNoteInput,
         }),
       });
-      clearDraft(selected.contact_id);
       if (res.card) {
-        applyCardAndAdvanceIfOut(res.card);
+        applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
       }
-      setRemarkEditorOpen(false);
-      notify("已保存联系人备注");
+      if (activeIdRef.current === targetId) {
+        setRemarkEditorOpen(false);
+      }
+      notify("已更新联系人备注名");
     } catch (reason) {
       notify(messageFor(reason));
     } finally {
@@ -612,61 +716,131 @@ export function V2WorkspacePage({
   };
 
   const linkSameCompanyMember = async (candidate: V2CompanyCandidate) => {
-    if (!account || !selected || companyBusy) return;
-    setCompanyBusy(true);
+    if (!account || !selected || companyMutating) return;
+    const targetId = selected.contact_id;
+    setCompanyMutating(true);
     try {
       const res = await request<{ primary_contact_id: string; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/company-links`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/company-links`,
         {
           method: "POST",
           body: JSON.stringify({
             account_id: account,
             member_contact_id: candidate.contact_id,
-            role_label: companyRoleLabel.trim(),
           }),
         },
       );
-      applyCardAndAdvanceIfOut(res.card, [candidate.contact_id]);
-      setTodosReload((v) => v + 1);
-      setDemandReload((v) => v + 1);
-      setLogsReload((v) => v + 1);
-      setCompanyRoleLabel("");
-      setCompanyPickerOpen(false);
+      applyCardAndAdvanceIfOut(res.card, {
+        extraRemoveIds: [candidate.contact_id],
+        sourceContactId: targetId,
+      });
+      if (activeIdRef.current === res.card.contact_id) {
+        setCompanyCandidates((prev) => prev.filter((c) => c.contact_id !== candidate.contact_id));
+        setTodosReload((v) => v + 1);
+        setDemandReload((v) => v + 1);
+        setLogsReload((v) => v + 1);
+        setCompanyCandidatesReload((v) => v + 1);
+      }
       notify(`已将 ${candidate.display_name} 归并到 ${res.card.display_name} 同公司名下`);
     } catch (reason) {
       notify(messageFor(reason));
     } finally {
-      setCompanyBusy(false);
+      setCompanyMutating(false);
+    }
+  };
+
+  const promoteCompanyPrimary = async (memberId: string, memberName: string) => {
+    if (!account || !selected || companyMutating) return;
+    const oldPrimaryId = selected.contact_id;
+    const currentMotionKey =
+      paneMotionKeyRef.current && paneMotionKeyRef.current.contactId === oldPrimaryId
+        ? paneMotionKeyRef.current.motionKey
+        : oldPrimaryId;
+    setCompanyMutating(true);
+    try {
+      const res = await request<{ primary_contact_id: string; card: V2MerchantCard }>(
+        `/api/v2/merchants/${encodeURIComponent(oldPrimaryId)}/company-primary`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            account_id: account,
+            new_primary_contact_id: memberId,
+          }),
+        },
+      );
+      clearDraft(oldPrimaryId);
+      if (activeIdRef.current === oldPrimaryId) {
+        keepCompanyOpenForRef.current = res.card.contact_id;
+        paneMotionKeyRef.current = {
+          contactId: res.card.contact_id,
+          motionKey: currentMotionKey,
+        };
+      }
+      applyCardAndAdvanceIfOut(res.card, {
+        extraRemoveIds: [oldPrimaryId],
+        preferredActiveId: res.card.contact_id,
+        sourceContactId: oldPrimaryId,
+      });
+      if (activeIdRef.current === res.card.contact_id) {
+        setTodosReload((v) => v + 1);
+        setDemandReload((v) => v + 1);
+        setLogsReload((v) => v + 1);
+        setCompanyCandidatesReload((v) => v + 1);
+      }
+      notify(`已将 ${memberName} 设为主卡，原阶段、待办与跟进记录已无损迁移`);
+    } catch (reason) {
+      notify(messageFor(reason));
+    } finally {
+      setCompanyMutating(false);
     }
   };
 
   const unlinkSameCompanyMember = async (memberId: string, memberName: string) => {
-    if (!account || !selected) return;
+    if (!account || !selected || companyMutating) return;
+    const targetId = selected.contact_id;
+    setCompanyMutating(true);
     try {
       const params = new URLSearchParams({ account_id: account });
-      const res = await request<{ unlinked: string; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/company-links/${encodeURIComponent(memberId)}?${params}`,
+      const res = await request<{
+        unlinked: string;
+        card: V2MerchantCard;
+        unlinked_card?: V2MerchantCard;
+      }>(
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/company-links/${encodeURIComponent(memberId)}?${params}`,
         { method: "DELETE" },
       );
-      applyCardAndAdvanceIfOut(res.card);
-      setReload((v) => v + 1);
-      setTodosReload((v) => v + 1);
-      setDemandReload((v) => v + 1);
-      setLogsReload((v) => v + 1);
-      if (messageMemberId === memberId) {
-        setMessageMemberId(selected.contact_id);
+      if (res.unlinked_card && res.unlinked_card.contact_id) {
+        applyCardAndAdvanceIfOut(res.card, {
+          sourceContactId: targetId,
+          alsoMergeCard: res.unlinked_card,
+        });
+      } else {
+        applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+        setReload((v) => v + 1);
       }
-      notify(`已解除 ${memberName} 的同公司关联`);
+      if (activeIdRef.current === res.card.contact_id) {
+        setTodosReload((v) => v + 1);
+        setDemandReload((v) => v + 1);
+        setLogsReload((v) => v + 1);
+        setCompanyCandidatesReload((v) => v + 1);
+        if (messageMemberId === memberId) {
+          setMessageMemberId(res.card.contact_id);
+        }
+      }
+      notify(`已解除 ${memberName} 的同公司关联，数据已按来源拆分恢复`);
     } catch (reason) {
       notify(messageFor(reason));
+    } finally {
+      setCompanyMutating(false);
     }
   };
 
   const createTodo = async (title: string, dueDate: string): Promise<boolean> => {
     if (!account || !selected) return false;
+    const targetId = selected.contact_id;
     try {
       const res = await request<{ todo: V2MerchantTodo; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/todos`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/todos`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -676,8 +850,10 @@ export function V2WorkspacePage({
           }),
         },
       );
-      setTodos((prev) => [res.todo, ...prev]);
-      applyCardAndAdvanceIfOut(res.card);
+      if (activeIdRef.current === targetId) {
+        setTodos((prev) => [res.todo, ...prev]);
+      }
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
       notify("已新增跟进待办");
       return true;
     } catch (reason) {
@@ -691,25 +867,30 @@ export function V2WorkspacePage({
     patch: V2TodoPatchInput,
   ): Promise<void> => {
     if (!account || !selected) return;
+    const targetId = selected.contact_id;
     try {
       const res = await request<{
         todo: V2MerchantTodo;
         next_todo?: V2MerchantTodo;
         card: V2MerchantCard;
       }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/todos/${encodeURIComponent(todoId)}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/todos/${encodeURIComponent(todoId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({ account_id: account, ...patch }),
         },
       );
-      setTodos((prev) => {
-        const next = prev.map((t) => (t.todo_id === todoId ? res.todo : t));
-        return res.next_todo ? [res.next_todo, ...next] : next;
-      });
-      applyCardAndAdvanceIfOut(res.card);
+      if (activeIdRef.current === targetId) {
+        setTodos((prev) => {
+          const next = prev.map((t) => (t.todo_id === todoId ? res.todo : t));
+          return res.next_todo ? [res.next_todo, ...next] : next;
+        });
+      }
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
       if (patch.status === "done") {
-        setLogsReload((v) => v + 1);
+        if (activeIdRef.current === res.card.contact_id) {
+          setLogsReload((v) => v + 1);
+        }
         notify(res.next_todo ? "已完成待办并排入下次跟进" : "已完成待办并记入跟进时间线");
       } else if (patch.status === "dismissed") {
         notify("已取消该待办");
@@ -728,9 +909,10 @@ export function V2WorkspacePage({
     next_follow_up_at: string | null;
   }): Promise<boolean> => {
     if (!account || !selected) return false;
+    const targetId = selected.contact_id;
     try {
       const res = await request<{ card: V2MerchantCard; log: V2FollowUpLog }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/follow-up`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/follow-up`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -740,8 +922,10 @@ export function V2WorkspacePage({
           }),
         },
       );
-      setLogs((prev) => [res.log, ...prev]);
-      applyCardAndAdvanceIfOut(res.card);
+      if (activeIdRef.current === targetId) {
+        setLogs((prev) => [res.log, ...prev]);
+      }
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
       notify("已记录跟进轨迹");
       return true;
     } catch (reason) {
@@ -755,15 +939,21 @@ export function V2WorkspacePage({
     patch: { note?: string; next_follow_up_at?: string | null },
   ): Promise<boolean> => {
     if (!account || !selected) return false;
+    const targetId = selected.contact_id;
     try {
-      const res = await request<{ log: V2FollowUpLog }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/logs/${logId}`,
+      const res = await request<{ log: V2FollowUpLog; card?: V2MerchantCard }>(
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/logs/${logId}`,
         {
           method: "PATCH",
           body: JSON.stringify({ account_id: account, ...patch }),
         },
       );
-      setLogs((prev) => prev.map((l) => (l.id === logId ? res.log : l)));
+      if (activeIdRef.current === targetId) {
+        setLogs((prev) => prev.map((l) => (l.id === logId ? res.log : l)));
+      }
+      if (res.card) {
+        applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+      }
       notify("已修改跟进记录");
       return true;
     } catch (reason) {
@@ -774,14 +964,17 @@ export function V2WorkspacePage({
 
   const deleteFollowUpLog = async (logId: number): Promise<void> => {
     if (!account || !selected) return;
+    const targetId = selected.contact_id;
     try {
       const params = new URLSearchParams({ account_id: account });
       const res = await request<{ deleted: number; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/logs/${logId}?${params}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/logs/${logId}?${params}`,
         { method: "DELETE" },
       );
-      setLogs((prev) => prev.filter((l) => l.id !== logId));
-      applyCardAndAdvanceIfOut(res.card);
+      if (activeIdRef.current === targetId) {
+        setLogs((prev) => prev.filter((l) => l.id !== logId));
+      }
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
       notify("已删除该条跟进记录");
     } catch (reason) {
       notify(messageFor(reason));
@@ -795,9 +988,10 @@ export function V2WorkspacePage({
     summary: string;
   }): Promise<boolean> => {
     if (!account || !selected) return false;
+    const targetId = selected.contact_id;
     try {
       const res = await request<{ entry: V2DemandEntry; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/demand-entries`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/demand-entries`,
         {
           method: "POST",
           body: JSON.stringify({
@@ -810,9 +1004,11 @@ export function V2WorkspacePage({
           }),
         },
       );
-      setDemandReload((v) => v + 1);
-      setTodosReload((v) => v + 1);
-      applyCardAndAdvanceIfOut(res.card);
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+      if (activeIdRef.current === res.card.contact_id) {
+        setDemandReload((v) => v + 1);
+        setTodosReload((v) => v + 1);
+      }
       notify(payload.order_no ? "已录入 EU-FH 发货批次" : "已记入平台未下单意向");
       return true;
     } catch (reason) {
@@ -830,17 +1026,22 @@ export function V2WorkspacePage({
     },
   ): Promise<boolean> => {
     if (!account || !selected) return false;
+    const targetId = selected.contact_id;
     try {
       const res = await request<{ entry: V2DemandEntry; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/demand-entries/${encodeURIComponent(entryId)}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/demand-entries/${encodeURIComponent(entryId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({ account_id: account, ...payload }),
         },
       );
-      setDemandEntries((prev) => prev.map((e) => (e.entry_id === entryId ? res.entry : e)));
-      setTodosReload((v) => v + 1);
-      applyCardAndAdvanceIfOut(res.card);
+      if (activeIdRef.current === targetId) {
+        setDemandEntries((prev) => prev.map((e) => (e.entry_id === entryId ? res.entry : e)));
+      }
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+      if (activeIdRef.current === res.card.contact_id) {
+        setTodosReload((v) => v + 1);
+      }
       notify(
         payload.action === "convert"
           ? "已补录 EU-FH 发货单号并核销"
@@ -857,15 +1058,18 @@ export function V2WorkspacePage({
 
   const cleanupLegacyDemandEntries = async (): Promise<void> => {
     if (!account || !selected) return;
+    const targetId = selected.contact_id;
     try {
       const params = new URLSearchParams({ account_id: account });
       const res = await request<{ deleted_count: number; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/demand-entries/cleanup-legacy?${params}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/demand-entries/cleanup-legacy?${params}`,
         { method: "POST" },
       );
-      setDemandReload((v) => v + 1);
-      setTodosReload((v) => v + 1);
-      applyCardAndAdvanceIfOut(res.card);
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+      if (activeIdRef.current === res.card.contact_id) {
+        setDemandReload((v) => v + 1);
+        setTodosReload((v) => v + 1);
+      }
       notify(`已清理 ${res.deleted_count} 条旧版非批次杂项`);
     } catch (reason) {
       notify(messageFor(reason));
@@ -874,15 +1078,20 @@ export function V2WorkspacePage({
 
   const deleteDemandEntry = async (entryId: string): Promise<void> => {
     if (!account || !selected) return;
+    const targetId = selected.contact_id;
     try {
       const params = new URLSearchParams({ account_id: account });
       const res = await request<{ deleted: boolean; card: V2MerchantCard }>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}/demand-entries/${encodeURIComponent(entryId)}?${params}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}/demand-entries/${encodeURIComponent(entryId)}?${params}`,
         { method: "DELETE" },
       );
-      setDemandEntries((prev) => prev.filter((e) => e.entry_id !== entryId));
-      setTodosReload((v) => v + 1);
-      applyCardAndAdvanceIfOut(res.card);
+      if (activeIdRef.current === targetId) {
+        setDemandEntries((prev) => prev.filter((e) => e.entry_id !== entryId));
+      }
+      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+      if (activeIdRef.current === res.card.contact_id) {
+        setTodosReload((v) => v + 1);
+      }
       notify("已删除该条备货记录");
     } catch (reason) {
       notify(messageFor(reason));
@@ -891,20 +1100,22 @@ export function V2WorkspacePage({
 
   const saveNotes = async () => {
     if (!account || !selected || savingNotes) return;
+    const targetId = selected.contact_id;
+    const noteToSave = draft.manualNote;
     setSavingNotes(true);
     try {
       const updated = await request<V2MerchantCard>(
-        `/api/v2/merchants/${encodeURIComponent(selected.contact_id)}`,
+        `/api/v2/merchants/${encodeURIComponent(targetId)}`,
         {
           method: "PATCH",
           body: JSON.stringify({
             account_id: account,
-            manual_note: draft.manualNote,
+            manual_note: noteToSave,
           }),
         },
       );
-      clearDraft(selected.contact_id);
-      applyCardAndAdvanceIfOut(updated);
+      clearDraft(targetId);
+      applyCardAndAdvanceIfOut(updated, { sourceContactId: targetId });
       notify("人工备注已保存");
     } catch (reason) {
       notify(messageFor(reason));
@@ -988,6 +1199,17 @@ export function V2WorkspacePage({
           : "未转化商家";
 
   const linkedMembers = selected?.linked_members || [];
+  const paneMotionKey = (() => {
+    if (!selected) return "empty";
+    if (paneMotionKeyRef.current && paneMotionKeyRef.current.contactId === selected.contact_id) {
+      return paneMotionKeyRef.current.motionKey;
+    }
+    paneMotionKeyRef.current = {
+      contactId: selected.contact_id,
+      motionKey: selected.contact_id,
+    };
+    return selected.contact_id;
+  })();
   const effectiveMessageContactId =
     selected &&
     messageMemberId &&
@@ -995,7 +1217,6 @@ export function V2WorkspacePage({
       linkedMembers.some((m) => m.contact_id === messageMemberId))
       ? messageMemberId
       : (selected?.contact_id ?? null);
-  const currentNoteText = (selected?.contact_note || selected?.manual_note || "").trim();
 
   return (
     <section className="ag-workspace" aria-label="半托商家跟进控制台">
@@ -1034,7 +1255,7 @@ export function V2WorkspacePage({
 
           <div className="ag-command-right">
             {(statusFilter === "todo" || statusFilter === "unconverted") && (
-              <div className="ag-popover-wrap">
+              <div className="ag-popover-wrap" ref={stageFilterPopoverRef}>
                 <button
                   type="button"
                   className={`ag-filter-trigger${stageFilter !== "all" ? " active" : ""}`}
@@ -1172,24 +1393,258 @@ export function V2WorkspacePage({
               <strong>当前列表暂无待处理商家</strong>
               <p>可从左侧切换其他状态列表，或等待下一轮微信消息自动同步。</p>
             </div>
-          ) : (
-            <AnimatePresence mode="wait" initial={false}>
-              <motion.div
-                key={selected.contact_id}
-                className="ag-inspector-inner"
-                initial={{ opacity: 0, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-              >
+          ) : (() => {
+            const inspectorInner = (
+              <>
                 <header className="ag-inspector-header">
                   <div className="ag-inspector-title">
-                    <h2 title={selected.display_name}>{selected.display_name}</h2>
-                    {selected.custom_remark && selected.custom_remark !== selected.copy_name && (
-                      <span className="ag-wechat-subname" title="原始微信名（点右侧复制可直接搜微信）">
-                        微信: {selected.copy_name}
-                      </span>
-                    )}
+                    <div className="ag-title-identity">
+                      <h2 title={selected.display_name}>{selected.display_name}</h2>
+                      <div className="ag-popover-wrap" ref={remarkPopoverRef}>
+                        <button
+                          type="button"
+                          className={`ag-remark-trigger-pill${remarkEditorOpen ? " active" : ""}`}
+                          onClick={openRemarkEditor}
+                          aria-label="编辑联系人备注名"
+                          aria-expanded={remarkEditorOpen}
+                          title="点击通过小气泡修改联系人备注名（不受微信同步覆盖）"
+                        >
+                          <Pencil size={11} />
+                          <span>备注</span>
+                        </button>
+                        {remarkEditorOpen && (
+                          <div
+                            className="ag-remark-bubble"
+                            role="dialog"
+                            aria-label="修改联系人备注名"
+                          >
+                            <div className="ag-remark-bubble-head">
+                              <strong>修改备注名字</strong>
+                              <span className="ag-hint">微信原名：{selected.copy_name}</span>
+                            </div>
+                            <input
+                              type="text"
+                              aria-label="联系人备注名"
+                              autoFocus
+                              value={customRemarkInput}
+                              onChange={(e) => setCustomRemarkInput(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void saveContactRemark();
+                                } else if (e.key === "Escape") {
+                                  setRemarkEditorOpen(false);
+                                }
+                              }}
+                              placeholder={`留空恢复显示 ${selected.copy_name}`}
+                            />
+                            <div className="ag-remark-bubble-foot">
+                              {customRemarkInput ? (
+                                <button
+                                  type="button"
+                                  className="text-button"
+                                  disabled={savingRemark}
+                                  onClick={() => setCustomRemarkInput("")}
+                                >
+                                  清空
+                                </button>
+                              ) : (
+                                <span />
+                              )}
+                              <div className="ag-remark-bubble-btns">
+                                <button
+                                  type="button"
+                                  className="ag-btn ghost ag-btn-xs"
+                                  disabled={savingRemark}
+                                  onClick={() => setRemarkEditorOpen(false)}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ag-btn solid ag-btn-xs"
+                                  disabled={savingRemark}
+                                  onClick={() => void saveContactRemark()}
+                                >
+                                  {savingRemark ? "保存中…" : "保存备注名"}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                      {selected.custom_remark && selected.custom_remark !== selected.copy_name ? (
+                        <button
+                          type="button"
+                          className="ag-wechat-copy-pill"
+                          onClick={() => void copyText(selected.copy_name, "已复制微信名称")}
+                          title="点击复制原始微信名去微信搜索"
+                        >
+                          <span>微信: {selected.copy_name}</span>
+                          <Copy size={11} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ag-inline-icon-btn"
+                          aria-label="复制微信名称"
+                          title={`点击复制微信名称：${selected.copy_name}`}
+                          onClick={() => void copyText(selected.copy_name, "已复制微信名称")}
+                        >
+                          <Copy size={13} />
+                        </button>
+                      )}
+                      <div className="ag-popover-wrap" ref={companyPopoverRef}>
+                        <button
+                          type="button"
+                          className={`ag-company-trigger-pill${linkedMembers.length > 0 ? " has-members" : ""}${companyPickerOpen ? " active" : ""}`}
+                          aria-expanded={companyPickerOpen}
+                          onClick={() => {
+                            setRemarkEditorOpen(false);
+                            setCompanyPickerOpen((v) => !v);
+                          }}
+                          title={
+                            linkedMembers.length > 0
+                              ? `同公司共 ${linkedMembers.length + 1} 人，点击管理成员、连续关联多人或切换主卡`
+                              : "关联同一家公司的其他微信号，合并为一张主卡跟进并共享已下单状态"
+                          }
+                        >
+                          {linkedMembers.length > 0 ? (
+                            <>
+                              <Building2 size={12} />
+                              <span>
+                                {linkedMembers[0].display_name}
+                                {linkedMembers.length > 1 ? ` 等${linkedMembers.length}人` : ""}
+                              </span>
+                              <ChevronDown size={11} />
+                            </>
+                          ) : (
+                            <>
+                              <Link2 size={11} />
+                              <span>同公司</span>
+                            </>
+                          )}
+                        </button>
+                        {companyPickerOpen && (
+                          <div className="ag-company-popover" role="dialog" aria-label="同公司成员管理">
+                            <div className="ag-company-roster">
+                              <div className="ag-company-roster-row is-primary">
+                                <div className="ag-company-roster-left">
+                                  <span className="ag-primary-badge">主卡</span>
+                                  <strong className="ag-roster-name" title={selected.display_name}>
+                                    {selected.display_name}
+                                  </strong>
+                                  <span className="ag-roster-sub">当前主跟踪（汇总全公司单号与待办）</span>
+                                </div>
+                              </div>
+                              {linkedMembers.map((m) => (
+                                <div key={m.contact_id} className="ag-company-roster-row">
+                                  <div className="ag-company-roster-left">
+                                    <Building2 size={12} className="ag-roster-icon" />
+                                    <strong className="ag-roster-name" title={m.display_name}>
+                                      {m.display_name}
+                                    </strong>
+                                    {m.display_name !== m.copy_name && (
+                                      <span className="ag-roster-sub" title={m.copy_name}>
+                                        微信: {m.copy_name}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="ag-company-roster-actions">
+                                    <button
+                                      type="button"
+                                      className="ag-btn ghost ag-btn-xs"
+                                      onClick={() => {
+                                        setMessageMemberId(m.contact_id);
+                                        setMessagesMountedFor(selected.contact_id);
+                                        setInspectorTab("messages");
+                                        setCompanyPickerOpen(false);
+                                      }}
+                                    >
+                                      看会话
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ag-btn ghost ag-btn-xs"
+                                      aria-label={`设为主卡 ${m.display_name}`}
+                                      disabled={companyMutating}
+                                      title="将该联系人切换为主跟踪卡，无损迁移当前阶段、待办与跟进记录"
+                                      onClick={() => void promoteCompanyPrimary(m.contact_id, m.display_name)}
+                                    >
+                                      设为主卡
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ag-icon-del"
+                                      aria-label={`解除关联 ${m.display_name}`}
+                                      title="解除同公司关联"
+                                      onClick={() => void unlinkSameCompanyMember(m.contact_id, m.display_name)}
+                                    >
+                                      <X size={13} />
+                                    </button>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+
+                            <label className="ag-popover-search">
+                              <Search size={13} />
+                              <input
+                                type="search"
+                                aria-label="搜索同公司联系人"
+                                value={companyQuery}
+                                onChange={(e) => setCompanyQuery(e.target.value)}
+                                placeholder="搜索微信名或备注添加同公司成员（优先推荐同群）…"
+                              />
+                            </label>
+
+                            {companyLoading && !companyCandidates.length ? (
+                              <div className="ag-hint">正在查找同群及可关联联系人…</div>
+                            ) : !companyCandidates.length ? (
+                              <div className="ag-hint">暂无更多同群候选人，可在上方输入名字搜索全量联系人连续关联。</div>
+                            ) : (
+                              <div className="ag-company-candidates">
+                                {companyCandidates.map((cand) => (
+                                  <div key={cand.contact_id} className="ag-company-candidate-row">
+                                    <div className="ag-company-candidate-info">
+                                      <strong className="ag-candidate-name" title={cand.display_name}>
+                                        {cand.display_name}
+                                      </strong>
+                                      {(cand.shared_group_title || cand.linked_to_primary_name) && (
+                                        <div className="ag-candidate-meta">
+                                          {cand.shared_group_title && (
+                                            <span
+                                              className="ag-shared-group-badge"
+                                              title={`同群：${cand.shared_group_title}`}
+                                            >
+                                              同群：{cand.shared_group_title}
+                                            </span>
+                                          )}
+                                          {cand.linked_to_primary_name && (
+                                            <span className="ag-candidate-linked">
+                                              已关联至 {cand.linked_to_primary_name}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="ag-btn solid ag-btn-xs"
+                                      aria-label={`关联 ${cand.display_name}`}
+                                      disabled={companyMutating}
+                                      onClick={() => void linkSameCompanyMember(cand)}
+                                    >
+                                      关联
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
                     {(selected.stage === "暂缓" || selected.stage === "无效") && (
                       <span className="ag-stage-trigger is-paused">已暂缓</span>
                     )}
@@ -1218,27 +1673,6 @@ export function V2WorkspacePage({
                     </div>
                   </div>
                   <div className="ag-inspector-actions">
-                    <button
-                      type="button"
-                      className={`ag-btn ghost${remarkEditorOpen ? " active" : ""}`}
-                      onClick={openRemarkEditor}
-                      title="设置联系人备注名与跟进备注说明（不受微信同步覆盖）"
-                    >
-                      <Pencil size={13} />
-                      备注
-                    </button>
-                    <button
-                      type="button"
-                      className={`ag-btn ghost${companyPickerOpen ? " active" : ""}`}
-                      onClick={() => {
-                        setRemarkEditorOpen(false);
-                        setCompanyPickerOpen((v) => !v);
-                      }}
-                      title="关联同一家公司的老板/运营/单证联系人，合并为一张主卡跟进并共享已下单状态"
-                    >
-                      <Link2 size={13} />
-                      关联同公司
-                    </button>
                     <div className="ag-stage-picker" title="快捷修改联系人身份">
                       <UserCheck size={13} className="ag-lock" />
                       <select
@@ -1276,15 +1710,9 @@ export function V2WorkspacePage({
                     )}
                     <button
                       type="button"
-                      className="ag-btn ghost"
-                      onClick={() => void copyText(selected.copy_name, "已复制微信名称")}
-                    >
-                      <Copy size={13} />
-                      复制
-                    </button>
-                    <button
-                      type="button"
-                      className="ag-btn ghost"
+                      className="ag-btn ghost ag-icon-action"
+                      aria-label="刷新"
+                      title="增量 AI 刷新当前商家卡片"
                       disabled={refreshingId === selected.contact_id}
                       onClick={() => void refreshOne(selected)}
                     >
@@ -1292,161 +1720,9 @@ export function V2WorkspacePage({
                         size={13}
                         className={refreshingId === selected.contact_id ? "spin" : ""}
                       />
-                      刷新
                     </button>
                   </div>
                 </header>
-
-                {(currentNoteText || linkedMembers.length > 0) && (
-                  <div className="ag-contact-context-strip">
-                    {currentNoteText && (
-                      <button
-                        type="button"
-                        className="ag-contact-note-chip"
-                        onClick={openRemarkEditor}
-                        title="点击修改联系人备注"
-                      >
-                        <Pencil size={11} />
-                        <span>备注：{currentNoteText}</span>
-                      </button>
-                    )}
-                    {linkedMembers.map((m) => (
-                      <span key={m.contact_id} className="ag-company-member-pill">
-                        <Building2 size={11} />
-                        <button
-                          type="button"
-                          className="ag-company-member-jump"
-                          title={`点击查看 ${m.display_name} 的沟通原文`}
-                          onClick={() => {
-                            setMessageMemberId(m.contact_id);
-                            setMessagesMountedFor(selected.contact_id);
-                            setInspectorTab("messages");
-                          }}
-                        >
-                          {m.role_label ? `${m.role_label} · ` : ""}
-                          {m.display_name}
-                        </button>
-                        <button
-                          type="button"
-                          className="ag-company-member-unlink"
-                          aria-label={`解除关联 ${m.display_name}`}
-                          title="解除同公司关联"
-                          onClick={() => void unlinkSameCompanyMember(m.contact_id, m.display_name)}
-                        >
-                          <X size={11} />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                {remarkEditorOpen && (
-                  <div className="ag-inline-drawer" role="region" aria-label="编辑联系人备注">
-                    <div className="ag-inline-drawer-row">
-                      <input
-                        type="text"
-                        aria-label="联系人备注名"
-                        value={customRemarkInput}
-                        onChange={(e) => setCustomRemarkInput(e.target.value)}
-                        placeholder={`备注名（可选，留空显示微信名 ${selected.copy_name}）`}
-                      />
-                      <input
-                        type="text"
-                        aria-label="联系人备注说明"
-                        value={contactNoteInput}
-                        onChange={(e) => setContactNoteInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void saveContactRemark();
-                          } else if (e.key === "Escape") {
-                            setRemarkEditorOpen(false);
-                          }
-                        }}
-                        placeholder="备注说明（如：主营德国灯具、老板拍板、每周四出货）…"
-                      />
-                      <button
-                        type="button"
-                        className="ag-btn solid"
-                        disabled={savingRemark}
-                        onClick={() => void saveContactRemark()}
-                      >
-                        {savingRemark ? "保存中…" : "保存联系人备注"}
-                      </button>
-                      <button
-                        type="button"
-                        className="ag-btn ghost"
-                        disabled={savingRemark}
-                        onClick={() => setRemarkEditorOpen(false)}
-                      >
-                        取消
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {companyPickerOpen && (
-                  <div className="ag-inline-drawer" role="region" aria-label="关联同公司联系人">
-                    <div className="ag-inline-drawer-row">
-                      <input
-                        type="search"
-                        aria-label="搜索同公司联系人"
-                        value={companyQuery}
-                        onChange={(e) => setCompanyQuery(e.target.value)}
-                        placeholder="搜索微信名或备注（默认优先推荐同群成员）…"
-                      />
-                      <input
-                        type="text"
-                        aria-label="同公司成员分工标签"
-                        className="ag-role-tag-input"
-                        value={companyRoleLabel}
-                        onChange={(e) => setCompanyRoleLabel(e.target.value)}
-                        placeholder="分工（如：运营 / 单证）"
-                      />
-                      <button
-                        type="button"
-                        className="ag-btn ghost"
-                        onClick={() => setCompanyPickerOpen(false)}
-                      >
-                        收起
-                      </button>
-                    </div>
-                    {companyBusy ? (
-                      <div className="ag-hint">正在查找同群及可关联联系人…</div>
-                    ) : !companyCandidates.length ? (
-                      <div className="ag-hint">未找到匹配的候选联系人，可输入名称检索全量名录。</div>
-                    ) : (
-                      <div className="ag-company-candidates">
-                        {companyCandidates.map((cand) => (
-                          <div key={cand.contact_id} className="ag-company-candidate-row">
-                            <div className="ag-company-candidate-info">
-                              <strong>{cand.display_name}</strong>
-                              {cand.shared_group_title && (
-                                <span className="ag-shared-group-badge">
-                                  同群：{cand.shared_group_title}
-                                </span>
-                              )}
-                              {cand.linked_to_primary_name && (
-                                <span className="ag-hint">
-                                  当前已关联至 {cand.linked_to_primary_name}
-                                </span>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              className="ag-btn solid"
-                              aria-label={`关联 ${cand.display_name}`}
-                              disabled={companyBusy}
-                              onClick={() => void linkSameCompanyMember(cand)}
-                            >
-                              关联
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 {isSuspectedNonMerchant(selected) && (
                   <div className="ag-role-banner" role="status">
@@ -1577,7 +1853,6 @@ export function V2WorkspacePage({
                               className={`ag-date-pill${effectiveMessageContactId === m.contact_id ? " active" : ""}`}
                               onClick={() => setMessageMemberId(m.contact_id)}
                             >
-                              {m.role_label ? `${m.role_label}：` : ""}
                               {m.display_name}
                             </button>
                           ))}
@@ -1596,9 +1871,27 @@ export function V2WorkspacePage({
                       />
                     </div>
                   )}
-              </motion.div>
-            </AnimatePresence>
-          )}
+              </>
+            );
+            return reduceMotion ? (
+              <div key={paneMotionKey} className="ag-inspector-inner">
+                {inspectorInner}
+              </div>
+            ) : (
+              <AnimatePresence mode="wait" initial={false}>
+                <motion.div
+                  key={paneMotionKey}
+                  className="ag-inspector-inner"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                >
+                  {inspectorInner}
+                </motion.div>
+              </AnimatePresence>
+            );
+          })()}
         </section>
       </div>
     </section>

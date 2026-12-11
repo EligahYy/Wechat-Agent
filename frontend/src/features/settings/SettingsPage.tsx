@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ChevronDown,
+  ChevronRight,
   Cpu,
   ExternalLink,
   Monitor,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Upload,
 } from "lucide-react";
@@ -11,6 +14,9 @@ import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
   Preferences,
+  V2AutoPipelineStatus,
+  V2PurgedContactItem,
+  V2PurgedContactsResponse,
   V2SourceLiveStatus,
 } from "../../api/types";
 import { Dialog } from "../../components/Dialog";
@@ -20,18 +26,38 @@ import { ImportDialog } from "./ImportDialog";
 import { ModelConfigDialog } from "./ModelConfigDialog";
 import { ModelConnectionStatus } from "./ModelConnectionStatus";
 
+const AUTO_INTERVAL_OPTIONS = [
+  { value: 5, label: "每 5 分钟（最快上限）" },
+  { value: 15, label: "每 15 分钟" },
+  { value: 30, label: "每 30 分钟" },
+  { value: 60, label: "每 60 分钟（默认）" },
+  { value: 120, label: "每 120 分钟" },
+];
+
 export function SettingsPage({
   settings,
   saving,
+  revision = 0,
+  syncCompletedSeq = 0,
+  active = true,
   onSave,
   onImported,
   onModelChanged,
+  onAutoConfigChanged,
+  onManualSync,
+  onSourceStatusUpdated,
 }: {
   settings: AppSettings;
   saving: boolean;
+  revision?: number;
+  syncCompletedSeq?: number;
+  active?: boolean;
   onSave: (changes: Partial<Preferences>) => Promise<void>;
   onImported?: () => void;
   onModelChanged?: () => void;
+  onAutoConfigChanged?: (snap: V2AutoPipelineStatus) => void;
+  onManualSync?: () => Promise<void> | void;
+  onSourceStatusUpdated?: (status: V2SourceLiveStatus) => void;
 }) {
   const [modelOpen, setModelOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -40,8 +66,20 @@ export function SettingsPage({
   const [probing, setProbing] = useState(false);
   const [probeError, setProbeError] = useState("");
 
+  const [intervalMinutes, setIntervalMinutes] = useState<number>(60);
+  const [savingInterval, setSavingInterval] = useState(false);
+  const [intervalError, setIntervalError] = useState("");
+
+  const [purgedOpen, setPurgedOpen] = useState(false);
+  const [purgedItems, setPurgedItems] = useState<V2PurgedContactItem[]>([]);
+  const [purgedLoading, setPurgedLoading] = useState(false);
+  const [unblockingId, setUnblockingId] = useState<string | null>(null);
+  const [purgedError, setPurgedError] = useState("");
+
   const accountId = settings.account_id;
   const disabled = saving || !accountId;
+  const onSourceStatusUpdatedRef = useRef(onSourceStatusUpdated);
+  onSourceStatusUpdatedRef.current = onSourceStatusUpdated;
 
   const probeSource = useCallback(async () => {
     if (!accountId) return;
@@ -52,6 +90,7 @@ export function SettingsPage({
         `/api/v2/source/status?${new URLSearchParams({ account_id: accountId })}`,
       );
       setSourceLive(res);
+      onSourceStatusUpdatedRef.current?.(res);
     } catch (reason) {
       setProbeError(messageFor(reason));
     } finally {
@@ -59,15 +98,99 @@ export function SettingsPage({
     }
   }, [accountId]);
 
+  const loadAutoConfig = useCallback(async () => {
+    if (!accountId) return;
+    try {
+      const snap = await request<V2AutoPipelineStatus>(
+        `/api/v2/pipeline/auto-status?${new URLSearchParams({ account_id: accountId })}`,
+      );
+      if (typeof snap.interval_minutes === "number" && snap.interval_minutes >= 5) {
+        setIntervalMinutes(snap.interval_minutes);
+      }
+    } catch {}
+  }, [accountId]);
+
+  const loadPurgedList = useCallback(async () => {
+    if (!accountId) return;
+    setPurgedLoading(true);
+    setPurgedError("");
+    try {
+      const res = await request<V2PurgedContactsResponse>(
+        `/api/v2/contacts/purged?${new URLSearchParams({ account_id: accountId })}`,
+      );
+      setPurgedItems(Array.isArray(res?.items) ? res.items : []);
+    } catch (reason) {
+      setPurgedError(messageFor(reason));
+    } finally {
+      setPurgedLoading(false);
+    }
+  }, [accountId]);
+
   useEffect(() => {
     void probeSource();
-  }, [probeSource]);
+    void loadAutoConfig();
+    void loadPurgedList();
+  }, [probeSource, loadAutoConfig, loadPurgedList, revision, syncCompletedSeq]);
+
+  const prevActiveRef = useRef(active);
+  useEffect(() => {
+    if (active && !prevActiveRef.current) {
+      void probeSource();
+      void loadAutoConfig();
+      void loadPurgedList();
+    }
+    prevActiveRef.current = active;
+  }, [active, probeSource, loadAutoConfig, loadPurgedList]);
+
+  const handleIntervalChange = async (nextMinutes: number) => {
+    if (!accountId || savingInterval) return;
+    setSavingInterval(true);
+    setIntervalError("");
+    const prev = intervalMinutes;
+    setIntervalMinutes(nextMinutes);
+    try {
+      const snap = await request<V2AutoPipelineStatus>("/api/v2/pipeline/auto-config", {
+        method: "POST",
+        body: JSON.stringify({ account_id: accountId, interval_minutes: nextMinutes }),
+      });
+      if (typeof snap.interval_minutes === "number") {
+        setIntervalMinutes(snap.interval_minutes);
+      }
+      onAutoConfigChanged?.(snap);
+    } catch (reason) {
+      setIntervalMinutes(prev);
+      setIntervalError(messageFor(reason));
+    } finally {
+      setSavingInterval(false);
+    }
+  };
+
+  const handleUnblockPurged = async (contactId: string) => {
+    if (!accountId || unblockingId) return;
+    setUnblockingId(contactId);
+    setPurgedError("");
+    try {
+      await request<{ restored: string }>(
+        `/api/v2/contacts/purged/${encodeURIComponent(contactId)}?${new URLSearchParams({ account_id: accountId })}`,
+        { method: "DELETE" },
+      );
+      setPurgedItems((prev) => prev.filter((item) => item.contact_id !== contactId));
+    } catch (reason) {
+      setPurgedError(messageFor(reason));
+    } finally {
+      setUnblockingId(null);
+    }
+  };
+
+  const hasCompatWarn =
+    sourceLive?.warning_level === "incompatible" ||
+    sourceLive?.warning_level === "account_mismatch";
 
   const sourceBadgeClass = probing
     ? "ag-status-badge off"
     : sourceLive?.ready
       ? "ag-status-badge ok"
-      : sourceLive?.reachable
+      : hasCompatWarn || sourceLive?.reachable
         ? "ag-status-badge warn"
         : "ag-status-badge off";
 
@@ -75,11 +198,13 @@ export function SettingsPage({
     ? "检测中…"
     : sourceLive?.ready
       ? "在线就绪"
-      : sourceLive?.reachable
-        ? "已连接未就绪"
-        : sourceLive
-          ? "未连接"
-          : "待检测";
+      : hasCompatWarn
+        ? "异常告警"
+        : sourceLive?.reachable
+          ? "已连接未就绪"
+          : sourceLive
+            ? "未连接"
+            : "待检测";
 
   return (
     <div className="ag-settings-bento">
@@ -112,6 +237,27 @@ export function SettingsPage({
             <span>本地服务地址</span>
             <code>{sourceLive?.base_url || "http://127.0.0.1:9100"}</code>
           </div>
+          {sourceLive?.wechat_version && (
+            <div className="ag-kv-row">
+              <span>本机微信版本</span>
+              <strong>
+                v{sourceLive.wechat_version}
+                {sourceLive.wechat_is_app_store ? "（App Store 版）" : "（官网安装版）"}
+              </strong>
+            </div>
+          )}
+          {sourceLive?.cli_version && (
+            <div className="ag-kv-row">
+              <span>采集组件版本</span>
+              <code>{sourceLive.cli_version}</code>
+            </div>
+          )}
+          {typeof sourceLive?.ffmpeg_available === "boolean" && (
+            <div className="ag-kv-row">
+              <span>高清图与语音解码</span>
+              <strong>{sourceLive.ffmpeg_available ? "ffmpeg 已就绪" : "未安装 ffmpeg"}</strong>
+            </div>
+          )}
           <div className="ag-kv-row">
             <span>最近同步</span>
             <strong>
@@ -120,13 +266,46 @@ export function SettingsPage({
                 : "尚无记录"}
             </strong>
           </div>
+          <div className="ag-kv-row">
+            <label htmlFor="ag-auto-interval-select">自动同步频率</label>
+            <select
+              id="ag-auto-interval-select"
+              aria-label="自动同步频率"
+              className="ag-inline-select"
+              value={String(intervalMinutes)}
+              disabled={!accountId || savingInterval}
+              onChange={(ev) => void handleIntervalChange(Number(ev.target.value))}
+            >
+              {AUTO_INTERVAL_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
+
+        {intervalError && (
+          <p className="field-hint" role="alert">
+            {intervalError}
+          </p>
+        )}
 
         <p className="field-hint">
           {probeError ||
             sourceLive?.message ||
             "通过本机 loopback 接口只读同步微信聊天记录，不向微信发送消息。"}
         </p>
+        {sourceLive?.wechat_installed && sourceLive.wechat_is_app_store === false && (
+          <p className="field-hint">
+            提示：建议在桌面微信「设置 → 通用」中关闭自动更新，避免微信大版本静默升级中断采集。
+          </p>
+        )}
+        {sourceLive?.ffmpeg_available === false && (
+          <p className="field-hint">
+            提示：未检测到本机 ffmpeg，部分微信 WXGF 高清图与语音转码需终端执行 brew install ffmpeg 并重启 wx-cli。
+          </p>
+        )}
 
         <div className="ag-preset-row">
           <button
@@ -138,6 +317,16 @@ export function SettingsPage({
             <RefreshCw size={14} className={probing ? "spin" : undefined} />
             {probing ? "正在检测…" : "检测连接"}
           </button>
+          {onManualSync && (
+            <button
+              type="button"
+              className="button secondary"
+              disabled={!accountId}
+              onClick={() => void onManualSync()}
+            >
+              立即同步
+            </button>
+          )}
           <button
             type="button"
             className="button secondary"
@@ -189,12 +378,12 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* 3. 外观与历史数据 */}
+      {/* 3. 外观与数据治理 */}
       <section className="ag-settings-card">
         <header className="ag-settings-card-head">
           <span className="ag-settings-card-title">
             <Monitor size={18} aria-hidden="true" />
-            外观与历史数据
+            外观与数据治理
           </span>
         </header>
 
@@ -255,6 +444,60 @@ export function SettingsPage({
             <Upload size={14} />
             导入文件
           </button>
+        </div>
+
+        <div className="ag-purged-accordion">
+          <button
+            type="button"
+            className="ag-purged-toggle"
+            aria-expanded={purgedOpen}
+            disabled={!accountId}
+            onClick={() => setPurgedOpen((v) => !v)}
+          >
+            <span>
+              {purgedOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+              <strong>已永久隔离名单（{purgedItems.length} 人）</strong>
+            </span>
+            <small>防误删解除</small>
+          </button>
+
+          {purgedOpen && (
+            <div className="ag-purged-body">
+              <p className="field-hint">
+                解除隔离后，后续 wx-cli 同步将允许重新采集该联系人；此前已物理擦除的历史私聊不会自动恢复。
+              </p>
+              {purgedError && (
+                <p className="field-hint" role="alert">
+                  {purgedError}
+                </p>
+              )}
+              {purgedLoading ? (
+                <p className="field-hint">正在读取隔离名单…</p>
+              ) : purgedItems.length === 0 ? (
+                <p className="field-hint">当前没有已永久隔离的联系人。</p>
+              ) : (
+                <ul className="ag-purged-list">
+                  {purgedItems.map((item) => (
+                    <li key={item.contact_id} className="ag-purged-item">
+                      <div className="ag-purged-meta">
+                        <code>{item.masked_id}</code>
+                        <span>{formatBeijingShortTime(item.purged_at)} 移除</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ag-btn ghost ag-btn-xs"
+                        disabled={unblockingId === item.contact_id}
+                        onClick={() => void handleUnblockPurged(item.contact_id)}
+                      >
+                        <RotateCcw size={12} />
+                        {unblockingId === item.contact_id ? "解除中…" : "解除隔离"}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       </section>
 

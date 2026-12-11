@@ -6,7 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 37
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -117,6 +117,7 @@ _MIGRATIONS = (
     (34, "033_merge_invalid_into_paused.sql"),
     (35, "034_ordered_pool_and_direct_todos.sql"),
     (36, "035_contact_notes_and_company_links.sql"),
+    (37, "036_purged_contacts.sql"),
 )
 
 

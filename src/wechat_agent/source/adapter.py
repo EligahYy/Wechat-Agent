@@ -1,4 +1,4 @@
-"""Pinned, read-only wx-cli adapter. No shell commands, proxies or media parsing."""
+"""Pinned, read-only wx-cli adapter. No shell commands or external proxies."""
 
 import asyncio
 import hashlib
@@ -14,7 +14,16 @@ from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 from .contracts import (AttachmentFetch, CapabilityReport, ContactKey, ContactRecord,
                         ConversationRecord, NameEvidence, SourceIssue, SourcePage)
 from .probe import ProbeError, SourceConfig, _get
-from .wx_cli import Envelope, Health, MetadataInfo, parse_message, sender_issue_code, verified_identity_patch, supported_source_version
+from .wx_cli import (
+    Envelope,
+    Health,
+    MetadataInfo,
+    parse_message,
+    parse_wx_cli_media_attachment_id,
+    sender_issue_code,
+    supported_source_version,
+    verified_identity_patch,
+)
 from .identity_wire import WireName
 from ..identities import is_person_identifier
 
@@ -42,6 +51,7 @@ class WXCLIAdapter:
         token = os.getenv(config.token_env) if config.token_env else None
         if config.token_env and not token:
             raise SourceError("source_token_not_configured")
+        self._timeout_seconds = float(config.timeout_seconds)
         self._client = httpx.AsyncClient(base_url=config.base_url, trust_env=False, follow_redirects=False,
                                          timeout=config.timeout_seconds, transport=transport,
                                          headers={"Authorization": f"Bearer {token}"} if token else {})
@@ -354,6 +364,115 @@ class WXCLIAdapter:
                           records=records, next_cursor=next_cursor, complete=not gaps and not page.paging.has_more,
                           gaps=sorted(set(gaps)), issues=issues)
 
-    async def fetch_attachment(self, attachment_id):
-        return AttachmentFetch(attachment_id=attachment_id, state="unavailable", content=None, mime=None,
-                               reason="media_fetch_not_implemented_in_m1")
+    @staticmethod
+    def _classify_media_error(status_code: int, raw_body: bytes) -> tuple[Literal["missing", "failed", "unavailable"], str]:
+        err_text = ""
+        if raw_body:
+            try:
+                parsed_json = json.loads(raw_body.decode("utf-8", errors="ignore"))
+                if isinstance(parsed_json, dict) and isinstance(parsed_json.get("error"), str):
+                    err_text = parsed_json["error"].lower()
+            except ValueError:
+                err_text = ""
+        if status_code == 401:
+            return "unavailable", "source_authentication_failed"
+        if status_code == 404:
+            if "metadata missing" in err_text:
+                return "missing", "media_metadata_missing"
+            if "message not found" in err_text:
+                return "missing", "media_message_not_found"
+            return "missing", "media_not_cached_in_wechat"
+        if status_code == 415:
+            if "wxgf" in err_text and ("ffmpeg" in err_text or "hevc" in err_text):
+                return "failed", "media_wxgf_ffmpeg_required"
+            if "voice" in err_text and "ffmpeg" in err_text:
+                return "failed", "media_voice_ffmpeg_required"
+            if "wxgf" in err_text:
+                return "failed", "media_wxgf_corrupted"
+            if "not supported" in err_text:
+                return "failed", "media_type_unsupported"
+            return "failed", "media_unsupported_format"
+        if status_code == 502:
+            if "wxgf" in err_text:
+                return "failed", "media_wxgf_transcode_failed"
+            if "voice" in err_text:
+                return "failed", "media_voice_transcode_failed"
+            return "failed", "media_transcode_failed"
+        if status_code >= 500:
+            if "decrypt_dat" in err_text and ("v2" in err_text or "aes" in err_text):
+                return "failed", "media_v2_key_unavailable"
+            if "decrypt_dat" in err_text:
+                return "failed", "media_decrypt_failed"
+            return "failed", f"source_media_http_{status_code}"
+        return "failed", f"source_media_http_{status_code}"
+
+    async def fetch_attachment(
+        self,
+        attachment_id: str,
+        *,
+        media_format: Literal["ogg", "mp3"] | None = None,
+    ) -> AttachmentFetch:
+        parsed = parse_wx_cli_media_attachment_id(attachment_id)
+        if parsed is None:
+            return AttachmentFetch(
+                attachment_id=attachment_id,
+                state="unavailable",
+                content=None,
+                mime=None,
+                reason="invalid_media_attachment_id",
+            )
+        talker, server_id = parsed
+        try:
+            await self._health(allow_refresh=True)
+        except SourceError as exc:
+            return AttachmentFetch(
+                attachment_id=attachment_id,
+                state="unavailable",
+                content=None,
+                mime=None,
+                reason=str(exc),
+            )
+        params: dict[str, str] = {"server_id": str(server_id), "talker": talker}
+        if media_format in {"ogg", "mp3"}:
+            params["format"] = media_format
+        media_timeout = httpx.Timeout(
+            max(self._timeout_seconds, 20.0),
+            connect=min(max(self._timeout_seconds, 0.5), 2.5),
+        )
+        try:
+            response = await self._client.get("/api/v1/media", params=params, timeout=media_timeout)
+        except httpx.TimeoutException:
+            return AttachmentFetch(
+                attachment_id=attachment_id,
+                state="failed",
+                content=None,
+                mime=None,
+                reason="source_timeout",
+            )
+        except httpx.RequestError:
+            return AttachmentFetch(
+                attachment_id=attachment_id,
+                state="unavailable",
+                content=None,
+                mime=None,
+                reason="source_unreachable",
+            )
+        if response.status_code != 200:
+            err_state, err_reason = self._classify_media_error(response.status_code, response.content)
+            return AttachmentFetch(
+                attachment_id=attachment_id,
+                state=err_state,
+                content=None,
+                mime=None,
+                reason=err_reason,
+            )
+        raw_mime = (response.headers.get("content-type") or "application/octet-stream").split(";", 1)[0].strip()
+        quality = (response.headers.get("x-wechat-media-quality") or "").strip().lower()
+        state: Literal["original", "thumbnail"] = "thumbnail" if quality == "thumbnail" else "original"
+        return AttachmentFetch(
+            attachment_id=attachment_id,
+            state=state,
+            content=response.content,
+            mime=raw_mime or "application/octet-stream",
+            reason=None,
+        )

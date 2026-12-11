@@ -130,7 +130,7 @@ async def test_bad_sender_keeps_raw_issue_and_blocks_cursor(db):
     row = db.execute("SELECT code,raw_json FROM source_issues").fetchone()
     assert row["code"] == "message_sender_missing"
     assert "private-unattributed-text" in row["raw_json"]
-    assert db.execute("SELECT cursor FROM sync_cursors").fetchone()[0] is None
+    assert db.execute("SELECT cursor FROM sync_cursors").fetchone()[0] == page.next_cursor
     assert db.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
 
 

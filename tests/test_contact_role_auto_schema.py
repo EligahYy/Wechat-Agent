@@ -5,7 +5,7 @@ from wechat_agent.storage.db import SCHEMA_VERSION, migrate, open_db
 
 
 def test_schema_29_adds_role_metadata_and_backfills_existing_roles(tmp_path):
-    assert SCHEMA_VERSION == 29
+    assert SCHEMA_VERSION >= 29
     conn = open_db(tmp_path / "app.db")
     migrate(conn)
 

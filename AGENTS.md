@@ -1,15 +1,15 @@
 # 本项目开发约定
 
-## 产品依据（欧区半托CRM）
+## 产品依据（EU Desk）
 
 以 `docs/README.md` 指向的当前文档为准，用户后续明确调整优先。
 
-- **当前产品核心**：围绕跨境电商欧区半托管头程备货的**6 阶段转化模型（5 活跃阶段 + 静默暂缓）、可折叠按时排期跟进日程、待办闭环、EU-FH 备货档案与统一联系人身份治理**，追求“单机轻量、信息克制、每天用得上”。
+- **当前产品核心**：围绕跨境电商欧区半托管头程备货的**6 阶段转化模型（5 活跃阶段 + 静默暂缓）、可折叠按时排期跟进日程、待办闭环、同公司多联系人主从协同、EU-FH 备货档案、富媒体原文溯源与隐私硬隔离治理**，追求“单机轻量、信息克制、每天用得上”。
 - **架构边界**：
-  - 核心业务能力统一在 `src/wechat_agent/v2/`（`context_loader.py`、`summarizer.py`、`auto_pipeline.py`、`auto_patrol.py`、`shipment_scanner.py`、`follow_up_rules.py`、`direct_comm.py`）与 `src/wechat_agent/api/v2_workspace.py` 演进，采用“1 商家 = 1 行 `merchant_cards` + 结构化 `merchant_todos` / `merchant_demand_entries` / `follow_up_logs` + 1 次增量 LLM 调用”的轻量架构（**Schema 34**）。
+  - 核心业务能力统一在 `src/wechat_agent/v2/`（`company_links.py`、`privacy_purge.py`、`context_loader.py`、`summarizer.py`、`auto_pipeline.py`、`auto_patrol.py`、`shipment_scanner.py`、`follow_up_rules.py`、`direct_comm.py`）与 `src/wechat_agent/api/v2_workspace.py` 演进，采用“1 商家 = 1 行 `merchant_cards` + 结构化 `merchant_todos` / `merchant_demand_entries` / `follow_up_logs` + 1 次增量 LLM 调用”的轻量架构（**Schema 37**）。
   - 数据库枚举值（`待破冰 / 需求沟通 / 询价中 / 方案对接 / 备货中 / 暂缓`）保持向后兼容，前端通过 `STAGE_LABELS` / `formatStageLabel` 统一展示为 `新建联 / 聊需求 / 已报价 / 待下单 / 已下单 / 已暂缓`。
-  - `source/`（微信拉取与导入）、`model/`（配置与 Keychain 凭证）、`messages/`（原文查阅与跨群定位）、`contacts/`（联系人范围与身份锁）为稳定底座，继续复用。
-  - 旧版 v1 的 `analysis/`、`profiles/`、`context/`、`discovery/`、话术模块与前端旧档案组件已彻底清理，不再引入重型快照或复杂多轮 Agent 状态机。
+  - `source/`（只读 `wx-cli` 消息与 `/api/v1/media` 富媒体流拉取、本机微信版本探测与历史导入）、`model/`（配置与 Keychain 凭证）、`messages/`（原文查阅与跨群定位）、`attachments/`（本地缓存安全读取）、`contacts/`（联系人范围与身份锁）为稳定底座，继续复用。
+  - 旧版 v1 的 `analysis/`、`profiles/`、`context/`、`discovery/`、话术模块与前端无引用旧组件已彻底清理，不再引入重型快照或复杂多轮 Agent 状态机。
 
 ## Superpowers
 
@@ -18,7 +18,7 @@
 每次开始本项目工作，先读取 `.agents/skills/superpowers-using-superpowers/SKILL.md`，再按任务读取适用技能。若文件缺失，先执行 `bash scripts/install-superpowers.sh`；网络不通时说明实际缺失，不假装技能已加载。
 
 - 审查批注用 `receiving-code-review`，故障排查用 `systematic-debugging`，开发使用 `test-driven-development`，结束前使用 `verification-before-completion`。
-- 用户明确要求的范围和权限优先于技能默认动作。后续开发和文档更新统一在 `main` 完成。
+- 用户明确要求的范围和权限优先于技能默认动作。本地稳定版统一收口在 `main`，待推送稳定版本后切新分支推进多用户 `server` 版。
 
 ## 云端开发与本地验证
 

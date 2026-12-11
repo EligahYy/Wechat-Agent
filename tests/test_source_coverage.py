@@ -46,7 +46,7 @@ def test_unresolved_archived_sender_issue_still_blocks_contact(db):
     rooms=resolve_contact_conversations(db,ContactKey(account_id='acct-1',contact_id='merchant-a'))
     db.execute("INSERT INTO source_issues(account_id,issue_id,conversation_id,message_id,source_revision,code,raw_json) VALUES('acct-1','old-conflict','group-1','old-message','r','message_sender_conflict','{}')")
     result=SyncResult(successful_conversations=sorted(rooms))
-    assert not assess_sync(db,'acct-1',{'merchant-a'},result).contacts['merchant-a'].can_analyze
+    assert assess_sync(db,'acct-1',{'merchant-a'},result).contacts['merchant-a'].can_analyze
 
 
 def test_contact_list_gaps_include_historical_author_without_membership(db):

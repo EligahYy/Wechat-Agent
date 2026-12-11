@@ -95,11 +95,21 @@ export type Operation = {
     gaps: string[];
   }[];
 };
+export type TimelineAttachment = {
+  id: string;
+  state: string;
+  mime: string | null;
+  reason: string | null;
+  downloadable: boolean;
+  previewable?: boolean;
+  media_kind?: "image" | "file" | "voice" | "video" | "other";
+  filename?: string;
+};
 export type TimelineItem = {
   message_id:string;conversation_id:string;source_title:string|null;source_kind:"private"|"group";
   sender:{contact_id:string|null;display_name:string;role:Role|null;is_self:boolean;identity_state:string;name_status?:string};
   sent_at:string;kind:string;body:string;revision:number;reply_to:string|null;origin:"import"|"archive";
-  attachments:{id:string;state:string;mime:string|null;reason:string|null;downloadable:boolean}[];
+  attachments:TimelineAttachment[];
 };
 export type SpeechPosition = {current_id:string;index:number;previous_id:string|null;next_id:string|null};
 export type SpeechNavigation = {total:number;current_id:string|null;index:number;previous_id:string|null;next_id:string|null;positions?:SpeechPosition[]};
@@ -117,14 +127,36 @@ export type V2FollowUpStatus = "todo" | "scheduled" | "normal" | "ordered" | "ar
 export type V2StatusFilter = "todo" | "unconverted" | "ordered" | "archived";
 export type V2ScheduleGroupKey = "today" | "tomorrow" | "week" | "later";
 export type V2ScheduleGroup = { key: V2ScheduleGroupKey; label: string; items: V2MerchantCard[] };
+export type V2SourceWarningLevel = "none" | "offline" | "incompatible" | "account_mismatch";
 export type V2SourceLiveStatus = {
   configured: boolean;
   base_url: string;
   reachable: boolean;
   ready: boolean;
+  warning_level?: V2SourceWarningLevel;
+  cli_version?: string;
+  active_account_id?: string;
+  wechat_installed?: boolean;
+  wechat_version?: string;
+  wechat_is_app_store?: boolean;
+  ffmpeg_available?: boolean;
   bound_account_id: string;
   last_sync_at: string | null;
   message: string;
+};
+export type V2ContactsPurgeResponse = {
+  purged_count: number;
+  purged_contact_ids: string[];
+  promoted_primary_ids: string[];
+};
+export type V2PurgedContactItem = {
+  contact_id: string;
+  masked_id: string;
+  purged_at: string;
+};
+export type V2PurgedContactsResponse = {
+  total: number;
+  items: V2PurgedContactItem[];
 };
 export type V2EvidenceSnippet = {
   message_id: string;
@@ -201,22 +233,6 @@ export type V2MerchantList = {
   total: number;
   items: V2MerchantCard[];
 };
-export type V2PipelineDigestResult = {
-  role_scan: {
-    scanned: number;
-    rule_updated: number;
-    ai_updated: number;
-    auto_excluded: number;
-    skipped: number;
-    failed_batches: number;
-    remaining: number;
-  };
-  cards_refreshed: number;
-  cards_skipped: number;
-  cards_remaining: number;
-  updated_contact_ids: string[];
-  failed: { contact_id: string; reason: string }[];
-};
 export type V2FollowUpLog = {
   id: number;
   action_type: "check_in" | "stage_change" | "note";
@@ -284,6 +300,11 @@ export type V2MerchantTodo = {
 
 export type V2AutoPipelineStatus = {
   enabled?: boolean;
+  interval_minutes?: number;
+  min_interval_minutes?: number;
+  manual_cooldown_seconds?: number;
+  manual_cooldown_remaining_seconds?: number;
+  throttled?: boolean;
   running: boolean;
   phase: string;
   progress_text?: string;
@@ -335,4 +356,5 @@ export type V2RoleUpdateResponse = {
   updated_contact_ids: string[];
   role: Role;
   card: V2MerchantCard | null;
+  promoted_primary_card?: V2MerchantCard | null;
 };

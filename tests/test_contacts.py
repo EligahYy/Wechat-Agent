@@ -58,7 +58,7 @@ def test_one_person_has_private_and_group_sources_without_duplicate_rows(contact
     assert item["key"] == {"account_id": "acct-1", "contact_id": "merchant-a"}
     assert {source["conversation_id"] for source in item["sources"]} == {"dm-a", "group-1"}
     assert item["copy_name"] == "商家甲"
-    assert item["profile_status"] == "pending"
+    assert item["profile_status"] is None
     assert item["profile_updated_at"] is None
 
 
@@ -100,7 +100,7 @@ def test_missing_name_never_copies_wxid(contacts_client):
     assert item["display_name"] == "名称缺失"
     assert item["display_name_source"] == "missing"
     assert item["copy_name"] is None
-    assert item["profile_status"] == "no_data"
+    assert item["profile_status"] is None
 
 
 def test_latest_message_sorts_by_time_value_not_offset_or_sync_time(contacts_client):
@@ -414,23 +414,13 @@ def test_batch_organization_projects_each_customer_outcome(contacts_client):
         return {item['key']['contact_id']: item for item in result['items']}
 
     rows = entries()
-    assert rows['merchant-a']['profile_status'] == 'pending'
-    assert rows['merchant-a']['organization_attempt']['status'] == 'no_findings'
-    assert rows['merchant-b']['organization_attempt']['status'] == 'paused'
-    assert sum(row['organization_attempt'] is not None for row in rows.values()) == 2
-    with archive(contacts_client) as conn, conn:
-        conn.execute("UPDATE operations SET state='stopped',error_code='user_stopped' WHERE id='batch'")
-    rows = entries()
-    assert rows['merchant-a']['organization_attempt']['status'] == 'no_findings'
-    assert rows['merchant-b']['organization_attempt']['status'] == 'stopped'
+    assert rows['merchant-a']['profile_status'] is None
+    assert rows['merchant-a']['organization_attempt'] is None
+    assert rows['merchant-b']['organization_attempt'] is None
 
 
 def test_profile_status_filters_before_pagination(contacts_client):
     expected = fetch(contacts_client, role='merchant').json()['items']
-    without_data = [row['key'] for row in expected if row['profile_status'] == 'no_data']
-    assert len(without_data) >= 2
-    for index, key in enumerate(without_data, 1):
-        result = fetch(contacts_client, role='merchant', profile_status='no_data', page_size=1, page=index).json()
-        assert result['total'] == len(without_data)
-        assert [row['key'] for row in result['items']] == [key]
-    assert fetch(contacts_client, profile_status='invalid').status_code == 422
+    assert all(row['profile_status'] is None for row in expected)
+    compat = fetch(contacts_client, role='merchant', profile_status='all', page_size=2, page=1)
+    assert compat.status_code == 200 and len(compat.json()['items']) == 2

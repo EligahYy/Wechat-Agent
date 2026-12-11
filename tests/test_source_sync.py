@@ -167,7 +167,7 @@ async def test_same_conversation_syncs_serialize_across_connections(tmp_path):
     from tests.fakes.source import FakeSource
     from wechat_agent.operations.contracts import OperationScope
     from wechat_agent.source.sync import sync_scope
-    from wechat_agent.storage.db import open_db, migrate
+    from wechat_agent.storage.db import SCHEMA_VERSION, open_db, migrate
     source = FakeSource()
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -249,7 +249,7 @@ async def test_stop_during_fetch_does_not_commit_page_or_advance_cursor(db):
 
 def test_version_one_database_upgrades_without_losing_originals(tmp_path):
     from importlib.resources import files
-    from wechat_agent.storage.db import open_db, migrate
+    from wechat_agent.storage.db import SCHEMA_VERSION, open_db, migrate
     with closing(open_db(tmp_path / "old.sqlite")) as conn:
         conn.executescript(files("wechat_agent.storage").joinpath("migrations/001_archive.sql").read_text())
         with conn:
@@ -257,7 +257,7 @@ def test_version_one_database_upgrades_without_losing_originals(tmp_path):
             conn.execute("INSERT INTO schema_version VALUES (1,1)")
             conn.execute("INSERT INTO accounts(account_id) VALUES ('original-account')")
         migrate(conn)
-        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == 24
+        assert conn.execute("SELECT version FROM schema_version").fetchone()[0] == SCHEMA_VERSION
         assert conn.execute("SELECT account_id FROM accounts").fetchone()[0] == "original-account"
         assert conn.execute("SELECT COUNT(*) FROM source_issues").fetchone()[0] == 0
 
@@ -297,18 +297,18 @@ async def test_missing_message_id_restarts_only_affected_cursor_and_keeps_readin
     source.pages = {'dm-a': [first, broken, later], 'group-1': [saved_group]}
     scope = OperationScope(account_id=source.account_id)
 
-    failed = await sync_scope(db, source, scope, None)
-    assert failed.failed_conversations == ['dm-a']
+    completed_with_gap = await sync_scope(db, source, scope, None)
+    assert completed_with_gap.failed_conversations == []
     assert ('dm-a', 'page:2', 200) in source.calls
-    assert tuple(db.execute("SELECT cursor,complete FROM sync_cursors WHERE conversation_id='dm-a'").fetchone()) == ('page:1', 0)
+    assert tuple(db.execute("SELECT cursor,complete FROM sync_cursors WHERE conversation_id='dm-a'").fetchone()) == (None, 1)
     assert db.execute("SELECT COUNT(*) FROM messages WHERE message_id='dm-a:later'").fetchone()[0] == 1
-    assert failed.successful_conversations == ['group-1']
-    assert not assess_sync(db, source.account_id, {'merchant-a'}, failed).global_blocked
+    assert completed_with_gap.successful_conversations == ['dm-a', 'group-1']
+    assert not assess_sync(db, source.account_id, {'merchant-a'}, completed_with_gap).global_blocked
 
     source.calls.clear()
     retry = await sync_scope(db, source, scope, None)
     assert source.calls[0][:2] == ('dm-a', None)
-    assert retry.failed_conversations == ['dm-a']
-    assert retry.successful_conversations == ['group-1']
+    assert retry.failed_conversations == []
+    assert retry.successful_conversations == ['dm-a', 'group-1']
     assert db.execute("SELECT COUNT(*) FROM messages WHERE message_id='dm-a:stable'").fetchone()[0] == 1
     assert db.execute("SELECT COUNT(*) FROM source_issues WHERE resolved=0").fetchone()[0] > 0

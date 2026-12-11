@@ -91,6 +91,7 @@ def collect_direct_communications(
     for r in conn.execute(
         """
         SELECT contact_id, is_self, identity_state, COALESCE(role, 'unknown') AS role,
+               COALESCE(trim(custom_remark), '') AS custom_remark,
                COALESCE(trim(remark), '') AS remark,
                COALESCE(trim(nickname), '') AS nickname
         FROM contacts
@@ -99,9 +100,10 @@ def collect_direct_communications(
         (account_id,),
     ):
         cid = r["contact_id"]
+        custom_rem = r["custom_remark"]
         rem = r["remark"]
         nick = r["nickname"]
-        disp = rem or nick or cid
+        disp = custom_rem or rem or nick or cid
         display_by_cid[cid] = disp
         role_by_cid[cid] = r["role"]
         if r["is_self"]:

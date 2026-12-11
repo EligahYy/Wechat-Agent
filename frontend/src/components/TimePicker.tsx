@@ -6,7 +6,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Clock3 } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { FormField } from "./FormField";
 const pad = (value: number) => String(value).padStart(2, "0");
 export function TimePicker({
@@ -27,6 +27,7 @@ export function TimePicker({
     trigger = useRef<HTMLButtonElement>(null),
     panel = useRef<HTMLDivElement>(null);
   const committing = useRef(false);
+  const reduceMotion = Boolean(useReducedMotion() || document.documentElement.dataset.reduceMotion === "true");
   const clockPointer = useRef(false);
   useEffect(() => {
     setText(value);
@@ -171,10 +172,10 @@ export function TimePicker({
             role="dialog"
             aria-label="选择开始时间"
             className={`time-popover glass ${above ? "popover-above" : ""}`}
-            initial={{ opacity: 0, y: above ? 6 : -6, scale: 0.98 }}
+            initial={reduceMotion ? false : { opacity: 0, y: above ? 6 : -6, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: above ? 6 : -6, scale: 0.98 }}
-            transition={{ duration: 0.18 }}
+            exit={reduceMotion ? undefined : { opacity: 0, y: above ? 6 : -6, scale: 0.98 }}
+            transition={{ duration: reduceMotion ? 0 : 0.18 }}
             onKeyDown={(event) => {
               if (event.key === "Escape") {
                 event.preventDefault();

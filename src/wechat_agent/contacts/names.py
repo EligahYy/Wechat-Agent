@@ -57,6 +57,16 @@ def resolve_name(row, evidence):
                 origin, scope, status = item['origin'], item['conversation_id'], 'last_known'
                 if item['state'] == 'unreadable':
                     reason = 'name_read_failed'
+    custom_name = (
+        usable_name(row['custom_remark'], row['contact_id'])
+        if 'custom_remark' in row.keys()
+        else None
+    )
+    if custom_name:
+        return {'display_name': custom_name, 'display_name_source': 'custom_remark',
+                'copy_name': copy_name, 'name_status': 'current', 'name_scope': None,
+                'name_conflict': False, 'name_reason': None,
+                'metadata_current': current, 'metadata_seen_at': row['metadata_seen_at']}
     if not name:
         status = 'missing'
         reason = 'source_name_empty' if current and row['remark_state'] == row['nickname_state'] == 'empty' else reason

@@ -61,7 +61,7 @@ async def test_unreadable_names_report_partial_refresh_and_keep_old_name(db):
     intent(db)
     source = MetadataSource(); source.unreadable = True
     result = await run_next(db,Services(source=source))
-    assert result.state == 'failed'
+    assert result.state == 'succeeded'
     assert 'source_name_read_failed' in result.items[0].gaps
     item = list_contacts(db,'acct-1',q='商家甲')['items'][0]
     assert item['display_name'] == '商家甲'

@@ -1,7 +1,6 @@
 import type {
   V2AutoPipelineStatus,
   V2Channel,
-  V2DemandCategory,
   V2DemandEntry,
   V2DemandFilter,
   V2DemandOrderStatus,
@@ -29,9 +28,6 @@ export const PIPELINE_STAGES: V2Stage[] = [
   ...ORDERED_STAGES,
 ];
 
-export const ARCHIVED_STAGES: V2Stage[] = ["暂缓"];
-export const ALL_STAGES: V2Stage[] = [...PIPELINE_STAGES, ...ARCHIVED_STAGES];
-
 export const STAGE_LABELS: Record<V2Stage, string> = {
   待破冰: "新建联",
   需求沟通: "聊需求",
@@ -53,9 +49,6 @@ export function nextPipelineStage(stage: V2Stage): V2Stage | null {
 }
 
 export type ContactDraft = {
-  nextDate: string;
-  nextAction: string;
-  logNote: string;
   manualNote: string;
   dirty: boolean;
 };
@@ -329,7 +322,8 @@ function matchesFilter(
       memberText.includes(needle) ||
       (card.goods_summary || "").toLowerCase().includes(needle) ||
       (card.blocker || "").toLowerCase().includes(needle) ||
-      (card.next_action || "").toLowerCase().includes(needle)
+      (card.next_action || "").toLowerCase().includes(needle) ||
+      (card.tracking_numbers || "").toLowerCase().includes(needle)
     );
   }
   return true;
@@ -512,16 +506,17 @@ export function evaluateAutoPipelineTransition(
   badgeText: string;
 } {
   const enabled = status.enabled ?? true;
-  const running = Boolean(status.running) && enabled;
+  const running = Boolean(status.running);
+  const intervalMinutes = status.interval_minutes ?? 60;
   const nextSeq = status.completed_seq ?? 0;
   const shouldReload = prevSeq !== null && nextSeq > prevSeq;
   let badgeText = "";
-  if (!enabled) {
-    badgeText = "自动同步已暂停";
-  } else if (running) {
+  if (running) {
     badgeText = (status.progress_text || "").trim() || "自动整理中…";
+  } else if (!enabled) {
+    badgeText = "自动同步已暂停";
   } else {
-    badgeText = "自动同步运行中 · 每60分钟";
+    badgeText = `自动同步运行中 · 每${intervalMinutes}分钟`;
   }
   return { shouldReload, nextSeq, enabled, running, badgeText };
 }
@@ -530,11 +525,6 @@ export const PLATFORM_CHANNELS: Exclude<V2Channel, "">[] = [
   "海运",
   "班列",
   "卡航",
-];
-
-export const DEMAND_CATEGORIES: V2DemandCategory[] = [
-  "发货批次",
-  "备货意向",
 ];
 
 export type DemandDateGroup = {

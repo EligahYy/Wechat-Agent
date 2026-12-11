@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { V2FollowUpLog } from "../../api/types";
 import { FollowUpTimeline } from "./FollowUpTimeline";
 
-describe("FollowUpTimeline manual edit & delete", () => {
+describe("FollowUpTimeline manual edit, delete & top-left time+tag layout", () => {
   const sampleLog: V2FollowUpLog = {
     id: 42,
     action_type: "check_in",
@@ -15,12 +15,12 @@ describe("FollowUpTimeline manual edit & delete", () => {
     created_at: "2026-12-10T03:00:00Z",
   };
 
-  it("supports inline editing of follow-up log note & next date and deleting a log entry", async () => {
+  it("places timestamp and action tag together at the top-left of the card and supports inline edit/delete", async () => {
     const user = userEvent.setup();
     const onUpdateLog = vi.fn().mockResolvedValue(true);
     const onDeleteLog = vi.fn().mockResolvedValue(undefined);
 
-    render(
+    const { container } = render(
       <FollowUpTimeline
         logs={[sampleLog]}
         busy={false}
@@ -28,6 +28,13 @@ describe("FollowUpTimeline manual edit & delete", () => {
         onDeleteLog={onDeleteLog}
       />,
     );
+
+    const metaLeft = container.querySelector(".ag-timeline-meta-left");
+    expect(metaLeft).not.toBeNull();
+    const firstEl = metaLeft?.firstElementChild;
+    const secondEl = firstEl?.nextElementSibling;
+    expect(firstEl?.tagName.toLowerCase()).toBe("time");
+    expect(secondEl?.classList.contains("ag-log-tag")).toBe(true);
 
     await user.click(screen.getByRole("button", { name: "修改跟进记录 #42" }));
     const noteInput = screen.getByLabelText("编辑跟进记录内容");

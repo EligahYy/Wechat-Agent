@@ -41,8 +41,106 @@ export async function request<T>(
     );
   return data as T;
 }
-export const messageFor = (error: unknown) =>
-  error instanceof ApiError
+export type AttachmentFailureDiagnosis = {
+  label: string;
+  hint: string;
+  retryable: boolean;
+};
+
+export function describeAttachmentFailureReason(
+  reason?: string | null,
+): AttachmentFailureDiagnosis | null {
+  switch (reason) {
+    case "media_not_cached_in_wechat":
+    case "media_not_found":
+      return {
+        label: "本机微信未缓存该图",
+        hint: "请在桌面微信点开该条消息加载原图后点击重试",
+        retryable: true,
+      };
+    case "media_wxgf_ffmpeg_required":
+      return {
+        label: "WXGF 高清图需安装 ffmpeg",
+        hint: "终端执行 brew install ffmpeg 并重启 wx-cli 后即可预览",
+        retryable: true,
+      };
+    case "media_voice_ffmpeg_required":
+      return {
+        label: "语音转码需安装 ffmpeg",
+        hint: "终端执行 brew install ffmpeg 并重启 wx-cli 后即可播放",
+        retryable: true,
+      };
+    case "media_metadata_missing":
+      return {
+        label: "微信库缺少该图索引",
+        hint: "该历史消息未包含图片 MD5（或为特殊表情/外链图），请在桌面微信查看",
+        retryable: false,
+      };
+    case "media_message_not_found":
+      return {
+        label: "微信本地库未找到该消息",
+        hint: "该记录可能来自外部导入或已在桌面微信清理",
+        retryable: false,
+      };
+    case "media_v2_key_unavailable":
+    case "media_decrypt_failed":
+      return {
+        label: "微信本地图片解密失败",
+        hint: "请在桌面微信重新点开该图刷新本地缓存后重试",
+        retryable: true,
+      };
+    case "media_wxgf_corrupted":
+    case "media_wxgf_transcode_failed":
+    case "media_voice_transcode_failed":
+    case "media_transcode_failed":
+      return {
+        label: "微信媒体转码失败",
+        hint: "请在桌面微信重新加载该消息后点击重试",
+        retryable: true,
+      };
+    case "source_timeout":
+      return {
+        label: "读取微信媒体超时",
+        hint: "本机微信库繁忙，点击重试即可重新加载",
+        retryable: true,
+      };
+    case "source_account_mismatch":
+      return {
+        label: "登录微信与绑定账号不一致",
+        hint: "请切回绑定的工作微信号后点击重试",
+        retryable: true,
+      };
+    case "source_unreachable":
+    case "source_unavailable":
+    case "source_not_ready":
+    case "source_config_invalid":
+    case "source_token_not_configured":
+    case "source_authentication_failed":
+      return {
+        label: "本机 wx-cli 未连接或未就绪",
+        hint: "请确认本机 wx-cli 服务已启动且桌面微信已登录",
+        retryable: true,
+      };
+    default:
+      return null;
+  }
+}
+
+export const messageFor = (error: unknown) => {
+  if (
+    error instanceof ApiError &&
+    (error.code === "attachment_not_available" || error.code === "attachment_not_found")
+  ) {
+    const rawReason =
+      error.details && typeof (error.details as Record<string, unknown>).reason === "string"
+        ? ((error.details as Record<string, unknown>).reason as string)
+        : null;
+    const diag = describeAttachmentFailureReason(rawReason);
+    if (diag) {
+      return `${diag.label}（${diag.hint}）`;
+    }
+  }
+  return error instanceof ApiError
     ? {
         message_cursor_stale: "原文已更新，请重新加载",
         message_cursor_invalid: "分页信息已失效，请重新加载",
@@ -86,3 +184,5 @@ export const messageFor = (error: unknown) =>
         database_unavailable: "本地数据库不可用",
       }[error.code] || error.serverMessage || "操作未完成，请重试"
     : "连接失败，请确认本地服务已启动";
+
+}

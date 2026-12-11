@@ -14,7 +14,7 @@ import sqlite3
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from ..model.contracts import ModelCallError
 from ..model.credentials import CredentialStore
@@ -25,11 +25,13 @@ from ..storage.db import open_existing_db
 from .company_links import resolve_company_cluster_ids, resolve_primary_contact_id
 from .context_loader import format_transcript, load_merchant_context
 from .follow_up_rules import clear_open_icebreak_todos, clear_open_verify_intent_todos, clear_presales_ai_todos
+from ..contacts.conversations import resolve_contact_conversations
 from .shipment_scanner import (
     backfill_merchant_shipments,
     extract_eu_fh_orders,
     normalize_channel,
     reconcile_single_unverified_intent,
+    resolve_cluster_msg_owner,
 )
 
 logger = logging.getLogger(__name__)
@@ -92,6 +94,20 @@ SUMMARIZE_PROMPT = """你是平台“欧区半托管头程备货”产品助手�
 仅返回合法 JSON 对象，字段名固定为：has_business_update, stage, suggested_role, role_reason, goods_summary, route_quote, blocker, summary, evidence_msg_ids, demand_entries, suggested_todos。"""
 
 
+def _coerce_null_fields(data, list_keys: tuple[str, ...] = (), default_map: dict[str, str] | None = None):
+    if not isinstance(data, dict):
+        return data
+    out = dict(data)
+    defaults = default_map or {}
+    for k, v in list(out.items()):
+        if v is None:
+            if k in list_keys:
+                out[k] = []
+            elif k != "has_business_update":
+                out[k] = defaults.get(k, "")
+    return out
+
+
 class DemandEntryDraft(BaseModel):
     event_date: str = ""
     category: str = "备货意向"
@@ -100,11 +116,21 @@ class DemandEntryDraft(BaseModel):
     summary: str = ""
     evidence_msg_ids: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_nulls(cls, data):
+        return _coerce_null_fields(data, ("evidence_msg_ids",), {"category": "备货意向"})
+
 
 class TodoDraft(BaseModel):
     title: str = ""
     due_date: str = ""
     evidence_msg_id: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_nulls(cls, data):
+        return _coerce_null_fields(data)
 
 
 class CardUpdate(BaseModel):
@@ -119,6 +145,15 @@ class CardUpdate(BaseModel):
     evidence_msg_ids: list[str] = Field(default_factory=list)
     demand_entries: list[DemandEntryDraft] = Field(default_factory=list)
     suggested_todos: list[TodoDraft] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean_nulls(cls, data):
+        return _coerce_null_fields(
+            data,
+            ("evidence_msg_ids", "demand_entries", "suggested_todos"),
+            {"stage": "待破冰", "suggested_role": "merchant"},
+        )
 
 
 def extract_json(raw: str) -> dict:
@@ -301,16 +336,18 @@ def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey, *, force: bool =
         "blocker": existing["blocker"] if existing else "",
         "summary": existing["summary"] if existing else "",
     }
+    _, prep_cluster_ids = resolve_company_cluster_ids(conn, key.account_id, key.contact_id)
+    prep_ph = ",".join("?" for _ in prep_cluster_ids)
     open_todos = [
         r["title"]
         for r in conn.execute(
-            """
+            f"""
             SELECT title FROM merchant_todos
-            WHERE account_id=? AND contact_id=? AND status='open'
+            WHERE account_id=? AND contact_id IN ({prep_ph}) AND status='open'
               AND NOT (source='ai' AND COALESCE(dedupe_key, '') LIKE 'ai|%')
             ORDER BY created_at DESC LIMIT 10
             """,
-            (key.account_id, key.contact_id),
+            [key.account_id, *prep_cluster_ids],
         ).fetchall()
     ]
     user_msg = (
@@ -336,30 +373,31 @@ def _parse_card_update(raw: dict) -> CardUpdate:
         raise ModelCallError("output_invalid", f"模型返回字段格式异常: {exc}") from None
 
 
-def _sweep_active_llm_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> None:
+def _sweep_active_llm_todos(conn: sqlite3.Connection, account_id: str, cluster_ids: list[str]) -> None:
     """清理上一轮模型生成的未完成待办（保留人工 manual、已完成/已忽略历史及巡检 verify_intent:/provider_timeout:/icebreak:）。"""
+    ph = ",".join("?" for _ in cluster_ids)
     conn.execute(
-        """
+        f"""
         DELETE FROM merchant_todos
         WHERE account_id = ?
-          AND contact_id = ?
+          AND contact_id IN ({ph})
           AND status IN ('open', 'suggested')
           AND source = 'ai'
           AND COALESCE(dedupe_key, '') LIKE 'ai|%'
         """,
-        (account_id, contact_id),
+        [account_id, *cluster_ids],
     )
-
-
-_sweep_unconfirmed_ai_todos = _sweep_active_llm_todos
 
 
 def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: dict) -> dict:
     ctx, _stale_existing, old_view, _user_msg = prepared
     parsed = _parse_card_update(raw)
 
+    primary_id, cluster_ids = resolve_company_cluster_ids(conn, key.account_id, key.contact_id)
+    key = ContactKey(account_id=key.account_id, contact_id=primary_id)
+
     # 先在可写连接上跑确定性 EU-FH 扫描（锁定首次日期 + 唯一未下单意向核销）
-    backfill_merchant_shipments(conn, key.account_id, key.contact_id)
+    backfill_merchant_shipments(conn, key.account_id, key.contact_id, commit=False)
 
     existing = conn.execute(
         "SELECT * FROM merchant_cards WHERE account_id=? AND contact_id=?",
@@ -403,7 +441,8 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
 
     # 暂缓默认静默（含兼容历史「无效」）：不自动唤醒、不生成新建议待办（新 EU-FH 单已由前置扫描唤醒为「备货中」）
     if prev_stage in {"暂缓", "无效"}:
-        clear_presales_ai_todos(conn, key.account_id, key.contact_id)
+        for cid in cluster_ids:
+            clear_presales_ai_todos(conn, key.account_id, cid)
         conn.execute(
             """
             UPDATE merchant_cards
@@ -438,13 +477,16 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
 
     if not parsed.has_business_update:
         if final_stage in {"备货中", "暂缓", "无效"}:
-            clear_presales_ai_todos(conn, key.account_id, key.contact_id)
+            for cid in cluster_ids:
+                clear_presales_ai_todos(conn, key.account_id, cid)
         else:
-            _sweep_active_llm_todos(conn, key.account_id, key.contact_id)
+            _sweep_active_llm_todos(conn, key.account_id, cluster_ids)
             if final_stage != "待破冰":
-                clear_open_icebreak_todos(conn, key.account_id, key.contact_id)
+                for cid in cluster_ids:
+                    clear_open_icebreak_todos(conn, key.account_id, cid)
             if final_stage not in {"询价中", "方案对接"}:
-                clear_open_verify_intent_todos(conn, key.account_id, key.contact_id)
+                for cid in cluster_ids:
+                    clear_open_verify_intent_todos(conn, key.account_id, cid)
         if existing:
             conn.execute(
                 """
@@ -539,6 +581,26 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         except ValueError:
             return None
 
+    rooms_by_member = (
+        {
+            mid: resolve_contact_conversations(conn, ContactKey(account_id=key.account_id, contact_id=mid))
+            for mid in cluster_ids
+        }
+        if len(cluster_ids) > 1
+        else {}
+    )
+
+    def _owner_for_evidence(ev_ids: list[str]) -> str:
+        if len(cluster_ids) <= 1 or not ev_ids:
+            return key.contact_id
+        msg_row = conn.execute(
+            "SELECT conversation_id, sender_id FROM messages WHERE account_id = ? AND message_id = ?",
+            (key.account_id, ev_ids[0]),
+        ).fetchone()
+        if not msg_row:
+            return key.contact_id
+        return resolve_cluster_msg_owner(msg_row, key.contact_id, cluster_ids, rooms_by_member)
+
     for entry in parsed.demand_entries[:5]:
         entry_summary = entry.summary.strip()
         if not entry_summary:
@@ -548,14 +610,20 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         found_orders = extract_eu_fh_orders(entry.order_no or "") or extract_eu_fh_orders(entry_summary)
         order_no = found_orders[0] if found_orders else ""
         channel = normalize_channel(entry.channel or entry_summary)
+        entry_owner_cid = _owner_for_evidence(ev_list)
 
         if order_no:
             cat = "发货批次"
             order_status = "ordered"
             dedupe_key = f"order:{order_no}"
             existing_batch = conn.execute(
-                "SELECT entry_id, source FROM merchant_demand_entries WHERE account_id=? AND contact_id=? AND order_no=?",
-                (key.account_id, key.contact_id, order_no),
+                f"""
+                SELECT entry_id, source
+                FROM merchant_demand_entries
+                WHERE account_id = ? AND contact_id IN ({c_ph}) AND order_no = ?
+                LIMIT 1
+                """,
+                [key.account_id, *cluster_ids, order_no],
             ).fetchone()
             if existing_batch:
                 if existing_batch["source"] == "ai":
@@ -580,7 +648,7 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
                     (
                         f"de-{uuid.uuid4().hex[:12]}",
                         key.account_id,
-                        key.contact_id,
+                        entry_owner_cid,
                         ev_day,
                         cat,
                         entry_summary[:300],
@@ -600,49 +668,62 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
             order_status = "unverified_intent"
             sig_part = ev_list[0] if ev_list else hashlib.sha1(entry_summary.encode("utf-8")).hexdigest()[:12]
             dedupe_key = f"{ev_day}|备货意向|{sig_part}"
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO merchant_demand_entries (
-                    entry_id, account_id, contact_id, event_date, category,
-                    summary, evidence_msg_ids, source, dedupe_key,
-                    order_no, channel, order_status, resolution_note, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ai', ?, '', ?, ?, '', ?)
+            existing_intent = conn.execute(
+                f"""
+                SELECT 1
+                FROM merchant_demand_entries
+                WHERE account_id = ? AND contact_id IN ({c_ph}) AND dedupe_key = ?
+                LIMIT 1
                 """,
-                (
-                    f"de-{uuid.uuid4().hex[:12]}",
-                    key.account_id,
-                    key.contact_id,
-                    ev_day,
-                    cat,
-                    entry_summary[:300],
-                    json.dumps(ev_list, ensure_ascii=False),
-                    dedupe_key,
-                    channel,
-                    order_status,
-                    now,
-                ),
-            )
+                [key.account_id, *cluster_ids, dedupe_key],
+            ).fetchone()
+            if not existing_intent:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO merchant_demand_entries (
+                        entry_id, account_id, contact_id, event_date, category,
+                        summary, evidence_msg_ids, source, dedupe_key,
+                        order_no, channel, order_status, resolution_note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ai', ?, '', ?, ?, '', ?)
+                    """,
+                    (
+                        f"de-{uuid.uuid4().hex[:12]}",
+                        key.account_id,
+                        entry_owner_cid,
+                        ev_day,
+                        cat,
+                        entry_summary[:300],
+                        json.dumps(ev_list, ensure_ascii=False),
+                        dedupe_key,
+                        channel,
+                        order_status,
+                        now,
+                    ),
+                )
 
-    # 动态收敛：先记录所有已被用户忽略（dismissed）的消息 ID，清理上一轮未确认的 ai|* 建议，再写入最新未闭环建议
+    # 动态收敛：先记录同公司全部成员已被用户忽略/完成/转人工的消息 ID，清理上一轮未确认的 ai|* 建议，再写入最新未闭环建议
     dismissed_msg_ids = {
         r[0]
         for r in conn.execute(
-            """
+            f"""
             SELECT evidence_msg_id FROM merchant_todos
-            WHERE account_id = ? AND contact_id = ? AND evidence_msg_id IS NOT NULL
-              AND (status = 'dismissed' OR (status = 'open' AND source = 'manual'))
+            WHERE account_id = ? AND contact_id IN ({c_ph}) AND evidence_msg_id IS NOT NULL
+              AND (status IN ('dismissed', 'done') OR (status = 'open' AND source = 'manual'))
             """,
-            (key.account_id, key.contact_id),
+            [key.account_id, *cluster_ids],
         ).fetchall()
     }
-    _sweep_active_llm_todos(conn, key.account_id, key.contact_id)
+    _sweep_active_llm_todos(conn, key.account_id, cluster_ids)
     if final_stage != "待破冰":
-        clear_open_icebreak_todos(conn, key.account_id, key.contact_id)
+        for cid in cluster_ids:
+            clear_open_icebreak_todos(conn, key.account_id, cid)
     if final_stage not in {"询价中", "方案对接"}:
-        clear_open_verify_intent_todos(conn, key.account_id, key.contact_id)
+        for cid in cluster_ids:
+            clear_open_verify_intent_todos(conn, key.account_id, cid)
 
     if final_stage in {"备货中", "暂缓", "无效"}:
-        clear_presales_ai_todos(conn, key.account_id, key.contact_id)
+        for cid in cluster_ids:
+            clear_presales_ai_todos(conn, key.account_id, cid)
     else:
         for todo in parsed.suggested_todos[:1]:
             todo_title = todo.title.strip()

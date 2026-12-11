@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 import json
 import os
+import shutil
 from pathlib import Path
 import httpx
 import uuid
@@ -24,15 +25,39 @@ from ..model.contracts import ModelCallError
 from ..model.credentials import CredentialStore
 from ..source.contracts import ContactKey
 from ..source.probe import SourceConfig
+from ..source.wechat_app import DEFAULT_WECHAT_APP_PATH, detect_macos_wechat_app
+from ..source.wx_cli import Health as WxCliHealth, verified_identity_patch
+from ..contacts.conversations import resolve_contact_conversations
+from ..operations.worker import _source as _acquire_source
+from ..source.adapter import SourceError
+from ..source.coverage import QUARANTINABLE_MESSAGE_GAPS
+from ..source.repository import archive_page, transaction as _repo_tx
+from ..source.sync import _lease as _conversation_sync_lease
+from ..v2.privacy_purge import (
+    CONFIRM_PURGE_PHRASE,
+    list_purged_contacts,
+    load_purged_contact_ids,
+    purge_contacts,
+    restore_purged_contact,
+)
 from ..storage.db import open_existing_db
 from ..time_utils import beijing_today
 from ..v2.auto_patrol import admit_private_contacts, run_preshipment_patrol, seed_new_merchant_icebreaks
-from ..v2.auto_pipeline import find_dirty_merchants
+from ..v2.auto_pipeline import (
+    DEFAULT_AUTO_INTERVAL_MINUTES,
+    MAX_AUTO_INTERVAL_MINUTES,
+    MIN_AUTO_INTERVAL_MINUTES,
+    MIN_MANUAL_SYNC_GAP_SECONDS,
+    find_dirty_merchants,
+)
 from ..v2.company_links import (
+    atomic_transaction,
+    detach_contact_from_company_on_non_merchant,
     find_company_link_candidates,
     link_company_member,
     load_company_link_maps,
     load_company_members_detail,
+    promote_company_primary,
     resolve_company_cluster_ids,
     resolve_primary_contact_id,
     unlink_company_member,
@@ -50,6 +75,7 @@ from ..v2.follow_up_rules import (
     effective_awaiting_reply as _effective_awaiting_reply,
 )
 from ..v2.shipment_scanner import (
+    advance_card_on_new_order,
     backfill_merchant_shipments,
     extract_eu_fh_orders,
     normalize_channel,
@@ -59,14 +85,6 @@ from ..v2.summarizer import STAGES, Stage, refresh_merchant_card_short_conn
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v2", tags=["v2-workspace"])
-
-
-def _fmt_days_or_hours(hours: float | None) -> str:
-    if hours is None:
-        return ""
-    if hours < 24:
-        return f"{max(1, int(hours))}h"
-    return f"{int(hours // 24)}天"
 
 
 def _parse_iso_date(value: str | None) -> date | None:
@@ -95,15 +113,6 @@ def _normalize_follow_up_date(value: str | None) -> str | None:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def _serialize_card_row(row: sqlite3.Row) -> dict:
-    result = dict(row)
-    raw_ev = result.get("evidence_msg_ids")
-    if isinstance(raw_ev, str):
-        result["evidence_msg_ids"] = json.loads(raw_ev)
-    result["stage_locked"] = bool(result.get("stage_locked", 0))
-    return result
 
 
 def _contact_exists(conn: sqlite3.Connection, account_id: str, contact_id: str) -> bool:
@@ -194,12 +203,20 @@ class AutoTickRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
     force: bool = False
+    manual: bool = False
 
 
 class AutoToggleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
     enabled: bool
+
+
+class AutoConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    enabled: bool | None = None
+    interval_minutes: int | None = None
 
 
 class TodoCreate(BaseModel):
@@ -239,6 +256,13 @@ class CompanyLinkCreate(BaseModel):
     account_id: str = Field(min_length=1, max_length=512)
     member_contact_id: str = Field(min_length=1, max_length=512)
     role_label: str = Field(default="", max_length=40)
+
+
+class CompanyPrimaryPromote(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    new_primary_contact_id: str = Field(min_length=1, max_length=512)
+    old_primary_role_label: str = Field(default="", max_length=40)
 
 
 
@@ -336,6 +360,7 @@ def _build_cards_for_contacts(
     batch_count_by_cid: dict[str, int] = {cid: 0 for cid in cids}
     intent_count_by_cid: dict[str, int] = {cid: 0 for cid in cids}
     last_order_by_cid: dict[str, str | None] = {cid: None for cid in cids}
+    orders_by_cid: dict[str, list[str]] = {cid: [] for cid in cids}
     for i in range(0, len(all_query_cids), 400):
         chunk = all_query_cids[i : i + 400]
         ph = ",".join("?" for _ in chunk)
@@ -378,6 +403,19 @@ def _build_cards_for_contacts(
             cur_last = dr["last_order_date"]
             if cur_last and (prev_last is None or cur_last > prev_last):
                 last_order_by_cid[owner_cid] = cur_last
+        for orow in conn.execute(
+            f"""
+            SELECT contact_id, order_no
+            FROM merchant_demand_entries
+            WHERE account_id = ? AND contact_id IN ({ph}) AND order_no IS NOT NULL AND trim(order_no) != ''
+            ORDER BY event_date DESC, created_at DESC
+            """,
+            [account_id, *chunk],
+        ):
+            owner_cid = owner_by_member.get(orow["contact_id"])
+            val = (orow["order_no"] or "").strip()
+            if owner_cid in orders_by_cid and val and val not in orders_by_cid[owner_cid]:
+                orders_by_cid[owner_cid].append(val)
 
     cards: list[dict] = []
     for r in rows:
@@ -479,7 +517,14 @@ def _build_cards_for_contacts(
             "suggested_role": "merchant" if (bool(r["role_locked"]) and r["role"] == "merchant") else (r["suggested_role"] or "merchant"),
             "role_reason": "" if (bool(r["role_locked"]) and r["role"] == "merchant") else (r["role_reason"] or ""),
             "manual_note": r["contact_note"] or r["manual_note"] or "",
-            "tracking_numbers": r["tracking_numbers"] or "",
+            "tracking_numbers": ", ".join(
+                dict.fromkeys(
+                    [
+                        *(tok.strip() for tok in (r["tracking_numbers"] or "").replace("，", ",").split(",") if tok.strip()),
+                        *orders_by_cid.get(cid, []),
+                    ]
+                )
+            ),
             "next_follow_up_at": effective_next_due,
             "next_action": next_todo_title,
             "open_todo_count": len(open_todos),
@@ -621,6 +666,7 @@ def list_v2_merchants(
                 and needle not in (card["goods_summary"] or "").lower()
                 and needle not in (card["blocker"] or "").lower()
                 and needle not in (card["next_action"] or "").lower()
+                and needle not in (card["tracking_numbers"] or "").lower()
             ):
                 continue
 
@@ -645,6 +691,8 @@ def patch_v2_merchant(request: Request, contact_id: str, body: CardPatch):
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         if not _contact_exists(conn, body.account_id, contact_id):
             return JSONResponse(status_code=404, content={"code": "contact_not_found", "message": "联系人不存在"})
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        contact_id = primary_id
         try:
             normalized_date = _normalize_follow_up_date(body.next_follow_up_at) if body.next_follow_up_at is not None else None
         except ValueError as exc:
@@ -721,12 +769,15 @@ def patch_v2_merchant(request: Request, contact_id: str, body: CardPatch):
             )
 
         if stage in {"备货中", "暂缓"}:
-            clear_presales_ai_todos(conn, body.account_id, contact_id)
+            for cid in cluster_ids:
+                clear_presales_ai_todos(conn, body.account_id, cid)
         else:
             if stage != "待破冰":
-                clear_open_icebreak_todos(conn, body.account_id, contact_id)
+                for cid in cluster_ids:
+                    clear_open_icebreak_todos(conn, body.account_id, cid)
             if stage not in {"询价中", "方案对接"}:
-                clear_open_verify_intent_todos(conn, body.account_id, contact_id)
+                for cid in cluster_ids:
+                    clear_open_verify_intent_todos(conn, body.account_id, cid)
 
         if requested_stage is not None and requested_stage != prev_stage:
             conn.execute(
@@ -769,12 +820,60 @@ def list_follow_up_logs(
         return {"items": [dict(r) for r in rows]}
 
 
+def _reconcile_card_schedule_from_logs(
+    conn: sqlite3.Connection,
+    account_id: str,
+    primary_id: str,
+    cluster_ids: list[str],
+    *,
+    previous_log_due: str | None,
+    was_latest_log: bool,
+) -> None:
+    ph = ",".join("?" for _ in cluster_ids)
+    latest_log = conn.execute(
+        f"""
+        SELECT id, next_follow_up_at, created_at
+        FROM follow_up_logs
+        WHERE account_id = ? AND contact_id IN ({ph})
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+        """,
+        [account_id, *cluster_ids],
+    ).fetchone()
+    card_row = conn.execute(
+        "SELECT next_follow_up_at, last_followed_at FROM merchant_cards WHERE account_id = ? AND contact_id = ?",
+        (account_id, primary_id),
+    ).fetchone()
+    if card_row is None:
+        return
+    if was_latest_log or card_row["next_follow_up_at"] == previous_log_due:
+        synced_due = latest_log["next_follow_up_at"] if latest_log else None
+        latest_done_todo = conn.execute(
+            f"""
+            SELECT MAX(completed_at) FROM merchant_todos
+            WHERE account_id = ? AND contact_id IN ({ph}) AND status = 'done'
+            """,
+            [account_id, *cluster_ids],
+        ).fetchone()[0]
+        candidates = [ts for ts in (latest_log["created_at"] if latest_log else None, latest_done_todo) if ts]
+        synced_last_followed = max(candidates) if candidates else None
+        conn.execute(
+            """
+            UPDATE merchant_cards
+            SET next_follow_up_at = ?,
+                last_followed_at = ?
+            WHERE account_id = ? AND contact_id = ?
+            """,
+            (synced_due, synced_last_followed, account_id, primary_id),
+        )
+
+
 @router.patch("/merchants/{contact_id}/logs/{log_id}")
 def update_follow_up_log(request: Request, contact_id: str, log_id: int, body: FollowUpLogPatch):
-    """手动调整跟进记录说明与下次跟进时间。"""
+    """手动调整跟进记录说明与下次跟进时间，并同步主卡下次跟进排期。"""
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
-        _, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
         existing = conn.execute(
             f"SELECT * FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) AND id = ?",
@@ -782,6 +881,12 @@ def update_follow_up_log(request: Request, contact_id: str, log_id: int, body: F
         ).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="跟进记录不存在")
+
+        latest_before = conn.execute(
+            f"SELECT id FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) ORDER BY created_at DESC, id DESC LIMIT 1",
+            [body.account_id, *cluster_ids],
+        ).fetchone()
+        was_latest = bool(latest_before and latest_before["id"] == log_id)
 
         next_note = body.note.strip() if body.note is not None else existing["note"]
         if "next_follow_up_at" in body.model_fields_set:
@@ -796,12 +901,24 @@ def update_follow_up_log(request: Request, contact_id: str, log_id: int, body: F
             "UPDATE follow_up_logs SET note = ?, next_follow_up_at = ? WHERE id = ?",
             (next_note, next_due, log_id),
         )
+        if "next_follow_up_at" in body.model_fields_set:
+            _reconcile_card_schedule_from_logs(
+                conn,
+                body.account_id,
+                primary_id,
+                cluster_ids,
+                previous_log_due=existing["next_follow_up_at"],
+                was_latest_log=was_latest,
+            )
         conn.commit()
         updated = conn.execute(
             "SELECT id, action_type, stage_before, stage_after, note, next_follow_up_at, created_at FROM follow_up_logs WHERE id = ?",
             (log_id,),
         ).fetchone()
-        return {"log": dict(updated)}
+        return {
+            "log": dict(updated),
+            "card": build_merchant_card_response(conn, body.account_id, primary_id),
+        }
 
 
 @router.delete("/merchants/{contact_id}/logs/{log_id}")
@@ -811,17 +928,32 @@ def delete_follow_up_log(
     log_id: int,
     account_id: str = Query(..., min_length=1),
 ):
-    """手动删除单条跟进记录流水。"""
+    """手动删除单条跟进记录流水，并回退/清理主卡排期。"""
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
         primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
-        cur = conn.execute(
-            f"DELETE FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) AND id = ?",
+        existing = conn.execute(
+            f"SELECT id, next_follow_up_at FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) AND id = ?",
             [account_id, *cluster_ids, log_id],
-        )
-        if cur.rowcount == 0:
+        ).fetchone()
+        if not existing:
             raise HTTPException(status_code=404, detail="跟进记录不存在")
+        latest_before = conn.execute(
+            f"SELECT id FROM follow_up_logs WHERE account_id = ? AND contact_id IN ({ph}) ORDER BY created_at DESC, id DESC LIMIT 1",
+            [account_id, *cluster_ids],
+        ).fetchone()
+        was_latest = bool(latest_before and latest_before["id"] == log_id)
+
+        conn.execute("DELETE FROM follow_up_logs WHERE id = ?", (log_id,))
+        _reconcile_card_schedule_from_logs(
+            conn,
+            account_id,
+            primary_id,
+            cluster_ids,
+            previous_log_due=existing["next_follow_up_at"],
+            was_latest_log=was_latest,
+        )
         conn.commit()
         return {
             "deleted": log_id,
@@ -836,6 +968,8 @@ def create_follow_up_log(request: Request, contact_id: str, body: FollowUpLogCre
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         if not _contact_exists(conn, body.account_id, contact_id):
             return JSONResponse(status_code=404, content={"code": "contact_not_found", "message": "联系人不存在"})
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        contact_id = primary_id
         try:
             normalized_date = _normalize_follow_up_date(body.next_follow_up_at) if body.next_follow_up_at is not None else None
         except ValueError as exc:
@@ -879,12 +1013,15 @@ def create_follow_up_log(request: Request, contact_id: str, body: FollowUpLogCre
         )
 
         if next_stage in {"备货中", "暂缓"}:
-            clear_presales_ai_todos(conn, body.account_id, contact_id)
+            for cid in cluster_ids:
+                clear_presales_ai_todos(conn, body.account_id, cid)
         else:
             if next_stage != "待破冰":
-                clear_open_icebreak_todos(conn, body.account_id, contact_id)
+                for cid in cluster_ids:
+                    clear_open_icebreak_todos(conn, body.account_id, cid)
             if next_stage not in {"询价中", "方案对接"}:
-                clear_open_verify_intent_todos(conn, body.account_id, contact_id)
+                for cid in cluster_ids:
+                    clear_open_verify_intent_todos(conn, body.account_id, cid)
 
         cursor = conn.execute(
             """
@@ -911,23 +1048,97 @@ def create_follow_up_log(request: Request, contact_id: str, body: FollowUpLogCre
         }
 
 
+async def _try_sync_merchant_cluster_messages(
+    app,
+    account_id: str,
+    primary_id: str,
+    cluster_ids: list[str],
+) -> None:
+    """单卡刷新前轻量增量拉取该商家及同公司成员关联会话的本机 wx-cli 新消息并扫描单号；离线静默降级。"""
+    db_path = app.state.database_path
+    try:
+        with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
+            conn.execute("BEGIN")
+            purged_ids = load_purged_contact_ids(conn, account_id)
+            conv_ids: set[str] = set()
+            for cid in cluster_ids:
+                if cid in purged_ids:
+                    continue
+                if not cid.endswith("@chatroom"):
+                    conv_ids.add(cid)
+                conv_ids |= resolve_contact_conversations(conn, ContactKey(account_id=account_id, contact_id=cid))
+            conv_ids -= purged_ids
+        if not conv_ids:
+            return
+
+        async with _acquire_source(app.state.services, account_id) as source:
+            refresh_fn = getattr(source, "refresh_metadata", None)
+            if callable(refresh_fn):
+                await refresh_fn()
+            report = await source.check()
+            if report.status != "passed" or report.facts.get("sender_provenance_verified") is False:
+                return
+
+            changed = 0
+            recoverable = set(QUARANTINABLE_MESSAGE_GAPS)
+            with closing(open_existing_db(db_path)) as conn:
+                for conv_id in sorted(conv_ids):
+                    try:
+                        with _repo_tx(conn):
+                            conn.execute(
+                                "INSERT INTO conversations(account_id, conversation_id, kind) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                                (account_id, conv_id, "group" if conv_id.endswith("@chatroom") else "private"),
+                            )
+                        async with _conversation_sync_lease(conn, account_id, conv_id) as owner:
+                            saved = conn.execute(
+                                "SELECT cursor, complete, gaps_json FROM sync_cursors WHERE account_id=? AND conversation_id=?",
+                                (account_id, conv_id),
+                            ).fetchone()
+                            saved_cursor = saved[0] if saved else None
+                            retry_missing_id = bool(saved and "source_message_id_unavailable" in json.loads(saved[2]))
+                            cursor = None if (saved and saved[1]) or retry_missing_id else saved_cursor
+                            for _ in range(25):
+                                page = await source.messages(conv_id, cursor, 200)
+                                blocking = set(page.gaps) - recoverable
+                                delta = archive_page(
+                                    conn,
+                                    page,
+                                    expected_cursor=saved_cursor,
+                                    start_cursor=saved_cursor if blocking else cursor,
+                                    lease_owner=owner,
+                                )
+                                changed += delta.inserted + delta.revised
+                                saved_cursor = saved_cursor if blocking else page.next_cursor
+                                if blocking or page.complete or page.next_cursor is None:
+                                    break
+                                cursor = page.next_cursor
+                    except (SourceError, sqlite3.Error):
+                        continue
+                if changed > 0:
+                    backfill_merchant_shipments(conn, account_id, primary_id)
+    except Exception:
+        logger.debug("targeted merchant pre-refresh wx-cli sync skipped", exc_info=True)
+
+
 @router.post("/merchants/{contact_id}/refresh")
 async def refresh_v2_merchant(request: Request, contact_id: str, body: RefreshRequest):
-    """单次 LLM 调用刷新单个商家的促单卡片（短连接，不阻塞并发）。"""
+    """单次 LLM 调用刷新单个商家的促单卡片（先轻量增量同步本机微信新消息，短连接，不阻塞并发）。"""
     db_path = request.app.state.database_path
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         if not _contact_exists(conn, body.account_id, contact_id):
             return JSONResponse(status_code=404, content={"code": "contact_not_found", "message": "联系人不存在"})
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+    await _try_sync_merchant_cluster_messages(request.app, body.account_id, primary_id, cluster_ids)
     creds = getattr(request.app.state.services, "credentials", None) or CredentialStore()
     try:
         await refresh_merchant_card_short_conn(
-            db_path, ContactKey(account_id=body.account_id, contact_id=contact_id), creds, force=body.force
+            db_path, ContactKey(account_id=body.account_id, contact_id=primary_id), creds, force=body.force
         )
         with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
             conn.execute("BEGIN")
-            return build_merchant_card_response(conn, body.account_id, contact_id)
+            return build_merchant_card_response(conn, body.account_id, primary_id)
     except ModelCallError as exc:
         logger.warning("refresh_v2_merchant failed (%s): %s", exc.code, exc)
         return JSONResponse(status_code=502, content={"code": exc.code, "message": str(exc)})
@@ -966,10 +1177,6 @@ async def refresh_v2_merchants_batch(request: Request, body: BatchRefreshRequest
     return {"updated": updated, "failed": failed}
 
 
-def _find_dirty_merchants(conn: sqlite3.Connection, account_id: str) -> list[str]:
-    return find_dirty_merchants(conn, account_id)
-
-
 @router.post("/pipeline/sync-digest")
 async def run_sync_digest_pipeline(request: Request, body: PipelineDigestRequest):
     """增量编排：先跑 0-Token 新好友破冰/单号回溯/超时巡检，再跑 0发言过滤识人与脏商家并发刷新。"""
@@ -1003,7 +1210,7 @@ async def run_sync_digest_pipeline(request: Request, body: PipelineDigestRequest
 
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        all_dirty = _find_dirty_merchants(conn, body.account_id)
+        all_dirty = find_dirty_merchants(conn, body.account_id)
 
     targets = all_dirty[: body.refresh_limit] if body.refresh_limit > 0 else []
     cards_remaining = max(0, len(all_dirty) - len(targets))
@@ -1044,6 +1251,11 @@ async def run_sync_digest_pipeline(request: Request, body: PipelineDigestRequest
 def _fallback_auto_status() -> dict:
     return {
         "enabled": True,
+        "interval_minutes": DEFAULT_AUTO_INTERVAL_MINUTES,
+        "min_interval_minutes": MIN_AUTO_INTERVAL_MINUTES,
+        "manual_cooldown_seconds": int(MIN_MANUAL_SYNC_GAP_SECONDS),
+        "manual_cooldown_remaining_seconds": 0,
+        "throttled": False,
         "running": False,
         "phase": "idle",
         "progress_text": "",
@@ -1056,7 +1268,7 @@ def _fallback_auto_status() -> dict:
 
 @router.post("/pipeline/auto-tick")
 async def trigger_auto_pipeline_tick(request: Request, body: AutoTickRequest):
-    """打开工作台或前端唤醒时静默触发后台单飞增量同步与消化流水线。"""
+    """打开工作台自动唤醒，或点击「立即同步」（manual=True，带 30 秒最快防抖上限）触发单飞流水线。"""
     db_path = request.app.state.database_path
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
@@ -1064,7 +1276,7 @@ async def trigger_auto_pipeline_tick(request: Request, body: AutoTickRequest):
     coord = getattr(request.app.state, "auto_pipeline", None)
     if coord is None:
         return _fallback_auto_status()
-    return coord.trigger_tick(body.account_id, force=body.force)
+    return coord.trigger_tick(body.account_id, force=body.force, manual=body.manual)
 
 
 @router.post("/pipeline/auto-toggle")
@@ -1080,6 +1292,35 @@ async def toggle_auto_pipeline(request: Request, body: AutoToggleRequest):
         snap["enabled"] = body.enabled
         return snap
     return await coord.set_enabled(body.account_id, body.enabled)
+
+
+@router.post("/pipeline/auto-config")
+async def configure_auto_pipeline(request: Request, body: AutoConfigRequest):
+    """配置后台自动同步启停与触发间隔（最快上限硬限制 5 分钟）。"""
+    if body.interval_minutes is not None and not (
+        MIN_AUTO_INTERVAL_MINUTES <= body.interval_minutes <= MAX_AUTO_INTERVAL_MINUTES
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=f"自动同步频率最快不能低于 {MIN_AUTO_INTERVAL_MINUTES} 分钟（可选 {MIN_AUTO_INTERVAL_MINUTES} ~ {MAX_AUTO_INTERVAL_MINUTES} 分钟）",
+        )
+    db_path = request.app.state.database_path
+    with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+    coord = getattr(request.app.state, "auto_pipeline", None)
+    if coord is None:
+        snap = _fallback_auto_status()
+        if body.enabled is not None:
+            snap["enabled"] = body.enabled
+        if body.interval_minutes is not None:
+            snap["interval_minutes"] = body.interval_minutes
+        return snap
+    return await coord.set_config(
+        body.account_id,
+        enabled=body.enabled,
+        interval_minutes=body.interval_minutes,
+    )
 
 
 @router.get("/pipeline/auto-status")
@@ -1198,7 +1439,9 @@ def list_demand_entries(
     contact_id: str,
     account_id: str = Query(..., min_length=1),
 ):
-    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
         primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
         rows = conn.execute(
@@ -1240,12 +1483,15 @@ def create_demand_entry(request: Request, contact_id: str, body: DemandEntryCrea
     entry_id = f"de-{uuid.uuid4().hex[:12]}"
     dedupe_key = f"order:{order_no}" if order_no else f"manual|{entry_id}"
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         if not _contact_exists(conn, body.account_id, contact_id):
             raise HTTPException(status_code=404, detail="联系人不存在")
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         if order_no:
             dup = conn.execute(
-                "SELECT entry_id FROM merchant_demand_entries WHERE account_id = ? AND contact_id = ? AND order_no = ?",
-                (body.account_id, contact_id, order_no),
+                f"SELECT entry_id FROM merchant_demand_entries WHERE account_id = ? AND contact_id IN ({ph}) AND order_no = ?",
+                [body.account_id, *cluster_ids, order_no],
             ).fetchone()
             if dup:
                 raise HTTPException(status_code=409, detail=f"发货单号 {order_no} 已存在")
@@ -1258,18 +1504,22 @@ def create_demand_entry(request: Request, contact_id: str, body: DemandEntryCrea
             ) VALUES (?, ?, ?, ?, ?, ?, '[]', 'manual', ?, ?, ?, ?, '', ?)
             """,
             (
-                entry_id, body.account_id, contact_id, ev_date, category,
+                entry_id, body.account_id, primary_id, ev_date, category,
                 summary, dedupe_key, order_no, channel, order_status, now,
             ),
         )
+        if order_no:
+            advance_card_on_new_order(conn, body.account_id, primary_id, now)
+            for cid in cluster_ids:
+                clear_presales_ai_todos(conn, body.account_id, cid)
         conn.commit()
         row = conn.execute(
             "SELECT * FROM merchant_demand_entries WHERE entry_id = ?",
             (entry_id,),
         ).fetchone()
         return {
-            "entry": _serialize_demand_entry(conn, body.account_id, contact_id, row),
-            "card": build_merchant_card_response(conn, body.account_id, contact_id),
+            "entry": _serialize_demand_entry(conn, body.account_id, primary_id, row),
+            "card": build_merchant_card_response(conn, body.account_id, primary_id),
         }
 
 
@@ -1278,7 +1528,9 @@ def resolve_demand_entry(
     request: Request, contact_id: str, entry_id: str, body: DemandEntryResolve
 ):
     note = (body.resolution_note or "").strip()
+    now = _utc_now()
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
         existing = conn.execute(
@@ -1295,8 +1547,8 @@ def resolve_demand_entry(
             if not order_no:
                 raise HTTPException(status_code=422, detail="补录单号不能为空（如 EU-FH...）")
             conflict = conn.execute(
-                "SELECT entry_id FROM merchant_demand_entries WHERE account_id = ? AND contact_id = ? AND order_no = ? AND entry_id != ?",
-                (body.account_id, contact_id, order_no, entry_id),
+                f"SELECT entry_id FROM merchant_demand_entries WHERE account_id = ? AND contact_id IN ({ph}) AND order_no = ? AND entry_id != ?",
+                [body.account_id, *cluster_ids, order_no, entry_id],
             ).fetchone()
             if conflict:
                 res_note = f"已关联平台发货单 {order_no}" + (f"（{note}）" if note else "")
@@ -1336,28 +1588,33 @@ def resolve_demand_entry(
                 ((note or "已取消备货")[:500], entry_id),
             )
 
+        if body.action == "convert":
+            advance_card_on_new_order(conn, body.account_id, primary_id, now)
+            for cid in cluster_ids:
+                clear_presales_ai_todos(conn, body.account_id, cid)
+
         entry_dk = (existing["dedupe_key"] or "").strip()
         if entry_dk:
             conn.execute(
-                """
+                f"""
                 DELETE FROM merchant_todos
                 WHERE account_id = ?
-                  AND contact_id = ?
+                  AND contact_id IN ({ph})
                   AND status IN ('open', 'suggested')
                   AND source = 'ai'
                   AND dedupe_key = ?
                 """,
-                (body.account_id, contact_id, f"verify_intent:{entry_dk}"),
+                [body.account_id, *cluster_ids, f"verify_intent:{entry_dk}"],
             )
-        withdraw_open_verify_intent_todos_if_clear(conn, body.account_id, contact_id)
+        withdraw_open_verify_intent_todos_if_clear(conn, body.account_id, primary_id)
         conn.commit()
         updated = conn.execute(
             "SELECT * FROM merchant_demand_entries WHERE entry_id = ?",
             (entry_id,),
         ).fetchone()
         return {
-            "entry": _serialize_demand_entry(conn, body.account_id, contact_id, updated),
-            "card": build_merchant_card_response(conn, body.account_id, contact_id),
+            "entry": _serialize_demand_entry(conn, body.account_id, primary_id, updated),
+            "card": build_merchant_card_response(conn, body.account_id, primary_id),
         }
 
 
@@ -1368,27 +1625,31 @@ def cleanup_legacy_demand_entries(
     account_id: str = Query(..., min_length=1),
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        ph = ",".join("?" for _ in cluster_ids)
         cur = conn.execute(
-            """
+            f"""
             DELETE FROM merchant_demand_entries
             WHERE account_id = ?
-              AND contact_id = ?
+              AND contact_id IN ({ph})
               AND source = 'ai'
               AND order_no = ''
               AND category NOT IN ('发货批次', '备货意向')
             """,
-            (account_id, contact_id),
+            [account_id, *cluster_ids],
         )
         conn.commit()
         return {
             "deleted_count": int(cur.rowcount or 0),
-            "card": build_merchant_card_response(conn, account_id, contact_id),
+            "card": build_merchant_card_response(conn, account_id, primary_id),
         }
 
 
 @router.post("/pipeline/backfill-shipments")
 def run_backfill_shipments(request: Request, body: BackfillShipmentsRequest):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         return backfill_merchant_shipments(conn, body.account_id, body.contact_id)
 
 
@@ -1400,7 +1661,8 @@ def delete_demand_entry(
     account_id: str = Query(..., min_length=1),
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
         existing = conn.execute(
             f"SELECT dedupe_key FROM merchant_demand_entries WHERE account_id = ? AND contact_id IN ({ph}) AND entry_id = ?",
@@ -1415,21 +1677,21 @@ def delete_demand_entry(
         entry_dk = (existing["dedupe_key"] or "").strip()
         if entry_dk:
             conn.execute(
-                """
+                f"""
                 DELETE FROM merchant_todos
                 WHERE account_id = ?
-                  AND contact_id = ?
+                  AND contact_id IN ({ph})
                   AND status IN ('open', 'suggested')
                   AND source = 'ai'
                   AND dedupe_key = ?
                 """,
-                (account_id, contact_id, f"verify_intent:{entry_dk}"),
+                [account_id, *cluster_ids, f"verify_intent:{entry_dk}"],
             )
-        withdraw_open_verify_intent_todos_if_clear(conn, account_id, contact_id)
+        withdraw_open_verify_intent_todos_if_clear(conn, account_id, primary_id)
         conn.commit()
         return {
             "deleted": entry_id,
-            "card": build_merchant_card_response(conn, account_id, contact_id),
+            "card": build_merchant_card_response(conn, account_id, primary_id),
         }
 
 
@@ -1439,7 +1701,9 @@ def list_merchant_todos(
     contact_id: str,
     account_id: str = Query(..., min_length=1),
 ):
-    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
         primary_id, cluster_ids = resolve_company_cluster_ids(conn, account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
         rows = conn.execute(
@@ -1474,8 +1738,10 @@ def create_merchant_todo(request: Request, contact_id: str, body: TodoCreate):
     now = _utc_now()
     todo_id = f"td-{uuid.uuid4().hex[:12]}"
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         if not _contact_exists(conn, body.account_id, contact_id):
             raise HTTPException(status_code=404, detail="联系人不存在")
+        primary_id = resolve_primary_contact_id(conn, body.account_id, contact_id)
         conn.execute(
             """
             INSERT INTO merchant_todos (
@@ -1484,13 +1750,13 @@ def create_merchant_todo(request: Request, contact_id: str, body: TodoCreate):
                 created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, 'open', 'manual', NULL, '', NULL, ?, ?)
             """,
-            (todo_id, body.account_id, contact_id, title, due_date, now, now),
+            (todo_id, body.account_id, primary_id, title, due_date, now, now),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM merchant_todos WHERE todo_id = ?", (todo_id,)).fetchone()
         return {
-            "todo": _serialize_todo(conn, body.account_id, contact_id, row),
-            "card": build_merchant_card_response(conn, body.account_id, contact_id),
+            "todo": _serialize_todo(conn, body.account_id, primary_id, row),
+            "card": build_merchant_card_response(conn, body.account_id, primary_id),
         }
 
 
@@ -1498,6 +1764,7 @@ def create_merchant_todo(request: Request, contact_id: str, body: TodoCreate):
 def update_merchant_todo(request: Request, contact_id: str, todo_id: str, body: TodoPatch):
     now = _utc_now()
     with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         primary_id, cluster_ids = resolve_company_cluster_ids(conn, body.account_id, contact_id)
         ph = ",".join("?" for _ in cluster_ids)
         existing = conn.execute(
@@ -1642,66 +1909,78 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
     unique_ids = [cid for cid in dict.fromkeys(body.contact_ids) if cid]
     updated_ids: list[str] = []
 
+    promoted_primary_id: str | None = None
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
-        for cid in unique_ids:
-            cur = conn.execute(
-                """
-                UPDATE contacts
-                SET role = ?,
-                    role_locked = 1,
-                    role_source = 'manual',
-                    role_reason = '',
-                    role_classified_at = COALESCE(role_classified_at, ?),
-                    role_version = role_version + 1
-                WHERE account_id = ? AND contact_id = ? AND is_self = 0 AND identity_state = 'active'
-                """,
-                (body.role, now, body.account_id, cid),
-            )
-            if cur.rowcount == 0:
-                continue
-            updated_ids.append(cid)
-
-            if body.role == "merchant":
-                conn.execute(
+        non_merchant_target_set = set(unique_ids) if body.role != "merchant" else set()
+        with atomic_transaction(conn):
+            for cid in unique_ids:
+                cur = conn.execute(
                     """
-                    UPDATE merchant_cards
-                    SET suggested_role = 'merchant',
+                    UPDATE contacts
+                    SET role = ?,
+                        role_locked = 1,
+                        role_source = 'manual',
                         role_reason = '',
-                        updated_at = ?
-                    WHERE account_id = ? AND contact_id = ?
+                        role_classified_at = COALESCE(role_classified_at, ?),
+                        role_version = role_version + 1
+                    WHERE account_id = ? AND contact_id = ? AND is_self = 0 AND identity_state = 'active'
                     """,
-                    (now, body.account_id, cid),
+                    (body.role, now, body.account_id, cid),
                 )
-                conn.execute(
-                    """
-                    UPDATE business_scope_overrides
-                    SET included = 1,
-                        version = version + 1,
-                        updated_at = ?
-                    WHERE account_id = ? AND contact_id = ? AND included = 0
-                    """,
-                    (now, body.account_id, cid),
-                )
-            else:
-                conn.execute(
-                    """
-                    DELETE FROM merchant_todos
-                    WHERE account_id = ? AND contact_id = ? AND status = 'suggested'
-                    """,
-                    (body.account_id, cid),
-                )
+                if cur.rowcount == 0:
+                    continue
+                updated_ids.append(cid)
 
-        conn.commit()
+                if body.role == "merchant":
+                    conn.execute(
+                        """
+                        UPDATE merchant_cards
+                        SET suggested_role = 'merchant',
+                            role_reason = '',
+                            updated_at = ?
+                        WHERE account_id = ? AND contact_id = ?
+                        """,
+                        (now, body.account_id, cid),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE business_scope_overrides
+                        SET included = 1,
+                            version = version + 1,
+                            updated_at = ?
+                        WHERE account_id = ? AND contact_id = ? AND included = 0
+                        """,
+                        (now, body.account_id, cid),
+                    )
+                else:
+                    promoted = detach_contact_from_company_on_non_merchant(
+                        conn,
+                        body.account_id,
+                        cid,
+                        excluding_non_merchant_ids=non_merchant_target_set,
+                        now=now,
+                    )
+                    if promoted:
+                        promoted_primary_id = promoted
+                    clear_presales_ai_todos(conn, body.account_id, cid)
+
         single_card = None
         if len(updated_ids) == 1 and body.role == "merchant":
-            single_card = build_merchant_card_response(conn, body.account_id, updated_ids[0])
+            primary_for_card = resolve_primary_contact_id(conn, body.account_id, updated_ids[0])
+            single_card = build_merchant_card_response(conn, body.account_id, primary_for_card)
+        promoted_card = (
+            build_merchant_card_response(conn, body.account_id, promoted_primary_id)
+            if promoted_primary_id
+            else None
+        )
 
     return {
         "updated_count": len(updated_ids),
         "updated_contact_ids": updated_ids,
         "role": body.role,
         "card": single_card,
+        "promoted_primary_card": promoted_card,
     }
 
 
@@ -1802,10 +2081,12 @@ def list_v2_contacts_directory(
             copy_nm = r["remark"] or r["nickname"] or cid
             c_note = r["contact_note"] or r["manual_note"] or ""
             primary_id = member_to_primary.get(cid)
+            primary_disp = name_by_cid.get(primary_id, "") if primary_id else ""
             if needle and (
                 needle not in disp.lower()
                 and needle not in copy_nm.lower()
                 and needle not in c_note.lower()
+                and needle not in primary_disp.lower()
                 and needle not in (preview or "").lower()
                 and needle not in (r["role_reason"] or "").lower()
                 and needle not in (eff_sug_reason or "").lower()
@@ -1820,7 +2101,7 @@ def list_v2_contacts_directory(
                     "contact_note": c_note,
                     "copy_name": copy_nm,
                     "primary_contact_id": primary_id,
-                    "primary_display_name": name_by_cid.get(primary_id, "") if primary_id else "", 
+                    "primary_display_name": name_by_cid.get(primary_id, "") if primary_id else "",
                     "role": role,
                     "role_version": r["role_version"],
                     "role_locked": locked,
@@ -1887,7 +2168,16 @@ def update_v2_contact_remark(request: Request, contact_id: str, body: ContactRem
 
         disp = next_custom or (row["remark"] or "").strip() or (row["nickname"] or "").strip() or contact_id
         copy_nm = (row["remark"] or "").strip() or (row["nickname"] or "").strip() or contact_id
-        card = build_merchant_card_response(conn, body.account_id, contact_id) if row["role"] == "merchant" else None
+        primary_for_card = resolve_primary_contact_id(conn, body.account_id, contact_id)
+        primary_role_row = conn.execute(
+            "SELECT role FROM contacts WHERE account_id = ? AND contact_id = ?",
+            (body.account_id, primary_for_card),
+        ).fetchone()
+        card = (
+            build_merchant_card_response(conn, body.account_id, primary_for_card)
+            if (primary_role_row and primary_role_row["role"] == "merchant")
+            else None
+        )
         return {
             "contact_id": contact_id,
             "display_name": disp,
@@ -1918,7 +2208,7 @@ def list_company_link_candidates(
 
 @router.post("/merchants/{contact_id}/company-links")
 def create_company_link(request: Request, contact_id: str, body: CompanyLinkCreate):
-    """手动将同公司联系人（如运营/单证）归并到当前主联系人名下，合并队列并共享已下单状态。"""
+    """原子事务：将同公司联系人归并到当前主卡名下，合并队列并共享已下单状态。"""
     now = _utc_now()
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
@@ -1927,21 +2217,54 @@ def create_company_link(request: Request, contact_id: str, body: CompanyLinkCrea
         if not _contact_exists(conn, body.account_id, body.member_contact_id):
             raise HTTPException(status_code=404, detail="待关联联系人不存在")
         try:
-            primary_id = link_company_member(
-                conn,
-                body.account_id,
-                contact_id,
-                body.member_contact_id,
-                role_label=body.role_label,
-                now=now,
-            )
+            with atomic_transaction(conn):
+                primary_id = link_company_member(
+                    conn,
+                    body.account_id,
+                    contact_id,
+                    body.member_contact_id,
+                    role_label=body.role_label,
+                    now=now,
+                )
+                backfill_merchant_shipments(conn, body.account_id, primary_id, commit=False)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        backfill_merchant_shipments(conn, body.account_id, primary_id)
-        conn.commit()
         return {
             "primary_contact_id": primary_id,
             "card": build_merchant_card_response(conn, body.account_id, primary_id),
+        }
+
+
+@router.post("/merchants/{contact_id}/company-primary")
+def set_company_primary_contact(
+    request: Request,
+    contact_id: str,
+    body: CompanyPrimaryPromote,
+):
+    """原子事务：将已关联的同公司成员一键设为主卡，无损迁移当前转化阶段、待办与跟进记录。"""
+    now = _utc_now()
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        if not _contact_exists(conn, body.account_id, contact_id):
+            raise HTTPException(status_code=404, detail="当前主联系人不存在")
+        if not _contact_exists(conn, body.account_id, body.new_primary_contact_id):
+            raise HTTPException(status_code=404, detail="目标主联系人不存在")
+        try:
+            with atomic_transaction(conn):
+                new_primary_id = promote_company_primary(
+                    conn,
+                    body.account_id,
+                    contact_id,
+                    body.new_primary_contact_id,
+                    old_primary_role_label=body.old_primary_role_label,
+                    now=now,
+                )
+                backfill_merchant_shipments(conn, body.account_id, new_primary_id, commit=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        return {
+            "primary_contact_id": new_primary_id,
+            "card": build_merchant_card_response(conn, body.account_id, new_primary_id),
         }
 
 
@@ -1952,17 +2275,154 @@ def delete_company_link(
     member_contact_id: str,
     account_id: str = Query(..., min_length=1),
 ):
-    """解除同公司联系人关联，恢复为独立联系人卡片。"""
+    """原子事务：解除同公司关联，按消息来源回拆成员专属单据并重算双端阶段，恢复独立卡片。"""
+    now = _utc_now()
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
-        removed = unlink_company_member(conn, account_id, contact_id, member_contact_id)
-        if not removed:
-            raise HTTPException(status_code=404, detail="关联关系不存在")
-        conn.commit()
+        with atomic_transaction(conn):
+            primary_id = resolve_primary_contact_id(conn, account_id, contact_id)
+            removed = unlink_company_member(conn, account_id, primary_id, member_contact_id, now=now)
+            if not removed:
+                raise HTTPException(status_code=404, detail="关联关系不存在")
+            backfill_merchant_shipments(conn, account_id, member_contact_id, commit=False)
         return {
             "unlinked": member_contact_id,
-            "card": build_merchant_card_response(conn, account_id, contact_id),
+            "card": build_merchant_card_response(conn, account_id, primary_id),
+            "unlinked_card": build_merchant_card_response(conn, account_id, member_contact_id),
         }
+
+
+class ContactsPurgeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    contact_ids: list[str] = Field(min_length=1, max_length=500)
+    confirm_phrase: str = Field(min_length=1, max_length=64)
+
+
+@router.post("/contacts/purge")
+def purge_v2_contacts(request: Request, body: ContactsPurgeBody):
+    """强校验（需输入「确认永久移除」）：物理删除联系人私聊与档案，并永久拉黑不再纳入 wx-cli 采集范围。"""
+    now = _utc_now()
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        try:
+            result = purge_contacts(
+                conn,
+                body.account_id,
+                body.contact_ids,
+                confirm_phrase=body.confirm_phrase,
+                now=now,
+                data_dir=request.app.state.settings.data_dir,
+            )
+        except ValueError as exc:
+            code = str(exc)
+            if code == "confirm_phrase_mismatch":
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"确认口令不匹配，请输入「{CONFIRM_PURGE_PHRASE}」",
+                ) from None
+            raise HTTPException(status_code=422, detail="所选目标不可执行永久移除（不能移除当前登录账号自身或群会话）") from None
+        return result
+
+
+@router.get("/contacts/purged")
+def get_purged_contacts(
+    request: Request,
+    account_id: str = Query(min_length=1, max_length=512),
+):
+    """查看当前账号已永久隔离的联系人黑名单（脱敏 ID 与移除时间），供防误删核查。"""
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        items = list_purged_contacts(conn, account_id)
+        return {"total": len(items), "items": items}
+
+
+@router.delete("/contacts/purged/{contact_id}")
+def delete_purged_contact(
+    request: Request,
+    contact_id: str,
+    account_id: str = Query(min_length=1, max_length=512),
+):
+    """解除误删联系人的永久隔离黑名单，允许后续 wx-cli 同步重新采集该联系人。"""
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        restored = restore_purged_contact(conn, account_id, contact_id)
+        if not restored:
+            raise HTTPException(status_code=404, detail="该联系人不在已永久隔离名单中")
+        return {"restored": contact_id}
+
+
+def _build_probe_http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=2.0, trust_env=False)
+
+
+def _resolve_latest_sync_at(conn: sqlite3.Connection, account_id: str) -> str | None:
+    """跨 4 张真实同步状态表提取最近一次成功同步时间，并统一解析为 UTC 时间戳比较，
+    避免 +08:00 与 Z 混存时 SQLite 字符串 MAX() 字典序误判导致「最近同步」卡死在旧时间。"""
+    rows = conn.execute(
+        """
+        SELECT updated_at AS ts
+        FROM operations
+        WHERE account_id = ?
+          AND state = 'succeeded'
+          AND action IN ('sync', 'refresh_contacts', 'sync_and_organize')
+        UNION ALL
+        SELECT updated_at AS ts
+        FROM sync_cursors
+        WHERE account_id = ?
+        UNION ALL
+        SELECT finished_at AS ts
+        FROM sync_attempts
+        WHERE account_id = ?
+          AND state = 'succeeded'
+          AND finished_at IS NOT NULL
+        UNION ALL
+        SELECT observed_at AS ts
+        FROM source_metadata_status
+        WHERE account_id = ?
+        """,
+        (account_id, account_id, account_id, account_id),
+    ).fetchall()
+
+    best_dt: datetime | None = None
+    fallback_raw: str | None = None
+    for row in rows:
+        raw = row["ts"] if row else None
+        if not raw or not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        fallback_raw = text
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            else:
+                parsed = parsed.astimezone(timezone.utc)
+            if best_dt is None or parsed > best_dt:
+                best_dt = parsed
+        except ValueError:
+            continue
+
+    if best_dt is not None:
+        return best_dt.isoformat().replace("+00:00", "Z")
+    return fallback_raw
+
+
+def detect_local_ffmpeg() -> bool:
+    """Check whether ffmpeg is installed on the host for wx-cli WXGF (HEVC) and voice transcoding."""
+    custom = os.environ.get("FFMPEG_PATH", "").strip()
+    candidates = [custom] if custom else []
+    which_bin = shutil.which("ffmpeg")
+    if which_bin:
+        candidates.append(which_bin)
+    candidates.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"])
+    for item in candidates:
+        if item and os.path.isfile(item) and os.access(item, os.X_OK):
+            return True
+    return False
 
 
 @router.get("/source/status")
@@ -1970,21 +2430,15 @@ async def get_v2_source_status(
     request: Request,
     account_id: str = Query(min_length=1, max_length=512),
 ):
-    """只读探测本地 wx-cli 服务状态（2s 超时容错，离线返回 200 而非 500）。"""
+    """只读探测本机微信版本与 wx-cli 服务兼容性状态（2s 超时容错，离线返回 200 而非 500）。"""
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
-        sync_row = conn.execute(
-            """
-            SELECT updated_at
-            FROM operations
-            WHERE account_id = ? AND state = 'succeeded'
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """,
-            (account_id,),
-        ).fetchone()
-        last_sync_at = sync_row["updated_at"] if sync_row else None
+        last_sync_at = _resolve_latest_sync_at(conn, account_id)
+
+    wechat_info = detect_macos_wechat_app(DEFAULT_WECHAT_APP_PATH)
+    wechat_ver = wechat_info["version"]
+    ver_tag = f"（本机微信 v{wechat_ver}）" if wechat_ver else ""
 
     cfg_path = getattr(request.app.state.settings, "source_config", None)
     configured = False
@@ -2011,6 +2465,13 @@ async def get_v2_source_status(
             "base_url": base_url,
             "reachable": False,
             "ready": False,
+            "warning_level": "incompatible",
+            "cli_version": "",
+            "active_account_id": "",
+            "wechat_installed": wechat_info["installed"],
+            "wechat_version": wechat_ver,
+            "wechat_is_app_store": wechat_info["is_app_store"],
+            "ffmpeg_available": detect_local_ffmpeg(),
             "bound_account_id": account_id,
             "last_sync_at": last_sync_at,
             "message": config_error,
@@ -2018,32 +2479,69 @@ async def get_v2_source_status(
 
     reachable = False
     ready = False
+    warning_level = "offline"
+    cli_version = ""
+    active_account_id = ""
     message = "本机 wx-cli 未启动或端口未监听"
     try:
-        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+        async with _build_probe_http_client() as client:
             resp = await client.get(f"{base_url}/api/v1/health", headers=headers)
         if resp.status_code == 200:
             reachable = True
-            try:
-                payload = resp.json()
-                if isinstance(payload, dict):
-                    ready = bool(payload.get("ready", payload.get("status") == "ok"))
-                else:
-                    ready = True
-            except ValueError:
-                ready = True
-            message = "本机 wx-cli 在线，微信数据源就绪" if ready else "本机 wx-cli 已连接，但微信尚未登录就绪"
+            payload = resp.json() if resp.content else {}
+            if isinstance(payload, dict) and "cli_version" in payload and "current_account" in payload:
+                try:
+                    health = WxCliHealth.model_validate(payload)
+                    cli_version = health.cli_version
+                    active_account_id = health.current_account.wxid
+                    if active_account_id and active_account_id != account_id:
+                        ready = False
+                        warning_level = "account_mismatch"
+                        message = f"本机当前登录微信号（{active_account_id}）与工作台绑定账号不一致，已暂停同步防串号"
+                    elif not verified_identity_patch(health):
+                        ready = False
+                        warning_level = "incompatible"
+                        message = f"当前 wx-cli（{cli_version}）缺少身份补丁，请重装 0.7.4+wechat-agent.2 补丁版"
+                    elif health.metadata and health.metadata.refresh_state == "failed":
+                        ready = False
+                        warning_level = "incompatible"
+                        message = f"检测到 wx-cli 读取微信数据库失败{ver_tag}，可能因微信版本升级导致暂不兼容，请检查或更新采集组件"
+                    elif health.ready:
+                        ready = True
+                        warning_level = "none"
+                        message = f"本机 wx-cli 在线，微信数据源就绪{ver_tag}"
+                    elif health.metadata and health.metadata.refresh_state in {"stale", "running"}:
+                        ready = True
+                        warning_level = "none"
+                        message = f"本机 wx-cli 在线，检测到微信新消息变动待同步{ver_tag}"
+                    else:
+                        ready = False
+                        warning_level = "offline"
+                        message = f"本机 wx-cli 已连接，但桌面微信尚未登录就绪{ver_tag}"
+                except Exception:
+                    cli_version = str(payload.get("cli_version") or "")
+                    ready = False
+                    warning_level = "incompatible"
+                    message = f"本机 wx-cli 协议或补丁版本不兼容{ver_tag}，请更新 wx-cli 组件"
+            else:
+                ready = bool(isinstance(payload, dict) and payload.get("ready", payload.get("status") == "ok"))
+                warning_level = "none" if ready else "offline"
+                message = "本机 wx-cli 在线，微信数据源就绪" if ready else "本机 wx-cli 已连接，但微信尚未登录就绪"
         elif resp.status_code == 401:
             reachable = True
             ready = False
+            warning_level = "incompatible"
             message = "本机 wx-cli 鉴权失败，请检查令牌配置"
         else:
             reachable = True
             ready = False
-            message = f"本机 wx-cli 返回异常状态 ({resp.status_code})"
+            warning_level = "incompatible" if resp.status_code >= 500 else "offline"
+            message = f"本机 wx-cli 返回异常状态 ({resp.status_code}){ver_tag}，可能因微信版本升级导致读取异常"
     except httpx.TimeoutException:
+        warning_level = "offline"
         message = "连接本机 wx-cli 超时（2秒），请确认服务已启动"
     except httpx.HTTPError:
+        warning_level = "offline"
         message = "未检测到运行中的 wx-cli 服务，请先在本地启动 wx-cli"
 
     return {
@@ -2051,6 +2549,13 @@ async def get_v2_source_status(
         "base_url": base_url,
         "reachable": reachable,
         "ready": ready,
+        "warning_level": warning_level,
+        "cli_version": cli_version,
+        "active_account_id": active_account_id,
+        "wechat_installed": wechat_info["installed"],
+        "wechat_version": wechat_ver,
+        "wechat_is_app_store": wechat_info["is_app_store"],
+        "ffmpeg_available": detect_local_ffmpeg(),
         "bound_account_id": account_id,
         "last_sync_at": last_sync_at,
         "message": message,

@@ -1,3 +1,4 @@
+import inspect
 """One explicit chat-completions compatibility probe, without customer data."""
 
 import json
@@ -143,9 +144,18 @@ async def probe_model(config: dict, transport: httpx.AsyncBaseTransport | None =
     facts.update(requested_model_id=settings.model_id, response_mode=settings.response_mode,
                  declared_context_tokens=settings.context_tokens)
     try:
+        proxy_kw = (
+            {}
+            if settings.proxy_url is None
+            else (
+                {"proxy": settings.proxy_url}
+                if "proxy" in inspect.signature(httpx.AsyncClient.__init__).parameters
+                else {"proxies": settings.proxy_url}
+            )
+        )
         async with httpx.AsyncClient(headers={"Authorization": f"Bearer {key}"}, trust_env=False,
                                      follow_redirects=False, timeout=httpx.Timeout(300, connect=15),
-                                     proxy=settings.proxy_url, transport=transport) as client:
+                                     transport=transport, **proxy_kw) as client:
             response = await client.post(settings.endpoint, json=_request(settings))
             _validate_response(response, settings, facts)
     except ModelProbeError as error:

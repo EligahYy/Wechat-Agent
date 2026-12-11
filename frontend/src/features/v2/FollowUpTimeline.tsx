@@ -156,32 +156,34 @@ export function FollowUpTimeline({
             return (
               <li key={log.id} className="ag-timeline-item">
                 <div className="ag-timeline-meta">
-                  <span
-                    className={`ag-log-tag ${log.action_type === "stage_change" ? "stage" : "checkin"}`}
-                  >
-                    {log.action_type === "stage_change"
-                      ? "阶段变更"
-                      : log.action_type === "note"
-                        ? "人工备注"
-                        : "跟进打卡"}
-                  </span>
-                  {log.stage_before &&
-                    log.stage_after &&
-                    log.stage_before !== log.stage_after && (
-                      <span className="ag-log-transition">
-                        {formatStageLabel(log.stage_before)}
-                        <ArrowRight size={11} />
-                        {formatStageLabel(log.stage_after)}
+                  <div className="ag-timeline-meta-left">
+                    <time className="ag-log-time">
+                      {formatBeijingShortTime(log.created_at)}
+                    </time>
+                    <span
+                      className={`ag-log-tag ${log.action_type === "stage_change" ? "stage" : "checkin"}`}
+                    >
+                      {log.action_type === "stage_change"
+                        ? "阶段变更"
+                        : log.action_type === "note"
+                          ? "人工备注"
+                          : "跟进打卡"}
+                    </span>
+                    {log.stage_before &&
+                      log.stage_after &&
+                      log.stage_before !== log.stage_after && (
+                        <span className="ag-log-transition">
+                          {formatStageLabel(log.stage_before)}
+                          <ArrowRight size={11} />
+                          {formatStageLabel(log.stage_after)}
+                        </span>
+                      )}
+                    {log.next_follow_up_at && (
+                      <span className="ag-log-next">
+                        下次：{log.next_follow_up_at}
                       </span>
                     )}
-                  {log.next_follow_up_at && (
-                    <span className="ag-log-next">
-                      下次：{log.next_follow_up_at}
-                    </span>
-                  )}
-                  <time className="ag-log-time">
-                    {formatBeijingShortTime(log.created_at)}
-                  </time>
+                  </div>
                   {(onUpdateLog || onDeleteLog) && (
                     <span className="ag-log-actions">
                       {onUpdateLog && (

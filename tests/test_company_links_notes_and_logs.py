@@ -75,6 +75,7 @@ def test_schema_36_follow_up_log_edit_and_delete(tmp_path):
         assert patched.status_code == 200
         assert patched.json()["log"]["note"] == "已修正：发了德国海派13.5/kg报价表"
         assert patched.json()["log"]["next_follow_up_at"] == "2026-12-18"
+        assert patched.json()["card"]["next_follow_up_at"] == "2026-12-18"
 
         deleted = client.delete(
             f"/api/v2/merchants/m_boss/logs/{log_id}",
@@ -82,6 +83,7 @@ def test_schema_36_follow_up_log_edit_and_delete(tmp_path):
         )
         assert deleted.status_code == 200
         assert deleted.json()["deleted"] == log_id
+        assert deleted.json()["card"]["next_follow_up_at"] is None
 
         logs_after = client.get("/api/v2/merchants/m_boss/logs", params={"account_id": "acc1"}).json()["items"]
         assert logs_after == []
@@ -214,3 +216,309 @@ def test_same_company_linking_merges_queue_shares_ordered_state_and_prevents_dup
         assert [m["contact_id"] for m in unlinked.json()["card"]["linked_members"]] == ["m_ops"]
         all_after = client.get("/api/v2/merchants", params={"account_id": "acc1", "stage": "everything"}).json()
         assert {x["contact_id"] for x in all_after["items"]} == {"m_boss", "m_doc"}
+
+
+def test_promote_company_primary_losslessly_migrates_stage_todos_logs_and_star_links(tmp_path):
+    db_path = tmp_path / "archive.sqlite3"
+    conn = open_db(db_path)
+    migrate(conn)
+    _seed_workspace(conn)
+
+    # Suppose user initially opened m_doc (单证) and tracked stage, summary, todos, and logs there
+    conn.execute(
+        """
+        UPDATE merchant_cards
+        SET stage = '方案对接',
+            stage_locked = 1,
+            goods_summary = '200箱德国灯具',
+            route_quote = '德国海派13.5/kg',
+            blocker = '等周五装箱单终稿',
+            next_follow_up_at = '2026-12-12',
+            last_followed_at = '2026-12-10T06:00:00Z'
+        WHERE account_id = 'acc1' AND contact_id = 'm_doc'
+        """
+    )
+    # Seed todos including a dedupe_key collision between m_doc and m_boss to verify safe migration
+    conn.executemany(
+        """
+        INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, due_date, status, source, dedupe_key)
+        VALUES (?, 'acc1', ?, ?, ?, ?, ?, ?)
+        """,
+        [
+            ("td_doc_man", "m_doc", "催周五截单装箱单", "2026-12-12", "open", "manual", None),
+            ("td_doc_ai", "m_doc", "核实德国海派仓位", None, "open", "ai", "ai|msg_1|dup"),
+            ("td_boss_old_dup", "m_boss", "旧已忽略AI待办", None, "dismissed", "ai", "ai|msg_1|dup"),
+        ],
+    )
+    conn.execute(
+        """
+        INSERT INTO follow_up_logs(account_id, contact_id, action_type, stage_before, stage_after, note, next_follow_up_at, created_at)
+        VALUES ('acc1', 'm_doc', 'check_in', '询价中', '方案对接', '已发德国海派报价并确认走周五船期', '2026-12-12', '2026-12-10T06:00:00Z')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    with TestClient(create_app(Settings(data_dir=tmp_path), Services(auto_run=False))) as client:
+        # Link m_ops and m_boss under m_doc (continuous multi-member linking)
+        assert client.post(
+            "/api/v2/merchants/m_doc/company-links",
+            json={"account_id": "acc1", "member_contact_id": "m_ops", "role_label": "运营"},
+        ).status_code == 200
+        assert client.post(
+            "/api/v2/merchants/m_doc/company-links",
+            json={"account_id": "acc1", "member_contact_id": "m_boss", "role_label": "老板"},
+        ).status_code == 200
+
+        # Save an archive manual_note on current primary m_doc to verify lossless transfer on primary switch
+        assert client.patch(
+            "/api/v2/merchants/m_doc",
+            json={"account_id": "acc1", "manual_note": "周五截单前核对带电证明"},
+        ).status_code == 200
+
+        # Now promote m_boss to be the primary card!
+        promoted = client.post(
+            "/api/v2/merchants/m_doc/company-primary",
+            json={
+                "account_id": "acc1",
+                "new_primary_contact_id": "m_boss",
+                "old_primary_role_label": "单证",
+            },
+        )
+        assert promoted.status_code == 200
+        payload = promoted.json()
+        assert payload["primary_contact_id"] == "m_boss"
+        card = payload["card"]
+        assert card["contact_id"] == "m_boss"
+        assert card["stage"] == "方案对接"
+        assert card["stage_locked"] is True
+        assert card["goods_summary"] == "200箱德国灯具"
+        assert card["route_quote"] == "德国海派13.5/kg"
+        assert card["blocker"] == "等周五装箱单终稿"
+        assert "周五截单前核对带电证明" in card["manual_note"]
+        assert "历史人工备注" in card["manual_note"]
+
+        members_by_id = {m["contact_id"]: m for m in card["linked_members"]}
+        assert set(members_by_id.keys()) == {"m_ops", "m_doc"}
+        assert members_by_id["m_ops"]["role_label"] == "运营"
+        assert members_by_id["m_doc"]["role_label"] == "单证"
+
+        # Queue now shows ONLY m_boss
+        m_list = client.get("/api/v2/merchants", params={"account_id": "acc1", "stage": "everything"}).json()
+        assert [x["contact_id"] for x in m_list["items"]] == ["m_boss"]
+
+        # Even if m_doc is later unlinked, todos and follow_up_logs stay permanently on m_boss!
+        assert client.delete(
+            "/api/v2/merchants/m_boss/company-links/m_doc",
+            params={"account_id": "acc1"},
+        ).status_code == 200
+
+        todos_after = client.get("/api/v2/merchants/m_boss/todos", params={"account_id": "acc1"}).json()["items"]
+        assert any(t["title"] == "催周五截单装箱单" and t["status"] == "open" for t in todos_after)
+
+        logs_after = client.get("/api/v2/merchants/m_boss/logs", params={"account_id": "acc1"}).json()["items"]
+        assert len(logs_after) == 1
+        assert "已发德国海派报价" in logs_after[0]["note"]
+
+
+def test_unlink_cleanly_splits_member_orders_and_reconciles_both_cards_atomically(tmp_path):
+    """When unconverted merchant A accidentally links ordered merchant B (whose EU-FH order was in B's private chat),
+    unlinking B MUST re-attribute B's order back to B, revert A to unconverted stage, and restore B as '备货中'.
+    Also verifies atomic_transaction rolls back completely on mid-operation failure.
+    """
+    import pytest
+    from wechat_agent.v2.company_links import atomic_transaction, link_company_member
+
+    db_path = tmp_path / "archive.sqlite3"
+    conn = open_db(db_path)
+    migrate(conn)
+    _seed_workspace(conn)
+
+    # Set up unconverted merchant A ('m_doc', 0 orders, route_quote='德国海派13.5/kg', stage='询价中')
+    conn.execute(
+        """
+        UPDATE merchant_cards
+        SET stage = '询价中', stage_locked = 0, route_quote = '德国海派13.5/kg'
+        WHERE account_id = 'acc1' AND contact_id = 'm_doc'
+        """
+    )
+    # Put an EU-FH order strictly in m_ops's private chat
+    conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES ('acc1', 'm_ops', 'private', '小李')")
+    conn.execute(
+        "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
+        "VALUES ('acc1', 'msg_ops_private_order', 'm_ops', 'm_ops', '2026-12-10T07:00:00Z', 'text', '我这边单独走了一票 EU-FH2612109999 卡航', 'r1', '{}')"
+    )
+    conn.commit()
+
+    # 1) Verify atomic_transaction rolls back 100% if an error occurs mid-transaction
+    with pytest.raises(RuntimeError):
+        with atomic_transaction(conn):
+            link_company_member(conn, "acc1", "m_doc", "m_ops", now="2026-12-10T08:00:00Z")
+            raise RuntimeError("simulated mid-transaction failure")
+
+    still_zero = conn.execute("SELECT COUNT(*) FROM merchant_company_links WHERE account_id = 'acc1'").fetchone()[0]
+    assert still_zero == 0
+    conn.close()
+
+    with TestClient(create_app(Settings(data_dir=tmp_path), Services(auto_run=False))) as client:
+        # 2) Link m_ops under m_doc -> m_doc shares m_ops's EU-FH order and advances to '备货中'
+        linked = client.post(
+            "/api/v2/merchants/m_doc/company-links",
+            json={"account_id": "acc1", "member_contact_id": "m_ops"},
+        )
+        assert linked.status_code == 200
+        assert linked.json()["card"]["stage"] == "备货中"
+        assert linked.json()["card"]["shipment_batch_count"] == 1
+
+        # 3) Now unlink m_ops from m_doc -> m_ops's private order splits back to m_ops,
+        #    m_doc reverts from auto-promoted '备货中' back to '询价中', and m_ops is restored as '备货中'!
+        unlinked = client.delete(
+            "/api/v2/merchants/m_doc/company-links/m_ops",
+            params={"account_id": "acc1"},
+        )
+        assert unlinked.status_code == 200
+        res_body = unlinked.json()
+        assert res_body["card"]["contact_id"] == "m_doc"
+        assert res_body["card"]["stage"] == "询价中"
+        assert res_body["card"]["shipment_batch_count"] == 0
+
+        assert res_body["unlinked_card"]["contact_id"] == "m_ops"
+        assert res_body["unlinked_card"]["stage"] == "备货中"
+        assert res_body["unlinked_card"]["shipment_batch_count"] == 1
+
+
+def test_review_regressions_cluster_dedupe_role_detach_savepoint_and_custom_remark_messages(tmp_path):
+    """Regression coverage for code review findings:
+    - #1 & #7: LLM refresh on primary does NOT duplicate linked member's EU-FH order/intent or resurrect dismissed member AI todos;
+    - #2: Reclassifying a primary contact to provider promotes a surviving linked merchant instead of orphaning it;
+    - #3: atomic_transaction rolls back via SAVEPOINT even when conn.in_transaction is already True;
+    - #8: GET /api/contacts/{id}/messages displays custom_remark in message bubbles;
+    - #9: Manual EU-FH order creation checks cluster-wide uniqueness and advances unconverted primary card to '备货中'.
+    """
+    import asyncio
+    import pytest
+    from wechat_agent.v2.company_links import atomic_transaction, link_company_member
+    from wechat_agent.v2.summarizer import refresh_merchant_card
+
+    db_path = tmp_path / "archive.sqlite3"
+    conn = open_db(db_path)
+    migrate(conn)
+    _seed_workspace(conn)
+
+    # #3: Verify nested SAVEPOINT rollback when conn.in_transaction is already True
+    conn.execute("UPDATE merchant_cards SET blocker = '外层未提交修改' WHERE contact_id = 'm_boss'")
+    assert conn.in_transaction is True
+    with pytest.raises(RuntimeError):
+        with atomic_transaction(conn):
+            link_company_member(conn, "acc1", "m_boss", "m_ops", now="2026-12-10T08:00:00Z")
+            raise RuntimeError("nested savepoint failure")
+    assert conn.execute("SELECT COUNT(*) FROM merchant_company_links").fetchone()[0] == 0
+    assert conn.execute("SELECT blocker FROM merchant_cards WHERE contact_id = 'm_boss'").fetchone()[0] == "外层未提交修改"
+    conn.rollback()
+
+    # Seed member m_ops private EU-FH order + dismissed AI todo on m_ops
+    conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES ('acc1', 'm_ops', 'private', '小李')")
+    conn.execute(
+        "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
+        "VALUES ('acc1', 'msg_ops_ord2', 'm_ops', 'm_ops', '2026-12-10T07:30:00Z', 'text', '新下一单 EU-FH2612107777 海运', 'r1', '{}')"
+    )
+    conn.execute(
+        "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, evidence_msg_id, dedupe_key) "
+        "VALUES ('td_ops_dis', 'acc1', 'm_ops', '旧忽略事项', 'dismissed', 'ai', 'msg_2', 'ai|msg_2|old')"
+    )
+    conn.commit()
+    conn.close()
+
+    with TestClient(create_app(Settings(data_dir=tmp_path), Services(auto_run=False))) as client:
+        # #8: Set custom_remark on m_boss and verify message bubbles render custom_remark
+        assert client.patch(
+            "/api/v2/contacts/m_boss/remark",
+            json={"account_id": "acc1", "custom_remark": "喜盈张总"},
+        ).status_code == 200
+        msgs = client.get(
+            "/api/contacts/m_boss/messages",
+            params={"account_id": "acc1"},
+        )
+        assert msgs.status_code == 200
+        m1_bubble = next(item for item in msgs.json()["items"] if item["message_id"] == "msg_1")
+        assert m1_bubble["sender"]["display_name"] == "喜盈张总"
+
+        # Link m_ops and m_doc under m_boss
+        assert client.post(
+            "/api/v2/merchants/m_boss/company-links",
+            json={"account_id": "acc1", "member_contact_id": "m_ops"},
+        ).status_code == 200
+        assert client.post(
+            "/api/v2/merchants/m_boss/company-links",
+            json={"account_id": "acc1", "member_contact_id": "m_doc"},
+        ).status_code == 200
+
+    # #1 & #7: Run LLM refresh on m_boss returning the same EU-FH2612107777 order + todo on dismissed msg_2
+    conn2 = open_db(db_path)
+
+    async def fake_llm(_conn, _acc, _creds, _sys, _user, **_kw):
+        return {
+            "has_business_update": True,
+            "stage": "方案对接",
+            "goods_summary": "200箱灯具",
+            "route_quote": "德国海派13.5/kg",
+            "blocker": "",
+            "summary": "运营小李已下海运单",
+            "evidence_msg_ids": ["msg_1", "msg_ops_ord2"],
+            "demand_entries": [
+                {
+                    "event_date": "2026-12-10",
+                    "category": "发货批次",
+                    "order_no": "EU-FH2612107777",
+                    "channel": "海运",
+                    "summary": "200箱灯具德国海运已出单",
+                    "evidence_msg_ids": ["msg_ops_ord2"],
+                }
+            ],
+            "suggested_todos": [
+                {
+                    "title": "不应复活的已忽略待办",
+                    "due_date": None,
+                    "evidence_msg_id": "msg_2",
+                }
+            ],
+        }
+
+    asyncio.run(refresh_merchant_card(conn2, ContactKey(account_id="acc1", contact_id="m_boss"), None, force=True, caller=fake_llm))
+    ord_rows = conn2.execute(
+        "SELECT contact_id, summary FROM merchant_demand_entries WHERE account_id='acc1' AND order_no='EU-FH2612107777'"
+    ).fetchall()
+    # Strictly 1 row (no duplicate on m_boss!), owned by m_ops with enriched summary
+    assert len(ord_rows) == 1
+    assert ord_rows[0]["contact_id"] == "m_ops"
+    assert ord_rows[0]["summary"] == "200箱灯具德国海运已出单"
+    conn2.close()
+
+    with TestClient(create_app(Settings(data_dir=tmp_path), Services(auto_run=False))) as client:
+        # #9: Attempting to manually create duplicate EU-FH2612107777 on m_boss returns 409 across cluster
+        dup_manual = client.post(
+            "/api/v2/merchants/m_boss/demand-entries",
+            json={
+                "account_id": "acc1",
+                "event_date": "2026-12-10",
+                "category": "发货批次",
+                "order_no": "EU-FH2612107777",
+                "channel": "海运",
+                "summary": "重复手工录入",
+            },
+        )
+        assert dup_manual.status_code == 409
+
+        # #2: Reclassifying primary m_boss to 'provider' promotes surviving merchant m_ops to primary instead of orphaning m_ops & m_doc!
+        role_res = client.post(
+            "/api/v2/contacts/roles",
+            json={"account_id": "acc1", "contact_ids": ["m_boss"], "role": "provider"},
+        )
+        assert role_res.status_code == 200
+        promoted_card = role_res.json()["promoted_primary_card"]
+        assert promoted_card is not None
+        assert promoted_card["contact_id"] == "m_ops"
+        assert [m["contact_id"] for m in promoted_card["linked_members"]] == ["m_doc"]
+
+        m_list_after = client.get("/api/v2/merchants", params={"account_id": "acc1", "stage": "everything"}).json()
+        assert [x["contact_id"] for x in m_list_after["items"]] == ["m_ops"]

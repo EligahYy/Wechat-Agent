@@ -21,6 +21,7 @@ from ..storage.db import SCHEMA_VERSION, migrate, open_db
 from .adapter import SourceError, WXCLIAdapter
 from .probe import SourceConfig, _message_issue
 from .repository import archive_metadata, archive_page, cancellation_requested, transaction
+from ..v2.privacy_purge import load_purged_contact_ids
 
 
 class SyncResult(BaseModel):
@@ -84,6 +85,9 @@ async def sync_scope(conn, source, scope, cancellation, *, conversation_ids=None
         raise SourceError("archive_requires_idle_connection")
     if source.account_id != scope.account_id:
         raise SourceError("source_account_mismatch")
+    purged_ids = load_purged_contact_ids(conn, scope.account_id)
+    if scope.contact_id is not None and scope.contact_id in purged_ids:
+        raise SourceError("source_contact_unavailable")
     if cancellation_requested(conn, scope.account_id, cancellation):
         result.gaps = ["source_sync_stopped"]
         result.stopped = True
@@ -103,6 +107,21 @@ async def sync_scope(conn, source, scope, cancellation, *, conversation_ids=None
             return result
         people = await source.contacts()
         rooms = await source.conversations()
+        if purged_ids:
+            people = [p for p in people if p.key.contact_id not in purged_ids]
+            cleaned_rooms = []
+            for room in rooms:
+                if room.kind != "group" and room.conversation_id in purged_ids:
+                    continue
+                if room.kind == "group":
+                    room = room.model_copy(
+                        update={
+                            "member_ids": [m for m in room.member_ids if m not in purged_ids],
+                            "name_evidence": [e for e in room.name_evidence if e.contact_id not in purged_ids],
+                        }
+                    )
+                cleaned_rooms.append(room)
+            rooms = cleaned_rooms
         metadata = report.facts.get('metadata')
         if metadata:
             metadata = {**metadata, 'source_version': report.facts.get('cli_version')}

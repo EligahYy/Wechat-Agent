@@ -7,6 +7,8 @@ import sqlite3
 import uuid
 
 from ..time_utils import beijing_day_str, beijing_today
+from ..contacts.conversations import resolve_contact_conversations
+from ..source.contracts import ContactKey
 from .company_links import (
     load_company_link_maps,
     resolve_cluster_conversations,
@@ -148,7 +150,7 @@ def reconcile_single_unverified_intent(
     return True
 
 
-def _advance_card_on_new_order(
+def advance_card_on_new_order(
     conn: sqlite3.Connection,
     account_id: str,
     contact_id: str,
@@ -190,10 +192,32 @@ def _advance_card_on_new_order(
     return woken
 
 
+def resolve_cluster_msg_owner(
+    msg: sqlite3.Row,
+    primary_id: str,
+    cluster_ids: list[str],
+    rooms_by_member: dict[str, set[str]],
+) -> str:
+    conv_id = msg["conversation_id"]
+    sender_id = msg["sender_id"]
+    cluster_set = set(cluster_ids)
+    if conv_id in cluster_set:
+        return conv_id
+    if sender_id in cluster_set:
+        return sender_id
+    if conv_id not in rooms_by_member.get(primary_id, set()):
+        for mid in cluster_ids:
+            if mid != primary_id and conv_id in rooms_by_member.get(mid, set()):
+                return mid
+    return primary_id
+
+
 def backfill_merchant_shipments(
     conn: sqlite3.Connection,
     account_id: str,
     contact_id: str | None = None,
+    *,
+    commit: bool = True,
 ) -> dict[str, int]:
     """Scan local SQLite messages chronologically and lock first-seen EU-FH batches."""
     member_to_primary, primary_to_members = load_company_link_maps(conn, account_id)
@@ -218,7 +242,11 @@ def backfill_merchant_shipments(
     for cid in merchant_ids:
         cluster_ids = [cid, *primary_to_members.get(cid, [])]
         cluster_set = set(cluster_ids)
-        conv_ids = sorted(resolve_cluster_conversations(conn, account_id, cluster_ids))
+        rooms_by_member = {
+            mid: resolve_contact_conversations(conn, ContactKey(account_id=account_id, contact_id=mid))
+            for mid in cluster_ids
+        }
+        conv_ids = sorted(set().union(*rooms_by_member.values()) if rooms_by_member else set())
         if not conv_ids:
             continue
         placeholders = ",".join("?" for _ in conv_ids)
@@ -285,6 +313,7 @@ def backfill_merchant_shipments(
                     continue
                 summary = _compact_snippet(body, order_no)
                 dedupe_key = f"order:{order_no}"
+                owner_cid = resolve_cluster_msg_owner(msg, cid, cluster_ids, rooms_by_member)
                 cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO merchant_demand_entries (
@@ -296,7 +325,7 @@ def backfill_merchant_shipments(
                     (
                         f"de-{uuid.uuid4().hex[:12]}",
                         account_id,
-                        cid,
+                        owner_cid,
                         event_date,
                         summary,
                         json.dumps([msg_id], ensure_ascii=False),
@@ -309,10 +338,11 @@ def backfill_merchant_shipments(
                     existing_orders.add(order_no)
                     orders_inserted += 1
                     reconcile_single_unverified_intent(conn, account_id, cid, order_no, event_date)
-                    if _advance_card_on_new_order(conn, account_id, cid, msg["sent_at"]):
+                    if advance_card_on_new_order(conn, account_id, cid, msg["sent_at"]):
                         merchants_woken += 1
 
-    conn.commit()
+    if commit:
+        conn.commit()
     return {
         "merchants_scanned": len(merchant_ids),
         "orders_found": orders_found,

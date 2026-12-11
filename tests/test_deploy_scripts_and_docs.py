@@ -1,0 +1,143 @@
+"""TDD verification for one-click macOS deployment/startup scripts and local edition documentation."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+
+import pytest
+
+from wechat_agent.storage.db import SCHEMA_VERSION
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_deploy_module():
+    script_path = REPO_ROOT / "scripts/deploy-local.py"
+    assert script_path.is_file(), f"Missing {script_path}"
+    spec = importlib.util.spec_from_file_location("deploy_local", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_deploy_script_writes_and_preserves_loopback_source_config(tmp_path):
+    mod = load_deploy_module()
+    cfg_path = tmp_path / ".local/config/source.json"
+
+    # 1) Fresh write with explicit wxid and loopback base_url
+    result = mod.ensure_source_config(
+        cfg_path,
+        account_id="wxid_eu_seller_01",
+        base_url="http://127.0.0.1:9100",
+        overwrite_account=False,
+    )
+    assert cfg_path.is_file()
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["expected_account_id"] == "wxid_eu_seller_01"
+    assert saved["base_url"] == "http://127.0.0.1:9100"
+    assert result["expected_account_id"] == "wxid_eu_seller_01"
+
+    # 2) Existing config is preserved when account_id is omitted
+    saved["token_env"] = "WX_CLI_TOKEN"
+    cfg_path.write_text(json.dumps(saved, indent=2) + "\n", encoding="utf-8")
+    preserved = mod.ensure_source_config(cfg_path, account_id=None, base_url=None, overwrite_account=False)
+    assert preserved["expected_account_id"] == "wxid_eu_seller_01"
+    assert preserved["token_env"] == "WX_CLI_TOKEN"
+
+    # 3) Non-loopback URL is strictly rejected
+    with pytest.raises(ValueError):
+        mod.ensure_source_config(
+            tmp_path / "bad.json",
+            account_id="wxid_eu_seller_01",
+            base_url="http://192.168.1.99:9100",
+            overwrite_account=True,
+        )
+
+
+def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_schema_37(tmp_path):
+    mod = load_deploy_module()
+
+    # Verify idempotent wx-cli installation check via manifest + binary sha256
+    manifest = {
+        "version": "0.7.4+wechat-agent.2",
+        "base_commit": "7bed9e7",
+        "patch_sha256": "patch123",
+    }
+    managed_dir = tmp_path / ".local/tools/wx-cli/0.7.4+wechat-agent.2"
+    bin_path = managed_dir / "bin/wx-cli"
+    bin_path.parent.mkdir(parents=True)
+    bin_path.write_bytes(b"#!/bin/sh\necho 'wx-cli 0.7.4+wechat-agent.2'\n")
+    bin_path.chmod(0o755)
+    bin_sha = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+    (managed_dir / "installed.json").write_text(
+        json.dumps(
+            {
+                "base_commit": "7bed9e7",
+                "patch_sha256": "patch123",
+                "binary_sha256": bin_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod.is_wx_cli_already_installed(managed_dir, manifest) is True
+
+    # Tampered binary hash triggers rebuild requirement
+    bin_path.write_bytes(b"modified")
+    assert mod.is_wx_cli_already_installed(managed_dir, manifest) is False
+
+    # Verify node version parser enforces >= 24.14.1
+    assert mod.parse_and_check_node_version("v24.14.1") == (True, "24.14.1")
+    assert mod.parse_and_check_node_version("v24.15.0") == (True, "24.15.0")
+    assert mod.parse_and_check_node_version("v22.11.0")[0] is False
+
+    # Verify database migration initializes archive.sqlite3 at latest SCHEMA_VERSION (37)
+    data_dir = tmp_path / "app_support"
+    db_path, ver = mod.initialize_local_database(data_dir)
+    assert db_path == data_dir / "archive.sqlite3"
+    assert ver == SCHEMA_VERSION == 37
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
+        assert row == (37,)
+
+
+def test_shell_scripts_syntax_and_documentation_completeness():
+    shell_scripts = [
+        REPO_ROOT / "scripts/deploy-local.sh",
+        REPO_ROOT / "scripts/start-local.sh",
+        REPO_ROOT / "scripts/install-wx-cli.sh",
+    ]
+    for script in shell_scripts:
+        assert script.is_file(), f"Expected script missing: {script}"
+        subprocess.run(["bash", "-n", str(script)], check=True)
+
+    required_docs = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "docs/README.md",
+        REPO_ROOT / "docs/FEATURES.md",
+        REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/MAC_SETUP.md",
+        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
+        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
+        REPO_ROOT / "docs/STATUS.md",
+    ]
+    for doc in required_docs:
+        assert doc.is_file(), f"Expected documentation missing: {doc}"
+        text = doc.read_text(encoding="utf-8")
+        assert len(text.strip()) > 300, f"Documentation unexpectedly short: {doc}"
+
+    # Verify all relative Markdown links in README.md and docs/*.md resolve to real files
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)")
+    for doc in required_docs:
+        text = doc.read_text(encoding="utf-8")
+        for target in link_re.findall(text):
+            target = target.strip()
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            resolved = (doc.parent / target).resolve()
+            assert resolved.exists(), f"Broken relative link '{target}' in {doc} -> {resolved}"

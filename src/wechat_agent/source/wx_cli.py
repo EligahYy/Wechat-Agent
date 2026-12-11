@@ -3,13 +3,31 @@
 from datetime import datetime, timezone
 import hashlib
 import json
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from pydantic import AwareDatetime, BaseModel, Field, StrictBool, StrictInt, ValidationInfo, field_validator, model_validator
 from typing import Literal
 
 from .contracts import MessageRecord
 from ..identities import is_person_identifier
+
+
+def parse_wx_cli_media_attachment_id(attachment_id: str) -> tuple[str, int] | None:
+    """Parse 'media:wx-cli:<url_encoded_talker>:<server_id>' into (talker, server_id)."""
+    prefix = "media:wx-cli:"
+    if not isinstance(attachment_id, str) or not attachment_id.startswith(prefix):
+        return None
+    rest = attachment_id[len(prefix):]
+    encoded_talker, sep, raw_sid = rest.rpartition(":")
+    if not sep or not encoded_talker or not raw_sid.isdigit():
+        return None
+    server_id = int(raw_sid)
+    if server_id <= 0:
+        return None
+    talker = unquote(encoded_talker).strip()
+    if not talker or "/" in talker or "\\" in talker or ".." in talker:
+        return None
+    return talker, server_id
 
 
 class Account(BaseModel):
