@@ -1,6 +1,6 @@
 # 前端开发
 
-前端使用 React、TypeScript、Vite 与 Motion，运行环境为 Node 24.14.1 或更高的 24.x。以下命令从仓库根目录执行。
+前端使用 React、TypeScript、Vite 与 Motion，运行环境为 Node.js 24.14.1+。以下命令从仓库根目录执行。
 
 ```sh
 npm --prefix frontend ci --engine-strict

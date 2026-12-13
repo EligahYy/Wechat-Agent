@@ -183,3 +183,15 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
         REPO_ROOT / "docs/STATUS.md",
     ]:
         assert f"Schema {SCHEMA_VERSION}" in must_mention_38.read_text(encoding="utf-8")
+
+    # Node engine in package.json must align with deploy-local.py (>=24.14.1 without <25 cap breaking Homebrew node)
+    assert pkg_json["engines"]["node"] == ">=24.14.1"
+
+    # USER_GUIDE.md must focus on operator SOP and delegate installation details to MAC_SETUP.md without copy-paste duplication
+    ug_text = (REPO_ROOT / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
+    assert "MAC_SETUP.md" in ug_text
+    assert "brew install python@3.12" not in ug_text
+
+    # start-local.sh must auto-rebuild frontend/dist when frontend/src is newer than dist/index.html
+    start_sh = (REPO_ROOT / "scripts/start-local.sh").read_text(encoding="utf-8")
+    assert "-newer" in start_sh

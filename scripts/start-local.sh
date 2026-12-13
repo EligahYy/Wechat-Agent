@@ -87,10 +87,34 @@ PY
 
 IFS='|' read -r WX_BASE_URL WX_HOST WX_PORT WX_ACCOUNT <<< "$SOURCE_INFO"
 
+NEED_FE_BUILD="0"
 if [[ ! -f "$PROJECT_ROOT/frontend/dist/index.html" ]]; then
-  echo "==> 未检测到前端构建产物，正在执行 npm run build…"
+  NEED_FE_BUILD="1"
+elif [[ -n "$(find "$PROJECT_ROOT/frontend/src" "$PROJECT_ROOT/frontend/index.html" "$PROJECT_ROOT/frontend/package.json" -newer "$PROJECT_ROOT/frontend/dist/index.html" -print -quit 2>/dev/null)" ]]; then
+  NEED_FE_BUILD="1"
+fi
+
+if [[ "$NEED_FE_BUILD" == "1" ]]; then
+  echo "==> 检测到前端源码更新或首次启动，正在自动构建前端生产静态包…"
   npm --prefix "$PROJECT_ROOT/frontend" run build
 fi
+
+# 启动前幂等校验并平滑升级本地 SQLite 数据库至最新 Schema
+DB_STATUS="$("$VENV_PY" - <<'PY'
+import sys
+from contextlib import closing
+from pathlib import Path
+sys.path.insert(0, str(Path("src").resolve()))
+from wechat_agent.config import Settings
+from wechat_agent.storage.db import SCHEMA_VERSION, migrate, open_db
+settings = Settings.load()
+db_path = settings.data_dir / "archive.sqlite3"
+with closing(open_db(db_path)) as conn:
+    migrate(conn)
+print(f"Schema {SCHEMA_VERSION} ({db_path})")
+PY
+)"
+echo "==> 本地数据库就绪: $DB_STATUS"
 
 WX_PID=""
 APP_PID=""
@@ -143,7 +167,7 @@ if [[ "$BACKEND_ONLY" == "0" ]]; then
 fi
 
 APP_URL="http://$APP_HOST:$APP_PORT"
-echo "==> 正在启动 EU Desk 工作台 ($APP_URL) — 按 Ctrl+C 一键停止全部服务…"
+echo "==> 正在启动 EU Desk v1.0.0 工作台 ($APP_URL) — 按 Ctrl+C 一键停止全部服务…"
 "$VENV_PY" -m uvicorn wechat_agent.api.app:app_factory --factory \
   --host "$APP_HOST" --port "$APP_PORT" &
 APP_PID="$!"

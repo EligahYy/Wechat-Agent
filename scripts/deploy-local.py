@@ -210,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.run_tests:
         _step("5/5 执行全量前后端自动化回归测试")
-        subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=ROOT, check=True)
+        subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, check=True)
         if not args.skip_frontend:
             subprocess.run(["npm", "--prefix", str(ROOT / "frontend"), "run", "test:unit", "--", "--run"], cwd=ROOT, check=True)
         print("  - 前后端测试全部通过！")
@@ -219,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "\n============================================================\n"
-        "EU Desk 本地版部署就绪！\n"
+        "EU Desk v1.0.0 本地版部署就绪！\n"
         f"  - 数据库版本 : Schema {schema_ver} ({db_path})\n"
         f"  - 数据源配置 : {cfg_path} -> {bound_wxid}\n"
         "  - 一键启动   : bash scripts/start-local.sh\n"
