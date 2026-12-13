@@ -1,4 +1,4 @@
-# Mac 安装、环境初始化与运维指南（EU Desk v1.0.0）
+# Mac 安装、环境初始化与运维指南（EU Desk v1.0.1）
 
 本文档唯一负责 **macOS 环境依赖准备、首次一键初始化、版本升级、手动调试启动与数据库备份迁移**。完成部署后的日常促单业务操作请直接阅读 **[日常操作手册（USER_GUIDE.md）](USER_GUIDE.md)**。
 
@@ -39,7 +39,7 @@ bash scripts/start-local.sh
 ```
 
 `start-local.sh` 内置三项自动化保障：
-- **环境与进程托管**：自动注入 `/opt/homebrew/bin` 与 `FFMPEG_PATH`，拉起（或复用已在运行的）`wx-cli` 服务，随后启动 `EU Desk v1.0.0` 并自动打开浏览器 <http://127.0.0.1:8766>；按 `Ctrl+C` 同时安全关闭 Web 服务与随脚本拉起的 `wx-cli`；
+- **环境与进程托管**：自动注入 `/opt/homebrew/bin` 与 `FFMPEG_PATH`，拉起（或复用已在运行的）`wx-cli` 服务，随后启动 `EU Desk v1.0.1` 并自动打开浏览器 <http://127.0.0.1:8766>；按 `Ctrl+C` 同时安全关闭 Web 服务与随脚本拉起的 `wx-cli`；
 - **前端源码变更自动重编**：`git pull` 更新代码后直接运行 `start-local.sh` 时，若检测到 `frontend/src` 或 `package.json` 比 `frontend/dist` 更新，会自动重新执行 `npm run build`，杜绝前后端版本错位；
 - **启动前幂等数据库迁移**：每次启动自动核验并平滑升级本地 `archive.sqlite3` 至最新 **Schema 38**。
 - 支持 `--no-open`（不自动弹浏览器）、`--port 8777`（自定义端口）、`--account wxid_xxx`（换绑微信号）、`--backend-only`（仅启动 Web 后端，适合离线浏览归档库）。

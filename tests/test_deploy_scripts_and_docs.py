@@ -149,13 +149,13 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
     from wechat_agent.config import Settings
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.0.0"
+    assert pyproject["project"]["version"] == "1.0.1"
 
     pkg_json = json.loads((REPO_ROOT / "frontend/package.json").read_text(encoding="utf-8"))
-    assert pkg_json["version"] == "1.0.0"
+    assert pkg_json["version"] == "1.0.1"
 
     app = create_app(Settings(data_dir=tmp_path), Services(auto_run=False))
-    assert app.version == "1.0.0"
+    assert app.version == "1.0.1"
 
     schema_docs = [
         REPO_ROOT / "README.md",
@@ -195,3 +195,18 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
     # start-local.sh must auto-rebuild frontend/dist when frontend/src is newer than dist/index.html
     start_sh = (REPO_ROOT / "scripts/start-local.sh").read_text(encoding="utf-8")
     assert "-newer" in start_sh
+
+    for v101_doc in [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "docs/README.md",
+        REPO_ROOT / "docs/FEATURES.md",
+        REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/MAC_SETUP.md",
+        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
+        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
+        REPO_ROOT / "docs/STATUS.md",
+    ]:
+        dtext = v101_doc.read_text(encoding="utf-8")
+        assert "v1.0.1" in dtext, f"Missing v1.0.1 in {v101_doc}"
+        assert "v1.0.0" not in dtext, f"Stale v1.0.0 in {v101_doc}"

@@ -1,6 +1,6 @@
 # 本项目开发约定
 
-## 产品依据（EU Desk v1.0.0）
+## 产品依据（EU Desk v1.0.1）
 
 以 `docs/README.md` 指向的当前文档为准，用户后续明确调整优先。
 
@@ -18,7 +18,7 @@
 每次开始本项目工作，先读取 `.agents/skills/superpowers-using-superpowers/SKILL.md`，再按任务读取适用技能。若文件缺失，先执行 `bash scripts/install-superpowers.sh`；网络不通时说明实际缺失，不假装技能已加载。
 
 - 审查批注用 `receiving-code-review`，故障排查用 `systematic-debugging`，开发使用 `test-driven-development`，结束前使用 `verification-before-completion`。
-- 用户明确要求的范围和权限优先于技能默认动作。本地稳定版（`v1.0.0`）统一收口在 `main`，待推送稳定版本后切新分支推进多用户 `server` 版。
+- 用户明确要求的范围和权限优先于技能默认动作。本地稳定版（`v1.0.1`）统一收口在 `main`，待推送稳定版本后切新分支推进多用户 `server` 版。
 
 ## 云端开发与本地验证
 

@@ -167,7 +167,7 @@ if [[ "$BACKEND_ONLY" == "0" ]]; then
 fi
 
 APP_URL="http://$APP_HOST:$APP_PORT"
-echo "==> 正在启动 EU Desk v1.0.0 工作台 ($APP_URL) — 按 Ctrl+C 一键停止全部服务…"
+echo "==> 正在启动 EU Desk v1.0.1 工作台 ($APP_URL) — 按 Ctrl+C 一键停止全部服务…"
 "$VENV_PY" -m uvicorn wechat_agent.api.app:app_factory --factory \
   --host "$APP_HOST" --port "$APP_PORT" &
 APP_PID="$!"

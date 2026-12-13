@@ -219,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "\n============================================================\n"
-        "EU Desk v1.0.0 本地版部署就绪！\n"
+        "EU Desk v1.0.1 本地版部署就绪！\n"
         f"  - 数据库版本 : Schema {schema_ver} ({db_path})\n"
         f"  - 数据源配置 : {cfg_path} -> {bound_wxid}\n"
         "  - 一键启动   : bash scripts/start-local.sh\n"
