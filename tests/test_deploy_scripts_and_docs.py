@@ -413,3 +413,18 @@ def test_deploy_and_start_scripts_eliminate_silent_pip_hang_and_auto_bind_wxid()
     # start-local.sh must auto-bind detected current_account.wxid when WX_ACCOUNT is initially empty
     assert "current_account" in start_sh
     assert "自动识别并绑定" in start_sh
+
+
+def test_python_version_range_supports_311_to_313_with_lock_fallback():
+    import tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["requires-python"] == ">=3.11,<3.14"
+
+    deploy_sh = (REPO_ROOT / "scripts/deploy-local.sh").read_text(encoding="utf-8")
+    assert "(3, 11) <= sys.version_info[:2] < (3, 14)" in deploy_sh
+    for candidate in ("python3.12", "python3.13", "python3.11", "python3"):
+        assert candidate in deploy_sh
+    assert "requirements-dev.lock" in deploy_sh
+    assert "--require-hashes" in deploy_sh
+    assert ".[dev]" in deploy_sh

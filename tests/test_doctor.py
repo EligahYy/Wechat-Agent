@@ -37,7 +37,7 @@ def test_default_diagnostics_do_not_connect_or_create_data(tmp_path, monkeypatch
 
     data_dir = tmp_path / "not-created"
     report = build_report(data_dir=data_dir, source=None, model=None)
-    assert report["runtime"]["status"] == ("passed" if sys.version_info >= (3, 12) else "failed")
+    assert report["runtime"]["status"] == ("passed" if (3, 11) <= sys.version_info[:2] < (3, 14) else "failed")
     assert not data_dir.exists()
 
 
@@ -94,3 +94,22 @@ def test_cli_writes_report_to_path_with_spaces_without_leaking_environment(tmp_p
     assert report["media"]["status"] == "pending"
     assert "never-print-this-key" not in output.read_text(encoding="utf-8")
     assert "never-print-this-key" not in result.stdout + result.stderr
+
+
+def test_collect_runtime_accepts_python_311_to_313_and_rejects_outside_range(monkeypatch):
+    from wechat_agent.doctor import collect_runtime
+
+    for ver, expected_ok in [
+        ((3, 10, 14), False),
+        ((3, 11, 2), True),
+        ((3, 12, 13), True),
+        ((3, 13, 1), True),
+        ((3, 14, 0), False),
+    ]:
+        monkeypatch.setattr(sys, "version_info", ver)
+        report = collect_runtime()
+        assert report["status"] == ("passed" if expected_ok else "failed"), ver
+        if expected_ok:
+            assert report["gaps"] == []
+        else:
+            assert report["gaps"] == ["python_3_11_to_3_13_required"]

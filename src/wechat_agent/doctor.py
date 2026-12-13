@@ -30,7 +30,7 @@ def _redact(value):
 
 
 def collect_runtime() -> dict:
-    supported = sys.version_info[:2] == (3, 12)
+    supported = (3, 11) <= sys.version_info[:2] < (3, 14)
     return {
         "component": "runtime",
         "status": "passed" if supported else "failed",
@@ -39,7 +39,7 @@ def collect_runtime() -> dict:
             "platform": platform.system(),
             "architecture": platform.machine(),
         },
-        "gaps": [] if supported else ["python_3_12_required"],
+        "gaps": [] if supported else ["python_3_11_to_3_13_required"],
     }
 
 

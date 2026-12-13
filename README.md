@@ -81,7 +81,7 @@ Wechat-Agent/
 
 ## Mac 一键部署与日常启动
 
-环境基线：**macOS**、**Python 3.12+**、**Node.js 24.14.1+**（推荐 `brew install python@3.12 node ffmpeg rust`，详见 [docs/MAC_SETUP.md](docs/MAC_SETUP.md)）。
+环境基线：**macOS**、**Python 3.11 ~ 3.13**（推荐 3.12）、**Node.js 24.14.1+**（推荐 `brew install python@3.12 node ffmpeg rust`，详见 [docs/MAC_SETUP.md](docs/MAC_SETUP.md)）。
 
 ```bash
 # 1. 首次一键部署安装（自动建 .venv、实时进度装锁定依赖、编译补丁版 wx-cli、自动识别当前登录微信 wxid 并回车绑定、构建前端、迁移 Schema 38 数据库）
