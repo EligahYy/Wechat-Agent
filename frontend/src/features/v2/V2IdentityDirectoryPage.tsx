@@ -250,7 +250,7 @@ export function V2IdentityDirectoryPage({
           suggested_role: nextRole === "merchant" ? ("merchant" as Role) : item.suggested_role,
           suggested_reason: nextRole === "merchant" ? "" : item.suggested_reason,
           is_suspected: nextSuspected,
-          stage: nextRole === "merchant" ? item.stage || "待破冰" : null,
+          stage: nextRole === "merchant" ? item.stage || "新建联" : null,
         };
       });
       return {

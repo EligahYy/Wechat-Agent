@@ -56,11 +56,11 @@ def _seed_identity_db(conn):
     # m_suspected & m_actually_provider currently flagged by AI with non-merchant suggested_role
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, suggested_role, role_reason, summary, analysis_version) "
-        "VALUES ('acc1', 'm_suspected', '待破冰', 'unknown', '仅寒暄无货量', '待破冰', 2)"
+        "VALUES ('acc1', 'm_suspected', '新建联', 'unknown', '仅寒暄无货量', '新建联', 2)"
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, suggested_role, role_reason, summary, analysis_version) "
-        "VALUES ('acc1', 'm_actually_provider', '待破冰', 'provider', '发送欧洲卡航同行底价表', '待破冰', 2)"
+        "VALUES ('acc1', 'm_actually_provider', '新建联', 'provider', '发送欧洲卡航同行底价表', '新建联', 2)"
     )
     conn.execute(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) "
@@ -73,7 +73,7 @@ def _seed_identity_db(conn):
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked, summary, analysis_version) "
-        "VALUES ('acc1', 'm_invalid', '无效', 1, '之前误点无效', 2)"
+        "VALUES ('acc1', 'm_invalid', '暂缓', 1, '之前误点无效', 2)"
     )
     conn.commit()
 
@@ -213,8 +213,8 @@ def test_v2_contacts_directory_filters_lurkers_by_default_and_reactivate_restore
 
         r_wake_invalid = client.patch(
             "/api/v2/merchants/m_invalid",
-            json={"account_id": "acc1", "stage": "待破冰", "stage_locked": False},
+            json={"account_id": "acc1", "stage": "新建联", "stage_locked": False},
         )
         assert r_wake_invalid.status_code == 200
-        assert r_wake_invalid.json()["stage"] == "待破冰"
+        assert r_wake_invalid.json()["stage"] == "新建联"
         assert r_wake_invalid.json()["follow_up_status"] != "archived"

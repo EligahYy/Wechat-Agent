@@ -26,9 +26,9 @@ def _seed_workspace(conn):
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, nickname, is_self, role) VALUES ('acc1', 'm_doc', '喜盈单证阿强', '阿强', 0, 'merchant')")
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, nickname, is_self, role) VALUES ('acc1', 'prov1', '服务商老赵', '老赵', 0, 'provider')")
 
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, manual_note, summary, analysis_version) VALUES ('acc1', 'm_boss', '询价中', '历史人工备注', '老板谈价', 2)")
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', 'm_ops', '待破冰', '运营对接', 2)")
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', 'm_doc', '待破冰', '单证对接', 2)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, manual_note, summary, analysis_version) VALUES ('acc1', 'm_boss', '报价促单', '历史人工备注', '老板谈价', 2)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', 'm_ops', '新建联', '运营对接', 2)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', 'm_doc', '新建联', '单证对接', 2)")
 
     # Shared dedicated company docking group containing boss + ops + self + provider
     conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES ('acc1', 'g_xiying@chatroom', 'group', '喜盈甄选头程对接群')")
@@ -186,7 +186,7 @@ def test_same_company_linking_merges_queue_shares_ordered_state_and_prevents_dup
     assert ctx_ids == ["msg_1", "msg_2", "msg_3"]
 
     # 4) Now operations m_ops sends an EU-FH platform order in private chat or group ->
-    #    m_boss's merged card MUST automatically advance to '备货中' (已下单) and clear presales AI todos!
+    #    m_boss's merged card MUST automatically advance to '已下单' (已下单) and clear presales AI todos!
     conn2.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES ('acc1', 'm_ops', 'private', '小李')")
     conn2.execute(
         "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
@@ -228,7 +228,7 @@ def test_promote_company_primary_losslessly_migrates_stage_todos_logs_and_star_l
     conn.execute(
         """
         UPDATE merchant_cards
-        SET stage = '方案对接',
+        SET stage = '报价促单',
             stage_locked = 1,
             goods_summary = '200箱德国灯具',
             route_quote = '德国海派13.5/kg',
@@ -253,7 +253,7 @@ def test_promote_company_primary_losslessly_migrates_stage_todos_logs_and_star_l
     conn.execute(
         """
         INSERT INTO follow_up_logs(account_id, contact_id, action_type, stage_before, stage_after, note, next_follow_up_at, created_at)
-        VALUES ('acc1', 'm_doc', 'check_in', '询价中', '方案对接', '已发德国海派报价并确认走周五船期', '2026-12-12', '2026-12-10T06:00:00Z')
+        VALUES ('acc1', 'm_doc', 'check_in', '报价促单', '报价促单', '已发德国海派报价并确认走周五船期', '2026-12-12', '2026-12-10T06:00:00Z')
         """
     )
     conn.commit()
@@ -290,7 +290,7 @@ def test_promote_company_primary_losslessly_migrates_stage_todos_logs_and_star_l
         assert payload["primary_contact_id"] == "m_boss"
         card = payload["card"]
         assert card["contact_id"] == "m_boss"
-        assert card["stage"] == "方案对接"
+        assert card["stage"] == "报价促单"
         assert card["stage_locked"] is True
         assert card["goods_summary"] == "200箱德国灯具"
         assert card["route_quote"] == "德国海派13.5/kg"
@@ -323,7 +323,7 @@ def test_promote_company_primary_losslessly_migrates_stage_todos_logs_and_star_l
 
 def test_unlink_cleanly_splits_member_orders_and_reconciles_both_cards_atomically(tmp_path):
     """When unconverted merchant A accidentally links ordered merchant B (whose EU-FH order was in B's private chat),
-    unlinking B MUST re-attribute B's order back to B, revert A to unconverted stage, and restore B as '备货中'.
+    unlinking B MUST re-attribute B's order back to B, revert A to unconverted stage, and restore B as '已下单'.
     Also verifies atomic_transaction rolls back completely on mid-operation failure.
     """
     import pytest
@@ -334,11 +334,11 @@ def test_unlink_cleanly_splits_member_orders_and_reconciles_both_cards_atomicall
     migrate(conn)
     _seed_workspace(conn)
 
-    # Set up unconverted merchant A ('m_doc', 0 orders, route_quote='德国海派13.5/kg', stage='询价中')
+    # Set up unconverted merchant A ('m_doc', 0 orders, route_quote='德国海派13.5/kg', stage='报价促单')
     conn.execute(
         """
         UPDATE merchant_cards
-        SET stage = '询价中', stage_locked = 0, route_quote = '德国海派13.5/kg'
+        SET stage = '报价促单', stage_locked = 0, route_quote = '德国海派13.5/kg'
         WHERE account_id = 'acc1' AND contact_id = 'm_doc'
         """
     )
@@ -361,17 +361,17 @@ def test_unlink_cleanly_splits_member_orders_and_reconciles_both_cards_atomicall
     conn.close()
 
     with TestClient(create_app(Settings(data_dir=tmp_path), Services(auto_run=False))) as client:
-        # 2) Link m_ops under m_doc -> m_doc shares m_ops's EU-FH order and advances to '备货中'
+        # 2) Link m_ops under m_doc -> m_doc shares m_ops's EU-FH order and advances to '已下单'
         linked = client.post(
             "/api/v2/merchants/m_doc/company-links",
             json={"account_id": "acc1", "member_contact_id": "m_ops"},
         )
         assert linked.status_code == 200
-        assert linked.json()["card"]["stage"] == "备货中"
+        assert linked.json()["card"]["stage"] == "已下单"
         assert linked.json()["card"]["shipment_batch_count"] == 1
 
         # 3) Now unlink m_ops from m_doc -> m_ops's private order splits back to m_ops,
-        #    m_doc reverts from auto-promoted '备货中' back to '询价中', and m_ops is restored as '备货中'!
+        #    m_doc reverts from auto-promoted '已下单' back to '报价促单', and m_ops is restored as '已下单'!
         unlinked = client.delete(
             "/api/v2/merchants/m_doc/company-links/m_ops",
             params={"account_id": "acc1"},
@@ -379,11 +379,11 @@ def test_unlink_cleanly_splits_member_orders_and_reconciles_both_cards_atomicall
         assert unlinked.status_code == 200
         res_body = unlinked.json()
         assert res_body["card"]["contact_id"] == "m_doc"
-        assert res_body["card"]["stage"] == "询价中"
+        assert res_body["card"]["stage"] == "报价促单"
         assert res_body["card"]["shipment_batch_count"] == 0
 
         assert res_body["unlinked_card"]["contact_id"] == "m_ops"
-        assert res_body["unlinked_card"]["stage"] == "备货中"
+        assert res_body["unlinked_card"]["stage"] == "已下单"
         assert res_body["unlinked_card"]["shipment_batch_count"] == 1
 
 
@@ -393,7 +393,7 @@ def test_review_regressions_cluster_dedupe_role_detach_savepoint_and_custom_rema
     - #2: Reclassifying a primary contact to provider promotes a surviving linked merchant instead of orphaning it;
     - #3: atomic_transaction rolls back via SAVEPOINT even when conn.in_transaction is already True;
     - #8: GET /api/contacts/{id}/messages displays custom_remark in message bubbles;
-    - #9: Manual EU-FH order creation checks cluster-wide uniqueness and advances unconverted primary card to '备货中'.
+    - #9: Manual EU-FH order creation checks cluster-wide uniqueness and advances unconverted primary card to '已下单'.
     """
     import asyncio
     import pytest
@@ -459,7 +459,7 @@ def test_review_regressions_cluster_dedupe_role_detach_savepoint_and_custom_rema
     async def fake_llm(_conn, _acc, _creds, _sys, _user, **_kw):
         return {
             "has_business_update": True,
-            "stage": "方案对接",
+            "stage": "报价促单",
             "goods_summary": "200箱灯具",
             "route_quote": "德国海派13.5/kg",
             "blocker": "",

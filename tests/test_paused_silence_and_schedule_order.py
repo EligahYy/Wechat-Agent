@@ -127,11 +127,11 @@ def test_paused_merchant_stays_silent_on_chat_and_patrol_but_wakes_on_new_eu_fh_
     # 1) Normal new private message + 8h unanswered group inquiry + 50h unverified intent
     conn.execute(
         "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
-        "VALUES ('acc1', 'msg_priv_new', 'm_paused', 'm_paused', '2026-12-10T01:00:00Z', 'text', '在吗，随便问一下最近海运价格', 'r1', '{}')"
+        "VALUES ('acc1', 'msg_priv_new', 'm_paused', 'm_paused', '2026-12-10T01:00:00Z', 'text', '周末愉快，发个节日表情', 'r1', '{}')"
     )
     conn.execute(
         "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
-        "VALUES ('acc1', 'msg_grp_q', 'g_dock@chatroom', 'm_paused', '2026-12-10T00:00:00Z', 'text', '海运到德国报价多少？', 'r1', '{}')"
+        "VALUES ('acc1', 'msg_grp_q', 'g_dock@chatroom', 'm_paused', '2026-12-10T00:00:00Z', 'text', '好的收到，谢谢', 'r1', '{}')"
     )
     conn.execute(
         """
@@ -163,7 +163,7 @@ def test_paused_merchant_stays_silent_on_chat_and_patrol_but_wakes_on_new_eu_fh_
     assert badge == "已暂缓"
     assert compute_follow_up_status(stage="暂缓", priority=prio, today=date(2026, 12, 10)) == "archived"
 
-    # 2) New EU-FH platform shipment order arrives -> auto-wakes to 备货中
+    # 2) New EU-FH platform shipment order arrives -> auto-wakes to 已下单
     conn.execute(
         "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
         "VALUES ('acc1', 'msg_order_new', 'm_paused', 'm_paused', '2026-12-10T10:00:00Z', 'text', '单号 EU-FH261210999 已创建走海运', 'r1', '{}')"
@@ -177,7 +177,7 @@ def test_paused_merchant_stays_silent_on_chat_and_patrol_but_wakes_on_new_eu_fh_
     card = conn.execute(
         "SELECT stage, stage_locked FROM merchant_cards WHERE account_id='acc1' AND contact_id='m_paused'"
     ).fetchone()
-    assert card["stage"] == "备货中"
+    assert card["stage"] == "已下单"
     assert card["stage_locked"] == 0
     conn.close()
 
@@ -191,7 +191,7 @@ def test_patch_merchant_normalizes_legacy_invalid_to_paused_and_clears_suggested
         "INSERT INTO contacts(account_id, contact_id, nickname, is_self, role) VALUES ('acc1', 'm1', '英国卖家', 0, 'merchant')"
     )
     conn.execute(
-        "INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked, summary, analysis_version) VALUES ('acc1', 'm1', '询价中', 0, '报价沟通', 2)"
+        "INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked, summary, analysis_version) VALUES ('acc1', 'm1', '报价促单', 0, '报价沟通', 2)"
     )
     conn.execute(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) VALUES ('td1', 'acc1', 'm1', 'AI建议待办', 'suggested', 'ai', 'ai|1')"

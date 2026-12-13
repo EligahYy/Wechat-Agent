@@ -1,5 +1,14 @@
-import { useMemo, useState } from "react";
-import { ChevronRight, Copy, Plus, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowUpRight,
+  ChevronRight,
+  Copy,
+  MoreHorizontal,
+  Plus,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from "lucide-react";
 import type {
   V2Channel,
   V2DemandEntry,
@@ -17,6 +26,12 @@ import {
 const DEFAULT_VISIBLE_LIMIT = 8;
 
 type ResolveMode = "convert" | "external" | "cancelled";
+
+const RESOLVE_MODE_TABS: { mode: ResolveMode; label: string }[] = [
+  { mode: "convert", label: "补录单号" },
+  { mode: "external", label: "走了外部" },
+  { mode: "cancelled", label: "取消备货" },
+];
 
 export function DemandTimelinePane({
   selected,
@@ -70,10 +85,42 @@ export function DemandTimelinePane({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [cleaningLegacy, setCleaningLegacy] = useState(false);
 
+  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
+
   const [resolving, setResolving] = useState<{ entryId: string; mode: ResolveMode } | null>(null);
   const [resolveOrderNo, setResolveOrderNo] = useState("");
   const [resolveNote, setResolveNote] = useState("");
   const [resolvingBusy, setResolvingBusy] = useState(false);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(ev.target as Node)) {
+        setOpenMenuId(null);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setOpenMenuId(null);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenuId]);
+
+  const openResolveDrawer = (entryId: string, mode: ResolveMode) => {
+    setOpenMenuId(null);
+    if (resolving?.entryId === entryId && resolving.mode === mode) {
+      setResolving(null);
+      return;
+    }
+    setResolving({ entryId, mode });
+    setResolveOrderNo("");
+    setResolveNote("");
+  };
 
   const counts = useMemo(() => {
     let ordered = 0;
@@ -206,7 +253,7 @@ export function DemandTimelinePane({
           <strong>
             发货批次与备货意向（已出单 {counts.ordered} · 待核实 {counts.unverified}）
           </strong>
-          <div className="ag-demand-row-actions">
+          <div className="ag-demand-head-actions">
             {counts.legacyNoise > 0 && (
               <button
                 type="button"
@@ -317,145 +364,211 @@ export function DemandTimelinePane({
                   {g.items.map((item) => {
                     const st = inferDemandOrderStatus(item);
                     const isResolvingThis = resolving?.entryId === item.entry_id;
+                    const menuOpen = openMenuId === item.entry_id;
+
                     return (
                       <div key={item.entry_id} className="ag-demand-entry-wrap">
-                        <div className="ag-demand-row">
+                        <div className={`ag-demand-row${isResolvingThis ? " is-resolving" : ""}`}>
                           <div className="ag-demand-row-main">
-                            {item.order_no ? (
-                              <button
-                                type="button"
-                                className="ag-order-badge"
-                                title="点击复制平台发货单号"
-                                onClick={() => onCopyOrderNo(item.order_no!)}
+                            <div className="ag-demand-row-badges">
+                              {item.order_no ? (
+                                <button
+                                  type="button"
+                                  className="ag-order-badge"
+                                  title="点击复制平台发货单号"
+                                  onClick={() => onCopyOrderNo(item.order_no!)}
+                                >
+                                  {item.order_no}
+                                  <Copy size={11} />
+                                </button>
+                              ) : st === "unverified_intent" ? (
+                                <span className="ag-intent-badge">平台未下单 · 待核实</span>
+                              ) : (
+                                <span className="ag-closed-badge">{closedLabel(st)}</span>
+                              )}
+                              {item.channel && (
+                                <span className="ag-channel-tag">{item.channel}</span>
+                              )}
+                            </div>
+
+                            <div className="ag-demand-row-copy">
+                              <span className="ag-demand-summary">{item.summary}</span>
+                              <span
+                                className="ag-demand-src-inline"
+                                title={item.source === "ai" ? "AI 自动提炼" : "人工登记"}
                               >
-                                {item.order_no}
-                                <Copy size={11} />
-                              </button>
-                            ) : st === "unverified_intent" ? (
-                              <span className="ag-intent-badge">平台未下单 · 待核实</span>
-                            ) : (
-                              <span className="ag-closed-badge">{closedLabel(st)}</span>
-                            )}
-                            {item.channel && (
-                              <span className="ag-channel-tag">{item.channel}</span>
-                            )}
-                            <span className="ag-demand-summary">{item.summary}</span>
-                            {item.resolution_note && (
-                              <span className="ag-resolution-note">
-                                核实结论：{item.resolution_note}
+                                {item.source === "ai" ? "AI" : "人工"}
                               </span>
-                            )}
+                              {item.resolution_note && (
+                                <span className="ag-resolution-note">
+                                  核实结论：{item.resolution_note}
+                                </span>
+                              )}
+                            </div>
                           </div>
+
                           <div className="ag-demand-row-actions">
-                            {st === "unverified_intent" && (
-                              <div className="ag-intent-actions">
-                                <button
-                                  type="button"
-                                  className="ag-btn ghost"
-                                  onClick={() => {
-                                    setResolving({ entryId: item.entry_id, mode: "convert" });
-                                    setResolveOrderNo("");
-                                    setResolveNote("");
-                                  }}
-                                >
-                                  补录单号
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ag-btn ghost"
-                                  onClick={() => {
-                                    setResolving({ entryId: item.entry_id, mode: "external" });
-                                    setResolveOrderNo("");
-                                    setResolveNote("");
-                                  }}
-                                >
-                                  走了外部
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ag-btn ghost"
-                                  onClick={() => {
-                                    setResolving({ entryId: item.entry_id, mode: "cancelled" });
-                                    setResolveOrderNo("");
-                                    setResolveNote("");
-                                  }}
-                                >
-                                  取消
-                                </button>
-                              </div>
-                            )}
-                            <span className="ag-demand-src">
-                              {item.source === "ai" ? "AI" : "人工"}
-                            </span>
                             {item.evidence_snippets[0] && (
                               <button
                                 type="button"
-                                className="ag-btn ghost"
+                                className="ag-demand-link-btn"
                                 onClick={() => onJumpToMessage(item.evidence_snippets[0])}
                               >
                                 看原文
-                                <ChevronRight size={11} />
+                                <ChevronRight size={12} />
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="ag-icon-del"
-                              disabled={deletingId === item.entry_id}
-                              title="删除该条记录"
-                              aria-label={`删除记录：${item.summary}`}
-                              onClick={() => void handleDelete(item.entry_id)}
+
+                            {st === "unverified_intent" && (
+                              <button
+                                type="button"
+                                className={`ag-demand-primary-btn${isResolvingThis ? " active" : ""}`}
+                                onClick={() => openResolveDrawer(item.entry_id, "convert")}
+                              >
+                                补录单号
+                              </button>
+                            )}
+
+                            <div
+                              className="ag-demand-more-wrap"
+                              ref={menuOpen ? menuContainerRef : undefined}
                             >
-                              <Trash2 size={13} />
-                            </button>
+                              <button
+                                type="button"
+                                className={`ag-icon-more${menuOpen ? " active" : ""}`}
+                                aria-label={`更多操作：${item.summary}`}
+                                aria-haspopup="menu"
+                                aria-expanded={menuOpen}
+                                title="更多操作"
+                                onClick={() =>
+                                  setOpenMenuId((prev) =>
+                                    prev === item.entry_id ? null : item.entry_id,
+                                  )
+                                }
+                              >
+                                <MoreHorizontal size={15} />
+                              </button>
+
+                              {menuOpen && (
+                                <div className="ag-demand-more-menu" role="menu">
+                                  {st === "unverified_intent" && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="ag-demand-menu-item"
+                                        onClick={() => openResolveDrawer(item.entry_id, "external")}
+                                      >
+                                        <ArrowUpRight size={13} />
+                                        <span>走了外部渠道</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        role="menuitem"
+                                        className="ag-demand-menu-item"
+                                        onClick={() =>
+                                          openResolveDrawer(item.entry_id, "cancelled")
+                                        }
+                                      >
+                                        <XCircle size={13} />
+                                        <span>取消备货意向</span>
+                                      </button>
+                                      <div className="ag-demand-menu-sep" role="separator" />
+                                    </>
+                                  )}
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    className="ag-demand-menu-item is-danger"
+                                    disabled={deletingId === item.entry_id}
+                                    onClick={() => {
+                                      setOpenMenuId(null);
+                                      void handleDelete(item.entry_id);
+                                    }}
+                                  >
+                                    <Trash2 size={13} />
+                                    <span>
+                                      {deletingId === item.entry_id ? "删除中…" : "删除该条记录"}
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
                           </div>
                         </div>
 
                         {isResolvingThis && resolving && (
                           <div className="ag-intent-resolve-box">
-                            {resolving.mode === "convert" && (
+                            <div
+                              className="ag-intent-resolve-tabs"
+                              role="tablist"
+                              aria-label="备货意向核销方式"
+                            >
+                              {RESOLVE_MODE_TABS.map((tab) => {
+                                const selectedMode = resolving.mode === tab.mode;
+                                return (
+                                  <button
+                                    key={tab.mode}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={selectedMode}
+                                    className={`ag-intent-mode-tab${selectedMode ? " active" : ""}`}
+                                    onClick={() =>
+                                      setResolving({ entryId: item.entry_id, mode: tab.mode })
+                                    }
+                                  >
+                                    {tab.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            <div className="ag-intent-resolve-fields">
+                              {resolving.mode === "convert" && (
+                                <input
+                                  type="text"
+                                  value={resolveOrderNo}
+                                  onChange={(e) => setResolveOrderNo(e.target.value)}
+                                  placeholder="输入平台发货单号（如 EU-FH2612090001）…"
+                                />
+                              )}
                               <input
                                 type="text"
-                                value={resolveOrderNo}
-                                onChange={(e) => setResolveOrderNo(e.target.value)}
-                                placeholder="输入平台发货单号（如 EU-FH2612090001）…"
-                              />
-                            )}
-                            <input
-                              type="text"
-                              value={resolveNote}
-                              onChange={(e) => setResolveNote(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  void handleResolveSubmit();
+                                value={resolveNote}
+                                onChange={(e) => setResolveNote(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleResolveSubmit();
+                                  }
+                                }}
+                                placeholder={
+                                  resolving.mode === "external"
+                                    ? "记录流失原因（如：外部海运更便宜 / 班列时效不匹配 / 带电受限）…"
+                                    : resolving.mode === "cancelled"
+                                      ? "取消原因（可选）…"
+                                      : "补充说明（可选）…"
                                 }
-                              }}
-                              placeholder={
-                                resolving.mode === "external"
-                                  ? "记录流失原因（如：外部海运更便宜 / 班列时效不匹配 / 带电受限）…"
-                                  : resolving.mode === "cancelled"
-                                    ? "取消原因（可选）…"
-                                    : "补充说明（可选）…"
-                              }
-                            />
-                            <button
-                              type="button"
-                              className="ag-btn solid"
-                              disabled={
-                                resolvingBusy ||
-                                (resolving.mode === "convert" && !resolveOrderNo.trim())
-                              }
-                              onClick={() => void handleResolveSubmit()}
-                            >
-                              {resolvingBusy ? "提交中…" : "确认核销"}
-                            </button>
-                            <button
-                              type="button"
-                              className="ag-btn ghost"
-                              onClick={() => setResolving(null)}
-                            >
-                              取消
-                            </button>
+                              />
+                              <button
+                                type="button"
+                                className="ag-btn solid"
+                                disabled={
+                                  resolvingBusy ||
+                                  (resolving.mode === "convert" && !resolveOrderNo.trim())
+                                }
+                                onClick={() => void handleResolveSubmit()}
+                              >
+                                {resolvingBusy ? "提交中…" : "确认核销"}
+                              </button>
+                              <button
+                                type="button"
+                                className="ag-btn ghost"
+                                onClick={() => setResolving(null)}
+                              >
+                                收起
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>

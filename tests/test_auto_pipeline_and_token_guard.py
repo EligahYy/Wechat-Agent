@@ -97,15 +97,15 @@ def test_find_dirty_merchants_skips_zero_message_and_invalid_and_upgrades_all_ol
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, last_analyzed_msg_id, last_analyzed_at, analysis_version) "
-        "VALUES ('acc1', 'm_old_v1', '询价中', 'msg_old', '2026-11-15T06:00:00Z', 1)"
+        "VALUES ('acc1', 'm_old_v1', '报价促单', 'msg_old', '2026-11-15T06:00:00Z', 1)"
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, last_analyzed_msg_id, last_analyzed_at, analysis_version) "
-        "VALUES ('acc1', 'm_clean_v2', '询价中', 'msg_clean', '2026-12-08T06:00:00Z', 2)"
+        "VALUES ('acc1', 'm_clean_v2', '报价促单', 'msg_clean', '2026-12-08T06:00:00Z', 2)"
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked, analysis_version) "
-        "VALUES ('acc1', 'm_invalid', '无效', 1, 1)"
+        "VALUES ('acc1', 'm_invalid', '暂缓', 1, 1)"
     )
     conn.commit()
 

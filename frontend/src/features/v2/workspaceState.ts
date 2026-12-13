@@ -15,13 +15,12 @@ import type {
 import { beijingOffsetDate } from "./beijingTime";
 
 export const UNCONVERTED_STAGES: V2Stage[] = [
-  "待破冰",
+  "新建联",
   "需求沟通",
-  "询价中",
-  "方案对接",
+  "报价促单",
 ];
 
-export const ORDERED_STAGES: V2Stage[] = ["备货中"];
+export const ORDERED_STAGES: V2Stage[] = ["已下单"];
 
 export const PIPELINE_STAGES: V2Stage[] = [
   ...UNCONVERTED_STAGES,
@@ -29,17 +28,23 @@ export const PIPELINE_STAGES: V2Stage[] = [
 ];
 
 export const STAGE_LABELS: Record<V2Stage, string> = {
-  待破冰: "新建联",
-  需求沟通: "聊需求",
-  询价中: "已报价",
-  方案对接: "待下单",
-  备货中: "已下单",
+  新建联: "新建联",
+  需求沟通: "需求沟通",
+  报价促单: "报价促单",
+  已下单: "已下单",
   暂缓: "已暂缓",
+};
+
+const LEGACY_STAGE_DISPLAY: Record<string, string> = {
+  待破冰: "新建联",
+  询价中: "报价促单",
+  方案对接: "报价促单",
+  备货中: "已下单",
   无效: "已暂缓",
 };
 
 export function formatStageLabel(stage: string): string {
-  return STAGE_LABELS[stage as V2Stage] || stage;
+  return STAGE_LABELS[stage as V2Stage] || LEGACY_STAGE_DISPLAY[stage] || stage;
 }
 
 export function nextPipelineStage(stage: V2Stage): V2Stage | null {
@@ -54,8 +59,8 @@ export type ContactDraft = {
 };
 
 export function inferFollowUpStatus(card: V2MerchantCard): V2FollowUpStatus {
-  if (card.stage === "暂缓" || card.stage === "无效") return "archived";
-  if (card.stage === "备货中") return "ordered";
+  if (card.stage === "暂缓") return "archived";
+  if (card.stage === "已下单") return "ordered";
   if (card.follow_up_status) return card.follow_up_status;
   if (card.follow_up_priority === 0) return "todo";
   if (card.next_follow_up_at) return "scheduled";
@@ -67,10 +72,10 @@ export function isSuspectedNonMerchant(card: V2MerchantCard): boolean {
 }
 
 export function resolveReactivatedStage(card: V2MerchantCard): V2Stage {
-  if ((card.shipment_batch_count ?? 0) > 0) return "备货中";
-  if ((card.route_quote || "").trim()) return "询价中";
+  if ((card.shipment_batch_count ?? 0) > 0) return "已下单";
+  if ((card.route_quote || "").trim()) return "报价促单";
   if ((card.goods_summary || "").trim()) return "需求沟通";
-  return "待破冰";
+  return "新建联";
 }
 
 function parseIsoDayMs(dayStr: string | null | undefined): number | null {
@@ -94,15 +99,32 @@ function effectiveDueDate(card: V2MerchantCard): string | null {
   return raw ? raw.slice(0, 10) : null;
 }
 
+export function isCardInTodoInbox(card: V2MerchantCard, todayStr: string): boolean {
+  if (card.stage === "暂缓") return false;
+  if (typeof card.in_todo_inbox === "boolean") {
+    return card.in_todo_inbox;
+  }
+  if (card.stage === "已下单") {
+    const due = effectiveDueDate(card);
+    const diff = diffDaysIso(due, todayStr);
+    if (diff !== null && diff <= 0) return true;
+    if (diff === null && (card.open_todo_count ?? 0) > 0) return true;
+    return false;
+  }
+  const status = inferFollowUpStatus(card);
+  return status === "todo" || status === "scheduled";
+}
+
 function effectiveTodoSchedule(
   card: V2MerchantCard,
   todayStr: string,
 ): { due: string | null; diff: number | null } {
   const due = effectiveDueDate(card);
   const diff = diffDaysIso(due, todayStr);
-  // If a merchant is already in immediate "todo" bucket while also holding a future follow-up date,
-  // the immediate trigger (manual immediate todo, 72h reply, or AI immediate todo) takes precedence.
   if (inferFollowUpStatus(card) === "todo" && diff !== null && diff > 0) {
+    return { due: null, diff: null };
+  }
+  if (card.stage === "已下单" && isCardInTodoInbox(card, todayStr) && diff !== null && diff > 0) {
     return { due: null, diff: null };
   }
   return { due, diff };
@@ -113,7 +135,7 @@ function resolvedManualOpenCount(card: V2MerchantCard): number {
     return card.manual_open_todo_count;
   }
   const totalOpen = card.open_todo_count ?? 0;
-  const aiOpen = card.ai_open_todo_count ?? 0;
+  const aiOpen = card.ai_open_todo_count ?? card.ai_immediate_todo_count ?? 0;
   return Math.max(0, totalOpen - aiOpen);
 }
 
@@ -135,14 +157,36 @@ function resolvedAiImmediateCount(card: V2MerchantCard): number {
 }
 
 function scheduleSortTuple(card: V2MerchantCard, todayStr: string): [number, number] {
+  if (card.campaign_only_todo) {
+    return [4.5, card.silent_hours ?? 999999];
+  }
   const { diff } = effectiveTodoSchedule(card, todayStr);
+  const manualImmediate = resolvedManualImmediateCount(card);
+  const aiImmediate = resolvedAiImmediateCount(card);
+
+  // 已下单（老客复购）：整体优先级低于所有未转化（未下单）待跟进客户，排在「今日与尽快」末尾
+  if (card.stage === "已下单") {
+    if (diff !== null && diff < 0) {
+      return [4.1, diff];
+    }
+    if (diff === 0) {
+      return [4.2, 0];
+    }
+    if (manualImmediate > 0) {
+      return [4.3, -manualImmediate];
+    }
+    if (aiImmediate > 0 || (card.open_todo_count ?? 0) > 0) {
+      return [4.4, -(aiImmediate || card.open_todo_count || 1)];
+    }
+    return [4.45, card.silent_hours ?? 999999];
+  }
+
   if (diff !== null && diff < 0) {
     return [0, diff];
   }
   if (diff === 0) {
     return [1, 0];
   }
-  const manualImmediate = resolvedManualImmediateCount(card);
   if (diff === null && manualImmediate > 0) {
     return [2, -manualImmediate];
   }
@@ -150,7 +194,6 @@ function scheduleSortTuple(card: V2MerchantCard, todayStr: string): [number, num
   if (diff === null && status === "todo" && card.awaiting_reply) {
     return [3, card.silent_hours ?? 999999];
   }
-  const aiImmediate = resolvedAiImmediateCount(card);
   if (diff === null && (aiImmediate > 0 || (card.open_todo_count ?? 0) > 0)) {
     return [4, -(aiImmediate || card.open_todo_count || 1)];
   }
@@ -207,12 +250,19 @@ export function compareOrderedMerchants(
 
 const SCHEDULE_GROUP_LABELS: Record<V2ScheduleGroupKey, string> = {
   today: "今日与尽快",
+  campaign: "本轮价卡触达",
   tomorrow: "明天",
   week: "近 7 天",
   later: "后续排期",
 };
 
-const SCHEDULE_GROUP_ORDER: V2ScheduleGroupKey[] = ["today", "tomorrow", "week", "later"];
+const SCHEDULE_GROUP_ORDER: V2ScheduleGroupKey[] = [
+  "today",
+  "campaign",
+  "tomorrow",
+  "week",
+  "later",
+];
 
 export function groupTodoMerchantsBySchedule(
   items: V2MerchantCard[],
@@ -221,12 +271,21 @@ export function groupTodoMerchantsBySchedule(
   const sorted = [...items].sort((a, b) => compareTodoChronology(a, b, todayStr));
   const buckets: Record<V2ScheduleGroupKey, V2MerchantCard[]> = {
     today: [],
+    campaign: [],
     tomorrow: [],
     week: [],
     later: [],
   };
 
   for (const card of sorted) {
+    if (card.campaign_only_todo) {
+      buckets.campaign.push(card);
+      continue;
+    }
+    if (card.stage === "已下单") {
+      buckets.today.push(card);
+      continue;
+    }
     const { diff } = effectiveTodoSchedule(card, todayStr);
     if (diff === null || diff <= 0) {
       buckets.today.push(card);
@@ -250,15 +309,19 @@ export function formatCompactScheduleTag(
   card: V2MerchantCard,
   todayStr: string,
 ): { text: string; tone: "urgent" | "today" | "upcoming" | "muted" } {
-  if (card.stage === "暂缓" || card.stage === "无效") {
+  if (card.stage === "暂缓") {
     return { text: "已暂缓", tone: "muted" };
   }
-  if (card.stage === "备货中") {
-    const needsCheck = (card.open_todo_count ?? 0) > 0 || (card.unverified_intent_count ?? 0) > 0;
+  if (card.stage === "已下单") {
+    const actionable = isCardInTodoInbox(card, todayStr);
+    const needsCheck = actionable || (card.unverified_intent_count ?? 0) > 0;
     return {
-      text: card.follow_up_badge || "已下单",
+      text: actionable ? card.follow_up_badge || "老客复购" : card.follow_up_badge || "已下单",
       tone: needsCheck ? "today" : "muted",
     };
+  }
+  if (card.campaign_only_todo) {
+    return { text: "价卡触达", tone: "today" };
   }
   const status = inferFollowUpStatus(card);
   const { due, diff } = effectiveTodoSchedule(card, todayStr);
@@ -289,16 +352,17 @@ function matchesFilter(
   stageFilter: V2Stage | "all",
   needle: string,
   suspectedOnly = false,
+  todayStr = beijingOffsetDate(0),
 ): boolean {
   const status = inferFollowUpStatus(card);
   if (statusFilter === "todo") {
-    if (status !== "todo" && status !== "scheduled") return false;
+    if (!isCardInTodoInbox(card, todayStr)) return false;
   } else if (statusFilter === "ordered") {
     if (status !== "ordered") return false;
   } else if (statusFilter === "archived") {
     if (status !== "archived") return false;
   } else {
-    // statusFilter === "unconverted": strictly pre-conversion stages
+    // statusFilter === "unconverted": strictly pre-conversion 3 stages
     if (status === "ordered" || status === "archived") return false;
   }
 
@@ -332,20 +396,19 @@ function matchesFilter(
 export function countStagesInStatus(
   allItems: V2MerchantCard[],
   statusFilter: V2StatusFilter,
+  todayStr = beijingOffsetDate(0),
 ): { total: number; suspectedCount: number; byStage: Record<V2Stage, number> } {
   const byStage: Record<V2Stage, number> = {
-    待破冰: 0,
+    新建联: 0,
     需求沟通: 0,
-    询价中: 0,
-    方案对接: 0,
-    备货中: 0,
+    报价促单: 0,
+    已下单: 0,
     暂缓: 0,
-    无效: 0,
   };
   let total = 0;
   let suspectedCount = 0;
   for (const item of allItems) {
-    if (!matchesFilter(item, statusFilter, "all", "")) continue;
+    if (!matchesFilter(item, statusFilter, "all", "", false, todayStr)) continue;
     total += 1;
     byStage[item.stage] = (byStage[item.stage] ?? 0) + 1;
     if (isSuspectedNonMerchant(item)) {
@@ -366,6 +429,7 @@ export function filterMerchants(
     todayStr?: string;
   },
 ): { items: V2MerchantCard[]; pinnedOutOfFilter: boolean } {
+  const refToday = opts.todayStr || beijingOffsetDate(0);
   const needle = opts.query.trim().toLowerCase();
   const matched: V2MerchantCard[] = [];
   let pinnedCard: V2MerchantCard | null = null;
@@ -378,6 +442,7 @@ export function filterMerchants(
       opts.stageFilter,
       needle,
       Boolean(opts.suspectedOnly),
+      refToday,
     );
     if (ok) {
       matched.push(item);
@@ -389,7 +454,6 @@ export function filterMerchants(
     }
   }
 
-  const refToday = opts.todayStr || beijingOffsetDate(0);
   if (opts.statusFilter === "todo") {
     matched.sort((a, b) => compareTodoChronology(a, b, refToday));
   } else if (opts.statusFilter === "ordered") {
@@ -406,14 +470,13 @@ function recomputeCounts(items: V2MerchantCard[]): Pick<
   V2MerchantList,
   "funnel_counts" | "status_counts" | "due_count" | "total"
 > {
+  const todayStr = beijingOffsetDate(0);
   const funnel_counts: Record<V2Stage, number> = {
-    待破冰: 0,
+    新建联: 0,
     需求沟通: 0,
-    询价中: 0,
-    方案对接: 0,
-    备货中: 0,
+    报价促单: 0,
+    已下单: 0,
     暂缓: 0,
-    无效: 0,
   };
   const status_counts = {
     pending_confirm: 0,
@@ -431,18 +494,22 @@ function recomputeCounts(items: V2MerchantCard[]): Pick<
       funnel_counts[card.stage] += 1;
     }
     const status = inferFollowUpStatus(card);
+    const actionableOrdered = status === "ordered" && isCardInTodoInbox(card, todayStr);
     if (status === "archived") {
       status_counts.archived += 1;
     } else if (status === "ordered") {
       status_counts.ordered += 1;
       status_counts.active += 1;
+      if (actionableOrdered) {
+        status_counts.todo += 1;
+      }
     } else {
       status_counts.unconverted += 1;
       status_counts.active += 1;
       if (status === "todo") status_counts.todo += 1;
       else if (status === "scheduled") status_counts.scheduled += 1;
     }
-    if (status === "todo") {
+    if (status === "todo" || actionableOrdered) {
       due_count += 1;
     }
   }
@@ -464,6 +531,7 @@ export function mergeMerchantList(
     nextItems.unshift(updatedCard);
   }
   return {
+    ...list,
     ...recomputeCounts(nextItems),
     items: nextItems,
   };
@@ -490,6 +558,7 @@ export function removeMerchantFromList(
 ): V2MerchantList {
   const nextItems = list.items.filter((item) => item.contact_id !== contactId);
   return {
+    ...list,
     ...recomputeCounts(nextItems),
     items: nextItems,
   };

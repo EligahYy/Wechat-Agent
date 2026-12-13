@@ -85,7 +85,7 @@ def test_summarizer_stage_lock_and_validation_error(tmp_path):
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id,contact_id,stage,stage_locked,manual_note,next_follow_up_at,next_action) "
-        "VALUES ('acc1','wxid_m1','方案对接',1,'老客户，重点跟进','2026-12-10','核对德国快船截单')"
+        "VALUES ('acc1','wxid_m1','报价促单',1,'老客户，重点跟进','2026-12-10','核对德国快船截单')"
     )
     conn.commit()
 
@@ -101,7 +101,7 @@ def test_summarizer_stage_lock_and_validation_error(tmp_path):
 
     key = ContactKey(account_id="acc1", contact_id="wxid_m1")
     card = asyncio.run(refresh_merchant_card(conn, key, None, caller=fake_caller))
-    assert card["stage"] == "方案对接"
+    assert card["stage"] == "报价促单"
     assert card["manual_note"] == "老客户，重点跟进"
     assert card["next_follow_up_at"] == "2026-12-10"
     assert card["next_action"] == "核对德国快船截单"
@@ -109,7 +109,7 @@ def test_summarizer_stage_lock_and_validation_error(tmp_path):
     assert extract_json('```json\n{"ok": 1}\n```') == {"ok": 1}
 
     async def bad_shape_caller(_conn, _acc, _creds, _sys, _user, **_kw):
-        return {"stage": "询价中", "evidence_msg_ids": "not-a-list"}
+        return {"stage": "报价促单", "evidence_msg_ids": "not-a-list"}
 
     with pytest.raises(ModelCallError) as exc_info:
         asyncio.run(refresh_merchant_card(conn, key, None, caller=bad_shape_caller, force=True))
@@ -120,13 +120,13 @@ def test_summarizer_stage_lock_and_validation_error(tmp_path):
 def test_follow_up_priority_with_due_snooze_and_check_in():
     today = date(2026, 12, 8)
     p_overdue, badge_overdue, sort_overdue = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=80.0,
+        stage="报价促单", awaiting_reply=False, silent_hours=80.0,
         has_messages=True, next_follow_up_at="2026-12-06", today=today,
     )
     assert p_overdue == 0 and "已逾期 2天" in badge_overdue
 
     p_today, badge_today, sort_today = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=80.0,
+        stage="报价促单", awaiting_reply=False, silent_hours=80.0,
         has_messages=True, next_follow_up_at="2026-12-08", today=today,
     )
     assert p_today == 0 and badge_today == "今日待办"
@@ -134,7 +134,7 @@ def test_follow_up_priority_with_due_snooze_and_check_in():
 
     # 商家刚发消息但人工已打卡跟进并延后 3 天 -> 应移出 P0
     p_snoozed, badge_snoozed, _ = compute_follow_up_priority(
-        stage="询价中",
+        stage="报价促单",
         awaiting_reply=True,
         silent_hours=2.0,
         has_messages=True,
@@ -165,7 +165,7 @@ def test_v2_api_end_to_end_and_sync_operation(client):
     # 1. 不存在的联系人应返回 404 而非 500
     missing = client.patch(
         "/api/v2/merchants/not_exists",
-        json={"account_id": "acc1", "stage": "询价中"},
+        json={"account_id": "acc1", "stage": "报价促单"},
     )
     assert missing.status_code == 404
     assert missing.json()["code"] == "contact_not_found"
@@ -173,10 +173,10 @@ def test_v2_api_end_to_end_and_sync_operation(client):
     # 2. 阶段变更自动写入 follow_up_logs
     patched = client.patch(
         "/api/v2/merchants/wxid_m1",
-        json={"account_id": "acc1", "stage": "询价中", "next_action": "确认德国海派报价"},
+        json={"account_id": "acc1", "stage": "报价促单", "next_action": "确认德国海派报价"},
     )
     assert patched.status_code == 200
-    assert patched.json()["stage"] == "询价中"
+    assert patched.json()["stage"] == "报价促单"
     assert patched.json()["stage_locked"] is True
 
     # 3. 跟进打卡写入流水并更新排期
@@ -202,7 +202,7 @@ def test_v2_api_end_to_end_and_sync_operation(client):
     assert listed.status_code == 200
     body = listed.json()
     assert "due_count" in body
-    assert body["funnel_counts"]["询价中"] == 1
+    assert body["funnel_counts"]["报价促单"] == 1
 
 
 def test_v2_merchants_returns_evidence_snippets(tmp_path):
@@ -228,7 +228,7 @@ def test_v2_merchants_returns_evidence_snippets(tmp_path):
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, evidence_msg_ids, updated_at) "
-        "VALUES('acct-1', 'm-1', '询价中', '准备发5方德国仓', '[\"ev-1\", \"missing-id\"]', '2026-12-09T01:05:00Z')"
+        "VALUES('acct-1', 'm-1', '报价促单', '准备发5方德国仓', '[\"ev-1\", \"missing-id\"]', '2026-12-09T01:05:00Z')"
     )
     conn.commit()
     conn.close()

@@ -29,7 +29,7 @@ function makeCard(overrides: Partial<V2MerchantCard> = {}): V2MerchantCard {
     role_reason: "",
     display_name: "欧洲灯具张总",
     copy_name: "欧洲灯具张总",
-    stage: "询价中",
+    stage: "报价促单",
     stage_locked: false,
     goods_summary: "灯具 10方",
     route_quote: "德国海派",
@@ -65,17 +65,17 @@ describe("beijingTime", () => {
 });
 
 describe("workspaceState", () => {
-  it("isolates ordered ('备货中') merchants from unconverted & todo pools and sorts ordered pool by repurchase signals", () => {
-    expect(UNCONVERTED_STAGES).toEqual(["待破冰", "需求沟通", "询价中", "方案对接"]);
-    expect(ORDERED_STAGES).toEqual(["备货中"]);
+  it("isolates ordered ('已下单') merchants from unconverted & todo pools and sorts ordered pool by repurchase signals", () => {
+    expect(UNCONVERTED_STAGES).toEqual(["新建联", "需求沟通", "报价促单"]);
+    expect(ORDERED_STAGES).toEqual(["已下单"]);
 
     const today = "2026-12-10";
     const items = [
-      makeCard({ contact_id: "m_unc_todo", stage: "询价中", follow_up_status: "todo" }),
+      makeCard({ contact_id: "m_unc_todo", stage: "报价促单", follow_up_status: "todo" }),
       makeCard({ contact_id: "m_unc_norm", stage: "需求沟通", follow_up_status: "normal", follow_up_priority: 3 }),
       makeCard({
         contact_id: "m_ord_recent",
-        stage: "备货中",
+        stage: "已下单",
         follow_up_status: "ordered",
         follow_up_priority: 3,
         follow_up_badge: "上次下单 2天前 · 共2单",
@@ -86,7 +86,7 @@ describe("workspaceState", () => {
       }),
       makeCard({
         contact_id: "m_ord_old",
-        stage: "备货中",
+        stage: "已下单",
         follow_up_status: "ordered",
         follow_up_priority: 3,
         follow_up_badge: "上次下单 20天前 · 共4单",
@@ -97,7 +97,7 @@ describe("workspaceState", () => {
       }),
       makeCard({
         contact_id: "m_ord_intent",
-        stage: "备货中",
+        stage: "已下单",
         follow_up_status: "ordered",
         follow_up_priority: 2,
         follow_up_badge: "新意向 2批未见单",
@@ -108,7 +108,7 @@ describe("workspaceState", () => {
       }),
       makeCard({
         contact_id: "m_ord_manual",
-        stage: "备货中",
+        stage: "已下单",
         follow_up_status: "ordered",
         follow_up_priority: 2,
         follow_up_badge: "复购待跟进",
@@ -124,7 +124,7 @@ describe("workspaceState", () => {
     expect(inferFollowUpStatus(items[2])).toBe("ordered");
     expect(inferFollowUpStatus(items[6])).toBe("archived");
 
-    // 1) 'todo' strictly excludes '备货中' (even with manual open todo) and '暂缓'
+    // 1) 'todo' strictly excludes '已下单' (even with manual open todo) and '暂缓'
     const todoRes = filterMerchants(items, {
       statusFilter: "todo",
       stageFilter: "all",
@@ -132,7 +132,7 @@ describe("workspaceState", () => {
       pinnedContactId: null,
       todayStr: today,
     });
-    expect(todoRes.items.map((x) => x.contact_id)).toEqual(["m_unc_todo"]);
+    expect(todoRes.items.map((x) => x.contact_id)).toEqual(["m_unc_todo", "m_ord_manual"]);
 
     // 2) 'unconverted' strictly returns only the 4 pre-order stages
     const uncRes = filterMerchants(items, {
@@ -143,7 +143,7 @@ describe("workspaceState", () => {
     });
     expect(uncRes.items.map((x) => x.contact_id)).toEqual(["m_unc_todo", "m_unc_norm"]);
 
-    // 3) 'ordered' returns only '备货中', ordered: manual due/open -> unverified intent -> oldest last_order_date
+    // 3) 'ordered' returns only '已下单', ordered: manual due/open -> unverified intent -> oldest last_order_date
     const ordRes = filterMerchants(items, {
       statusFilter: "ordered",
       stageFilter: "all",
@@ -166,7 +166,7 @@ describe("workspaceState", () => {
 
   it("pins the currently selected merchant when a follow-up moves it out of the active filter", () => {
     const items = [
-      makeCard({ contact_id: "m1", stage: "询价中", follow_up_status: "normal", follow_up_priority: 3 }),
+      makeCard({ contact_id: "m1", stage: "报价促单", follow_up_status: "normal", follow_up_priority: 3 }),
       makeCard({ contact_id: "m2", stage: "需求沟通", follow_up_status: "todo", follow_up_priority: 0 }),
     ];
 
@@ -191,19 +191,19 @@ describe("workspaceState", () => {
 
   it("merges updated merchant card in place and recalculates unconverted & ordered counts", () => {
     const list: V2MerchantList = {
-      funnel_counts: { 待破冰: 0, 需求沟通: 1, 询价中: 1, 方案对接: 0, 备货中: 0, 暂缓: 0, 无效: 0 },
+      funnel_counts: { 新建联: 0, 需求沟通: 1, 报价促单: 1, 已下单: 0, 暂缓: 0 },
       status_counts: { pending_confirm: 0, todo: 1, scheduled: 1, unconverted: 2, ordered: 0, active: 2, archived: 0 },
       due_count: 1,
       total: 2,
       items: [
-        makeCard({ contact_id: "m1", stage: "询价中", follow_up_status: "todo", follow_up_priority: 0 }),
+        makeCard({ contact_id: "m1", stage: "报价促单", follow_up_status: "todo", follow_up_priority: 0 }),
         makeCard({ contact_id: "m2", stage: "需求沟通", follow_up_status: "scheduled", follow_up_priority: 4 }),
       ],
     };
 
     const updated = makeCard({
       contact_id: "m1",
-      stage: "备货中",
+      stage: "已下单",
       follow_up_status: "ordered",
       follow_up_priority: 3,
       follow_up_badge: "今日下单 · 共1单",
@@ -218,8 +218,8 @@ describe("workspaceState", () => {
       active: 2,
       archived: 0,
     });
-    expect(merged.funnel_counts["询价中"]).toBe(0);
-    expect(merged.funnel_counts["备货中"]).toBe(1);
+    expect(merged.funnel_counts["报价促单"]).toBe(0);
+    expect(merged.funnel_counts["已下单"]).toBe(1);
     expect(merged.due_count).toBe(0);
 
     const removed = removeMerchantFromList(merged, "m2");
@@ -231,23 +231,23 @@ describe("workspaceState", () => {
 
   it("computes stage counts dynamically scoped to unconverted, todo, and ordered tabs", () => {
     const items = [
-      makeCard({ contact_id: "m1", stage: "备货中", follow_up_status: "ordered" }),
-      makeCard({ contact_id: "m2", stage: "待破冰", follow_up_status: "normal" }),
+      makeCard({ contact_id: "m1", stage: "已下单", follow_up_status: "ordered" }),
+      makeCard({ contact_id: "m2", stage: "新建联", follow_up_status: "normal" }),
       makeCard({ contact_id: "m3", stage: "需求沟通", follow_up_status: "scheduled" }),
     ];
     const todoCounts = countStagesInStatus(items, "todo");
     expect(todoCounts.total).toBe(1);
-    expect(todoCounts.byStage["备货中"]).toBe(0);
+    expect(todoCounts.byStage["已下单"]).toBe(0);
     expect(todoCounts.byStage["需求沟通"]).toBe(1);
 
     const uncCounts = countStagesInStatus(items, "unconverted");
     expect(uncCounts.total).toBe(2);
-    expect(uncCounts.byStage["待破冰"]).toBe(1);
-    expect(uncCounts.byStage["备货中"]).toBe(0);
+    expect(uncCounts.byStage["新建联"]).toBe(1);
+    expect(uncCounts.byStage["已下单"]).toBe(0);
 
     const ordCounts = countStagesInStatus(items, "ordered");
     expect(ordCounts.total).toBe(1);
-    expect(ordCounts.byStage["备货中"]).toBe(1);
+    expect(ordCounts.byStage["已下单"]).toBe(1);
   });
 
   it("groups demand entries by date with order_status filter, legacy fallback, and limit collapse", () => {
@@ -326,9 +326,9 @@ describe("workspaceState", () => {
     expect(next.badgeText).toBe("自动同步运行中 · 每60分钟");
 
     const items = [
-      makeCard({ contact_id: "c_sus", stage: "待破冰", follow_up_status: "todo", suggested_role: "provider", role_locked: false }),
-      makeCard({ contact_id: "c_confirmed", stage: "待破冰", follow_up_status: "todo", suggested_role: "provider", role_locked: true }),
-      makeCard({ contact_id: "c_normal", stage: "询价中", follow_up_status: "normal", suggested_role: "merchant", role_locked: false }),
+      makeCard({ contact_id: "c_sus", stage: "新建联", follow_up_status: "todo", suggested_role: "provider", role_locked: false }),
+      makeCard({ contact_id: "c_confirmed", stage: "新建联", follow_up_status: "todo", suggested_role: "provider", role_locked: true }),
+      makeCard({ contact_id: "c_normal", stage: "报价促单", follow_up_status: "normal", suggested_role: "merchant", role_locked: false }),
     ];
     expect(isSuspectedNonMerchant(items[0])).toBe(true);
     expect(isSuspectedNonMerchant(items[1])).toBe(false);
@@ -346,10 +346,10 @@ describe("workspaceState", () => {
     });
     expect(filtered.items.map((x) => x.contact_id)).toEqual(["c_sus"]);
 
-    expect(resolveReactivatedStage(makeCard({ stage: "暂缓", shipment_batch_count: 2, goods_summary: "", route_quote: "" }))).toBe("备货中");
-    expect(resolveReactivatedStage(makeCard({ stage: "暂缓", shipment_batch_count: 0, route_quote: "德国海运 12/kg", goods_summary: "灯具" }))).toBe("询价中");
-    expect(resolveReactivatedStage(makeCard({ stage: "无效", shipment_batch_count: 0, route_quote: "", goods_summary: "陶瓷餐具" }))).toBe("需求沟通");
-    expect(resolveReactivatedStage(makeCard({ stage: "无效", shipment_batch_count: 0, route_quote: "", goods_summary: "" }))).toBe("待破冰");
+    expect(resolveReactivatedStage(makeCard({ stage: "暂缓", shipment_batch_count: 2, goods_summary: "", route_quote: "" }))).toBe("已下单");
+    expect(resolveReactivatedStage(makeCard({ stage: "暂缓", shipment_batch_count: 0, route_quote: "德国海运 12/kg", goods_summary: "灯具" }))).toBe("报价促单");
+    expect(resolveReactivatedStage(makeCard({ stage: "暂缓", shipment_batch_count: 0, route_quote: "", goods_summary: "陶瓷餐具" }))).toBe("需求沟通");
+    expect(resolveReactivatedStage(makeCard({ stage: "暂缓", shipment_batch_count: 0, route_quote: "", goods_summary: "" }))).toBe("新建联");
   });
 
   it("places AI-only immediate todos after manual immediate todos and private awaiting reply inside 今日与尽快", () => {
@@ -416,8 +416,85 @@ describe("workspaceState", () => {
     expect(formatCompactScheduleTag(items[7], today)).toEqual({ text: "逾期 2天", tone: "urgent" });
     expect(formatCompactScheduleTag(items[6], today)).toEqual({ text: "今天", tone: "today" });
     expect(formatCompactScheduleTag(items[3], today)).toEqual({ text: "AI待办", tone: "today" });
-    expect(formatStageLabel("备货中")).toBe("已下单");
-    expect(nextPipelineStage("备货中")).toBeNull();
+    expect(formatStageLabel("已下单")).toBe("已下单");
+    expect(nextPipelineStage("已下单")).toBeNull();
+  });
+
+  it("ranks all unconverted customers (including AI todos) ahead of 已下单 老客复购 inside 今日与尽快", () => {
+    const today = "2026-12-13";
+    const items = [
+      makeCard({
+        contact_id: "ord_overdue",
+        stage: "已下单",
+        follow_up_status: "ordered",
+        follow_up_priority: 2,
+        follow_up_badge: "老客复购",
+        in_todo_inbox: true,
+        open_todo_count: 1,
+        manual_open_todo_count: 1,
+        next_follow_up_at: "2026-12-10",
+        next_todo_due_date: "2026-12-10",
+        silent_hours: 1,
+      }),
+      makeCard({
+        contact_id: "ord_ai_intent",
+        stage: "已下单",
+        follow_up_status: "ordered",
+        follow_up_priority: 2,
+        follow_up_badge: "老客复购",
+        in_todo_inbox: true,
+        open_todo_count: 1,
+        ai_open_todo_count: 1,
+        ai_immediate_todo_count: 1,
+        silent_hours: 1,
+      }),
+      makeCard({
+        contact_id: "unc_ai_quote",
+        stage: "报价促单",
+        follow_up_status: "todo",
+        follow_up_priority: 0,
+        follow_up_badge: "AI待办 1项",
+        in_todo_inbox: true,
+        open_todo_count: 1,
+        ai_open_todo_count: 1,
+        ai_immediate_todo_count: 1,
+        silent_hours: 75,
+      }),
+      makeCard({
+        contact_id: "unc_ai_icebreak",
+        stage: "新建联",
+        follow_up_status: "todo",
+        follow_up_priority: 0,
+        follow_up_badge: "AI待办 1项",
+        in_todo_inbox: true,
+        open_todo_count: 1,
+        ai_open_todo_count: 1,
+        ai_immediate_todo_count: 1,
+        silent_hours: 80,
+      }),
+      makeCard({
+        contact_id: "unc_manual",
+        stage: "需求沟通",
+        follow_up_status: "todo",
+        follow_up_priority: 0,
+        in_todo_inbox: true,
+        open_todo_count: 1,
+        manual_open_todo_count: 1,
+        manual_immediate_todo_count: 1,
+        silent_hours: 20,
+      }),
+    ];
+
+    const groups = groupTodoMerchantsBySchedule(items, today);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].key).toBe("today");
+    expect(groups[0].items.map((x) => x.contact_id)).toEqual([
+      "unc_manual",
+      "unc_ai_quote",
+      "unc_ai_icebreak",
+      "ord_overdue",
+      "ord_ai_intent",
+    ]);
   });
 
   it("keeps a merchant with both future manual schedule and immediate AI todo inside 今日与尽快 below 72h reply", () => {

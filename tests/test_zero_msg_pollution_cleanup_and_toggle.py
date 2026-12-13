@@ -154,7 +154,7 @@ def test_buyer_pulled_small_docking_group_classifies_roles_and_seeds_merchant_ic
 
     card = conn.execute("SELECT stage, summary FROM merchant_cards WHERE contact_id='c_chen'").fetchone()
     assert card is not None
-    assert card["stage"] == "待破冰"
+    assert card["stage"] == "新建联"
     todos = conn.execute("SELECT title, status, dedupe_key FROM merchant_todos WHERE contact_id='c_chen'").fetchall()
     assert len(todos) == 1
     assert todos[0]["status"] == "open"
@@ -267,7 +267,7 @@ def test_icebreak_todo_auto_clears_when_merchant_advances_past_icebreak_stage(tm
     conn.execute("INSERT INTO members(account_id, conversation_id, contact_id) VALUES ('acc1', 'm1', 'm1')")
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) "
-        "VALUES ('acc1', 'm1', '待破冰', '新建联待破冰', 2)"
+        "VALUES ('acc1', 'm1', '新建联', '新建联新建联', 2)"
     )
     conn.execute(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) "
@@ -282,7 +282,7 @@ def test_icebreak_todo_auto_clears_when_merchant_advances_past_icebreak_stage(tm
     async def fake_caller(_conn, _acc, _creds, _sys, _user, **_kw):
         return {
             "has_business_update": True,
-            "stage": "询价中",
+            "stage": "报价促单",
             "suggested_role": "merchant",
             "role_reason": "",
             "goods_summary": "灯具 8方",

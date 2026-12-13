@@ -43,7 +43,7 @@ function makeCard(overrides: Partial<V2MerchantCard> = {}): V2MerchantCard {
     contact_note: "档案下方备注内容",
     copy_name: "聚.",
     linked_members: [],
-    stage: "方案对接",
+    stage: "报价促单",
     stage_locked: false,
     goods_summary: "英国59件",
     route_quote: "海派13.5",
@@ -92,7 +92,7 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
         contact_id: "m1",
         display_name: "聚.",
         copy_name: "聚.",
-        stage: "方案对接",
+        stage: "报价促单",
         open_todo_count: 1,
         ai_open_todo_count: 1,
         ai_immediate_todo_count: 1,
@@ -102,7 +102,7 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
         contact_id: "m2",
         display_name: "喜盈运营小李",
         copy_name: "喜盈运营小李",
-        stage: "待破冰",
+        stage: "新建联",
         open_todo_count: 1,
         ai_open_todo_count: 1,
         ai_immediate_todo_count: 1,
@@ -113,7 +113,7 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
         contact_id: "m3",
         display_name: "喜盈老板张总",
         copy_name: "A001张总",
-        stage: "待破冰",
+        stage: "新建联",
         open_todo_count: 0,
         ai_open_todo_count: 0,
         ai_immediate_todo_count: 0,
@@ -163,19 +163,17 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
         const items = Object.values(cardsById);
         const res: V2MerchantList = {
           funnel_counts: {
-            待破冰: 2,
+            新建联: 2,
             需求沟通: 0,
-            询价中: 0,
-            方案对接: 1,
-            备货中: 0,
+            报价促单: 1,
+            已下单: 0,
             暂缓: 0,
-            无效: 0,
           },
           status_counts: {
             pending_confirm: 0,
             todo: items.filter((c) => c.follow_up_status === "todo").length,
             scheduled: 0,
-            unconverted: items.filter((c) => c.stage !== "备货中" && c.stage !== "暂缓").length,
+            unconverted: items.filter((c) => c.stage !== "已下单" && c.stage !== "暂缓").length,
             ordered: 0,
             active: items.length,
             archived: 0,
@@ -199,7 +197,7 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
       }
       if (url === "/api/v2/merchants/m2" && method === "PATCH") {
         const body = JSON.parse(String(init?.body || "{}"));
-        if (body.stage && body.stage !== "待破冰") {
+        if (body.stage && body.stage !== "新建联") {
           todosByContact.m2 = [];
         }
         cardsById.m2 = makeCard({
@@ -259,7 +257,7 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
             display_name: "喜盈运营小李",
             copy_name: "喜盈运营小李",
             role: "merchant",
-            stage: "待破冰",
+            stage: "新建联",
             shared_group_title: "喜盈甄选头程对接群",
             linked_to_primary_id: null,
             linked_to_primary_name: "",
@@ -269,7 +267,7 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
             display_name: "喜盈老板张总",
             copy_name: "A001张总",
             role: "merchant",
-            stage: "待破冰",
+            stage: "新建联",
             shared_group_title: "喜盈甄选头程对接群",
             linked_to_primary_id: null,
             linked_to_primary_name: "",
@@ -353,14 +351,14 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
     render(<V2WorkspacePage settings={baseSettings} revision={1} notify={vi.fn()} />);
 
     await screen.findByRole("heading", { name: "聚." });
-    await user.click(screen.getByRole("tab", { name: /未转化商家/ }));
+    await user.click(screen.getByRole("tab", { name: /未转化/ }));
     await user.click(screen.getByText("喜盈运营小李"));
     await screen.findByRole("heading", { name: "喜盈运营小李" });
     expect((await screen.findAllByText(/新客破冰/)).length).toBeGreaterThan(0);
 
     const stageGroup = screen.getByRole("group", { name: "一键流转转化阶段" });
     const reqBtn = Array.from(stageGroup.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("聊需求"),
+      b.textContent?.includes("需求沟通"),
     );
     await user.click(reqBtn!);
 
@@ -419,5 +417,171 @@ describe("V2WorkspacePage Scheme A compact header, queue auto-advance & multi-co
     expect(screen.getByRole("menu", { name: "按阶段筛选" })).toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("menu", { name: "按阶段筛选" })).toBeNull();
+  });
+
+  it("keeps current merchant pinned in place when editing a todo moves an 已下单 merchant out of 待跟进, and unpins once another merchant is selected", async () => {
+    cardsById.m_ord = makeCard({
+      contact_id: "m_ord",
+      display_name: "已下单老客陈总",
+      copy_name: "已下单老客陈总",
+      stage: "已下单",
+      open_todo_count: 1,
+      manual_open_todo_count: 1,
+      manual_immediate_todo_count: 0,
+      ai_open_todo_count: 0,
+      ai_immediate_todo_count: 0,
+      next_todo_title: "老客今日回访",
+      next_todo_due_date: "2026-12-10",
+      follow_up_status: "ordered",
+      follow_up_badge: "老客复购",
+      in_todo_inbox: true,
+    });
+    todosByContact.m_ord = [
+      {
+        todo_id: "td-ord-1",
+        contact_id: "m_ord",
+        title: "老客今日回访",
+        due_date: "2026-12-10",
+        status: "open",
+        source: "manual",
+        evidence_msg_id: null,
+        evidence_snippet: null,
+        completion_note: "",
+        created_at: "2026-12-10T01:00:00Z",
+        updated_at: "2026-12-10T01:00:00Z",
+        completed_at: null,
+      },
+    ];
+
+    const origImpl = requestMock.getMockImplementation()!;
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = (init?.method || "GET").toUpperCase();
+      if (url === "/api/v2/merchants/m_ord/todos/td-ord-1" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        const updatedTodo: V2MerchantTodo = {
+          ...todosByContact.m_ord[0],
+          title: body.title ?? todosByContact.m_ord[0].title,
+          due_date: "2099-12-25",
+        };
+        todosByContact.m_ord = [updatedTodo];
+        cardsById.m_ord = makeCard({
+          ...cardsById.m_ord,
+          next_todo_title: updatedTodo.title,
+          next_todo_due_date: "2099-12-25",
+          follow_up_status: "ordered",
+          in_todo_inbox: false,
+        });
+        return { todo: updatedTodo, card: cardsById.m_ord };
+      }
+      return origImpl(url, init);
+    });
+
+    const user = userEvent.setup();
+    render(<V2WorkspacePage settings={baseSettings} revision={1} notify={vi.fn()} />);
+
+    await user.click(await screen.findByRole("option", { name: /已下单老客陈总/ }));
+    expect(await screen.findByRole("heading", { name: "已下单老客陈总" })).toBeInTheDocument();
+
+    // Edit todo -> pushes due_date into future so 已下单 card no longer matches 待跟进
+    await user.click(await screen.findByRole("button", { name: "修改待办：老客今日回访" }));
+    const editInput = screen.getByLabelText("编辑待办内容");
+    await user.clear(editInput);
+    await user.type(editInput, "圣诞节后复购回访");
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() => {
+      expect(screen.getAllByText("圣诞节后复购回访").length).toBeGreaterThanOrEqual(1);
+    });
+    // MUST stay on 已下单老客陈总 instead of losing the detail pane!
+    expect(screen.getByRole("heading", { name: "已下单老客陈总" })).toBeInTheDocument();
+    expect(screen.getByText("当前查看")).toBeInTheDocument();
+
+    // Clicking another merchant unpins 已下单老客陈总 so it cleanly leaves 待跟进
+    await user.click(screen.getByRole("option", { name: /聚\./ }));
+    expect(await screen.findByRole("heading", { name: "聚." })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /已下单老客陈总/ })).toBeNull();
+  });
+
+  it("keeps current merchant pinned in place when deleting a follow-up log drops it out of 待跟进, while explicit stage archive auto-advances", async () => {
+    cardsById.m_sched = makeCard({
+      contact_id: "m_sched",
+      display_name: "排期跟进客户赵总",
+      copy_name: "排期跟进客户赵总",
+      stage: "需求沟通",
+      open_todo_count: 0,
+      ai_open_todo_count: 0,
+      ai_immediate_todo_count: 0,
+      next_todo_title: "",
+      next_follow_up_at: "2026-12-15",
+      follow_up_status: "scheduled",
+      follow_up_priority: 2,
+      in_todo_inbox: true,
+    });
+    todosByContact.m_sched = [];
+    let schedLogs = [
+      {
+        id: 501,
+        action_type: "checkin" as const,
+        stage_before: "需求沟通" as const,
+        stage_after: "需求沟通" as const,
+        note: "下周二回访货量",
+        next_follow_up_at: "2026-12-15",
+        created_at: "2026-12-10T05:00:00Z",
+      },
+    ];
+
+    const origImpl = requestMock.getMockImplementation()!;
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const method = (init?.method || "GET").toUpperCase();
+      if (url.startsWith("/api/v2/merchants/m_sched/logs?") && method === "GET") {
+        return { items: schedLogs };
+      }
+      if (url.startsWith("/api/v2/merchants/m_sched/logs/501?") && method === "DELETE") {
+        schedLogs = [];
+        cardsById.m_sched = makeCard({
+          ...cardsById.m_sched,
+          next_follow_up_at: null,
+          follow_up_status: "normal",
+          follow_up_priority: 3,
+          in_todo_inbox: false,
+        });
+        return { deleted: 1, card: cardsById.m_sched };
+      }
+      if (url === "/api/v2/merchants/m_sched" && method === "PATCH") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        cardsById.m_sched = makeCard({
+          ...cardsById.m_sched,
+          stage: body.stage || "暂缓",
+          stage_locked: true,
+          next_follow_up_at: null,
+          follow_up_status: "archived",
+          in_todo_inbox: false,
+        });
+        return cardsById.m_sched;
+      }
+      return origImpl(url, init);
+    });
+
+    const user = userEvent.setup();
+    render(<V2WorkspacePage settings={baseSettings} revision={1} notify={vi.fn()} />);
+
+    await screen.findByRole("heading", { name: "聚." });
+    await user.click(screen.getByRole("option", { name: /排期跟进客户赵总/ }));
+    expect(await screen.findByRole("heading", { name: "排期跟进客户赵总" })).toBeInTheDocument();
+
+    // Delete the follow-up log -> card drops out of 待跟进, MUST remain pinned on screen!
+    await user.click(await screen.findByRole("button", { name: "删除跟进记录 #501" }));
+    await waitFor(() => {
+      expect(screen.queryByText("下周二回访货量")).toBeNull();
+    });
+    expect(screen.getByRole("heading", { name: "排期跟进客户赵总" })).toBeInTheDocument();
+    expect(screen.getByText("当前查看")).toBeInTheDocument();
+
+    // Explicit triage action (clicking 暂缓跟进) on pinned merchant MUST auto-advance to next merchant!
+    await user.click(screen.getByRole("button", { name: "暂缓" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "聚." })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("option", { name: /排期跟进客户赵总/ })).toBeNull();
   });
 });

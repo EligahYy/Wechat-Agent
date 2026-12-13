@@ -122,10 +122,10 @@ export type ImportPreview = {
 };
 export type ImportResult = {status:string;preview_id:string;already_committed:boolean;counts:{inserted:number;unchanged:number;rejected:number;total:number};issues:{row:number;code:string}[]};
 
-export type V2Stage = "待破冰" | "需求沟通" | "询价中" | "方案对接" | "备货中" | "暂缓" | "无效";
+export type V2Stage = "新建联" | "需求沟通" | "报价促单" | "已下单" | "暂缓";
 export type V2FollowUpStatus = "todo" | "scheduled" | "normal" | "ordered" | "archived";
 export type V2StatusFilter = "todo" | "unconverted" | "ordered" | "archived";
-export type V2ScheduleGroupKey = "today" | "tomorrow" | "week" | "later";
+export type V2ScheduleGroupKey = "today" | "campaign" | "tomorrow" | "week" | "later";
 export type V2ScheduleGroup = { key: V2ScheduleGroupKey; label: string; items: V2MerchantCard[] };
 export type V2SourceWarningLevel = "none" | "offline" | "incompatible" | "account_mismatch";
 export type V2SourceLiveStatus = {
@@ -224,12 +224,26 @@ export type V2MerchantCard = {
   follow_up_priority: number;
   follow_up_badge: string;
   follow_up_status?: V2FollowUpStatus;
+  in_todo_inbox?: boolean;
+  campaign_only_todo?: boolean;
   last_analyzed_at: string | null;
+};
+export type V2CampaignSummary = {
+  wave_id: string | null;
+  title: string;
+  created_at: string | null;
+  days_since_last_wave: number | null;
+  cycle_due: boolean;
+  open_count: number;
+  done_count: number;
+  target_count: number;
+  default_eligible_count: number;
 };
 export type V2MerchantList = {
   funnel_counts: Record<V2Stage, number>;
   status_counts?: { pending_confirm?: number; todo: number; scheduled: number; unconverted: number; ordered: number; active: number; archived: number };
   due_count: number;
+  campaign_summary?: V2CampaignSummary;
   total: number;
   items: V2MerchantCard[];
 };

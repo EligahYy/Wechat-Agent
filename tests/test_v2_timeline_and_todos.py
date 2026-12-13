@@ -38,7 +38,7 @@ def test_ai_refresh_locks_eu_fh_first_date_and_auto_links_unverified_intent_todo
     async def caller_round1(_conn, _acc, _creds, _sys, _user, **_kw):
         return {
             "has_business_update": True,
-            "stage": "方案对接",
+            "stage": "报价促单",
             "goods_summary": "蜡烛300箱",
             "route_quote": "德国班列与海运比价",
             "blocker": "班列报价待确认",
@@ -93,7 +93,7 @@ def test_ai_refresh_locks_eu_fh_first_date_and_auto_links_unverified_intent_todo
     assert intent["channel"] == "班列"
     assert intent["order_status"] == "unverified_intent"
 
-    # m1 already has an EU-FH order -> aligned to '备货中' (ordered pool) with 0 presales AI todos
+    # m1 already has an EU-FH order -> aligned to '已下单' (ordered pool) with 0 presales AI todos
     todos = conn.execute("SELECT todo_id, status, title FROM merchant_todos WHERE contact_id='m1'").fetchall()
     assert todos == []
     conn.close()

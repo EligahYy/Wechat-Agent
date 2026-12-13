@@ -14,7 +14,7 @@ from .company_links import (
     resolve_cluster_conversations,
     resolve_company_cluster_ids,
 )
-from .follow_up_rules import clear_presales_ai_todos
+from .follow_up_rules import clear_presales_ai_todos, normalize_stage, parse_iso_dt
 
 VALID_CHANNELS: tuple[str, ...] = ("海运", "班列", "卡航")
 VALID_CHANNEL_SET: set[str] = set(VALID_CHANNELS)
@@ -165,30 +165,32 @@ def advance_card_on_new_order(
             """
             INSERT INTO merchant_cards (
                 account_id, contact_id, stage, stage_locked, summary, analysis_version, updated_at
-            ) VALUES (?, ?, '备货中', 0, '已识别平台 EU-FH 发货单号，转入已下单低频复购跟进', 2, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))
+            ) VALUES (?, ?, '已下单', 0, '已识别平台 EU-FH 发货单号，转入已下单低频复购跟进', 2, COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))
             """,
             (account_id, contact_id, msg_sent_at),
         )
-        clear_presales_ai_todos(conn, account_id, contact_id)
+        clear_presales_ai_todos(conn, account_id, contact_id, preserve_verify_intent=True)
         return False
     st = card["stage"]
     woken = False
-    if st in {"暂缓", "无效"}:
-        # Only wake a paused card if the new EU-FH order message is newer than when the card was paused
-        if not msg_sent_at or (card["updated_at"] and msg_sent_at <= card["updated_at"]):
+    if normalize_stage(st) == "暂缓":
+        # Only wake a paused card if the new EU-FH order message is newer than when the card was paused (UTC instant safe)
+        msg_dt = parse_iso_dt(msg_sent_at)
+        paused_dt = parse_iso_dt(card["updated_at"])
+        if msg_dt is None or (paused_dt is not None and msg_dt <= paused_dt):
             return False
         woken = True
     conn.execute(
         """
         UPDATE merchant_cards
-        SET stage = '备货中',
+        SET stage = '已下单',
             stage_locked = 0,
             updated_at = COALESCE(?, updated_at)
         WHERE account_id = ? AND contact_id = ?
         """,
         (msg_sent_at, account_id, contact_id),
     )
-    clear_presales_ai_todos(conn, account_id, contact_id)
+    clear_presales_ai_todos(conn, account_id, contact_id, preserve_verify_intent=True)
     return woken
 
 

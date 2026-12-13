@@ -41,7 +41,7 @@ def test_closing_ack_only_short_circuits_without_calling_llm(tmp_path):
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, goods_summary, blocker, summary, updated_at) "
-        "VALUES('acct-1', 'm-1', '询价中', '收纳盒 3CBM', '等德国海派报价', '待报价确认', '2026-12-08T00:00:00Z')"
+        "VALUES('acct-1', 'm-1', '报价促单', '收纳盒 3CBM', '等德国海派报价', '待报价确认', '2026-12-08T00:00:00Z')"
     )
     conn.commit()
 
@@ -61,7 +61,7 @@ def test_closing_ack_only_short_circuits_without_calling_llm(tmp_path):
         )
     )
     assert calls == 0
-    assert card["stage"] == "询价中"
+    assert card["stage"] == "报价促单"
     assert card["blocker"] == "等德国海派报价"
     conn.close()
 
@@ -77,14 +77,14 @@ def test_has_business_update_false_preserves_existing_card_fields(tmp_path):
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, goods_summary, route_quote, blocker, summary, updated_at) "
-        "VALUES('acct-1', 'm-1', '询价中', '收纳盒 3CBM', '德国海派 18元/kg', '等工厂确认箱规', '已发报价待确认', '2026-12-08T00:00:00Z')"
+        "VALUES('acct-1', 'm-1', '报价促单', '收纳盒 3CBM', '德国海派 18元/kg', '等工厂确认箱规', '已发报价待确认', '2026-12-08T00:00:00Z')"
     )
     conn.commit()
 
     async def fake_caller(*_args, **_kwargs):
         return {
             "has_business_update": False,
-            "stage": "待破冰",
+            "stage": "新建联",
             "suggested_role": "merchant",
             "role_reason": "",
             "goods_summary": "闲聊",
@@ -102,7 +102,7 @@ def test_has_business_update_false_preserves_existing_card_fields(tmp_path):
             caller=fake_caller,
         )
     )
-    assert card["stage"] == "询价中"
+    assert card["stage"] == "报价促单"
     assert card["goods_summary"] == "收纳盒 3CBM"
     assert card["route_quote"] == "德国海派 18元/kg"
     assert card["blocker"] == "等工厂确认箱规"
@@ -124,7 +124,7 @@ def test_has_business_update_true_updates_card(tmp_path):
     async def fake_caller(*_args, **_kwargs):
         return {
             "has_business_update": True,
-            "stage": "询价中",
+            "stage": "报价促单",
             "suggested_role": "merchant",
             "role_reason": "",
             "goods_summary": "厨房收纳 5CBM",
@@ -142,7 +142,7 @@ def test_has_business_update_true_updates_card(tmp_path):
             caller=fake_caller,
         )
     )
-    assert card["stage"] == "询价中"
+    assert card["stage"] == "报价促单"
     assert card["goods_summary"] == "厨房收纳 5CBM"
     assert card["blocker"] == "等待我方给出海卡报价"
     conn.close()

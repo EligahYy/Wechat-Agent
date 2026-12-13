@@ -16,7 +16,7 @@ brew install python@3.12 node ffmpeg rust
 
 ### 2. 一键部署安装（幂等可重复执行）
 
-自动创建 `.venv`、安装锁定 Python 依赖、编译校验 `wx-cli 0.7.4+wechat-agent.2`（若已安装则秒级跳过重编）、打包前端静态资源、写入 `.local/config/source.json` 并平滑迁移本地 SQLite 数据库至 **Schema 37**：
+自动创建 `.venv`、安装锁定 Python 依赖、编译校验 `wx-cli 0.7.4+wechat-agent.2`（若已安装则秒级跳过重编）、打包前端静态资源、写入 `.local/config/source.json` 并平滑迁移本地 SQLite 数据库至 **Schema 38**：
 
 ```sh
 # 首次部署并绑定工作微信号（若省略 --account，交互终端会提示输入，已有配置会自动保留）
@@ -90,6 +90,6 @@ bash scripts/install-wx-cli.sh
   --host 127.0.0.1 --port 8766
 ```
 
-在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，确认返回 `{"status":"ok","schema_version":37}`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`（可通过 `WECHAT_AGENT_DATA_DIR` 覆盖）。
+在另一终端执行 `curl -fsS http://127.0.0.1:8766/api/health`，确认返回 `{"status":"ok","schema_version":38}`。默认数据库位于 `~/Library/Application Support/Wechat-Agent/archive.sqlite3`（可通过 `WECHAT_AGENT_DATA_DIR` 覆盖）。
 
 完整日常操作步骤与故障排查表请查阅 **[日常操作手册（USER_GUIDE.md）](USER_GUIDE.md)**。

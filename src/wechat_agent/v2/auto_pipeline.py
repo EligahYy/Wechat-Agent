@@ -69,7 +69,7 @@ def find_dirty_merchants(conn: sqlite3.Connection, account_id: str) -> list[str]
         for r in rows
         if r["contact_id"] not in member_to_primary
         and decisions[r["contact_id"]].included
-        and r["stage"] not in {"暂缓", "无效"}
+        and r["stage"] != "暂缓"
     ]
     if not included:
         return []
@@ -513,7 +513,7 @@ class AutoPipelineCoordinator:
 
                 summary["private_admitted"] += adm["admitted"]
                 summary["orders_inserted"] += bf["orders_inserted"]
-                summary["patrol_todos"] += pt["intent_todos_created"] + pt["provider_timeout_todos_created"]
+                summary["patrol_todos"] += pt["intent_todos_created"] + pt["provider_timeout_todos_created"] + pt["icebreak_followups_created"] + pt["quote_followups_created"] + pt["paused_woken"]
 
                 # Step 3: AI role classification (speakers only) + dirty merchant refresh
                 if model_ready and self._should_continue(account_id, manual=manual):
@@ -594,6 +594,9 @@ class AutoPipelineCoordinator:
                                 seeded["seeded"]
                                 + pt2["intent_todos_created"]
                                 + pt2["provider_timeout_todos_created"]
+                                + pt2["icebreak_followups_created"]
+                                + pt2["quote_followups_created"]
+                                + pt2["paused_woken"]
                             )
 
                 self._last_summary = summary

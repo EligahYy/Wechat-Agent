@@ -60,7 +60,7 @@ def test_deploy_script_writes_and_preserves_loopback_source_config(tmp_path):
         )
 
 
-def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_schema_37(tmp_path):
+def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_latest_schema(tmp_path):
     mod = load_deploy_module()
 
     # Verify idempotent wx-cli installation check via manifest + binary sha256
@@ -100,10 +100,10 @@ def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_schema_37
     data_dir = tmp_path / "app_support"
     db_path, ver = mod.initialize_local_database(data_dir)
     assert db_path == data_dir / "archive.sqlite3"
-    assert ver == SCHEMA_VERSION == 37
+    assert ver == SCHEMA_VERSION == 38
     with sqlite3.connect(db_path) as conn:
         row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
-        assert row == (37,)
+        assert row == (38,)
 
 
 def test_shell_scripts_syntax_and_documentation_completeness():
@@ -141,3 +141,45 @@ def test_shell_scripts_syntax_and_documentation_completeness():
                 continue
             resolved = (doc.parent / target).resolve()
             assert resolved.exists(), f"Broken relative link '{target}' in {doc} -> {resolved}"
+
+
+def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
+    import tomllib
+    from wechat_agent.api.app import Services, create_app
+    from wechat_agent.config import Settings
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.0.0"
+
+    pkg_json = json.loads((REPO_ROOT / "frontend/package.json").read_text(encoding="utf-8"))
+    assert pkg_json["version"] == "1.0.0"
+
+    app = create_app(Settings(data_dir=tmp_path), Services(auto_run=False))
+    assert app.version == "1.0.0"
+
+    schema_docs = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "docs/README.md",
+        REPO_ROOT / "docs/FEATURES.md",
+        REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/MAC_SETUP.md",
+        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
+        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
+        REPO_ROOT / "docs/STATUS.md",
+    ]
+    deprecated_stage_aliases = ("聊需求", "已报价", "待下单")
+    for doc in schema_docs:
+        text = doc.read_text(encoding="utf-8")
+        assert "Schema 37" not in text, f"Stale Schema 37 reference in {doc}"
+        assert '"schema_version": 37' not in text and '"schema_version":37' not in text, f"Stale health schema 37 in {doc}"
+        for alias in deprecated_stage_aliases:
+            assert alias not in text, f"Deprecated stage label {alias!r} still in {doc}"
+
+    for must_mention_38 in [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "docs/FEATURES.md",
+        REPO_ROOT / "docs/MAC_SETUP.md",
+        REPO_ROOT / "docs/STATUS.md",
+    ]:
+        assert f"Schema {SCHEMA_VERSION}" in must_mention_38.read_text(encoding="utf-8")

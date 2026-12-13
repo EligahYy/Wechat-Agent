@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ChevronDown,
-  ChevronRight,
   Cpu,
   ExternalLink,
   Monitor,
@@ -9,6 +7,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Upload,
+  UserX,
 } from "lucide-react";
 import { messageFor, request } from "../../api/client";
 import type {
@@ -70,7 +69,6 @@ export function SettingsPage({
   const [savingInterval, setSavingInterval] = useState(false);
   const [intervalError, setIntervalError] = useState("");
 
-  const [purgedOpen, setPurgedOpen] = useState(false);
   const [purgedItems, setPurgedItems] = useState<V2PurgedContactItem[]>([]);
   const [purgedLoading, setPurgedLoading] = useState(false);
   const [unblockingId, setUnblockingId] = useState<string | null>(null);
@@ -307,32 +305,34 @@ export function SettingsPage({
           </p>
         )}
 
-        <div className="ag-preset-row">
-          <button
-            type="button"
-            className="button secondary"
-            disabled={!accountId || probing}
-            onClick={() => void probeSource()}
-          >
-            <RefreshCw size={14} className={probing ? "spin" : undefined} />
-            {probing ? "正在检测…" : "检测连接"}
-          </button>
-          {onManualSync && (
+        <div className="ag-settings-actions">
+          <div className="ag-settings-actions-main">
             <button
               type="button"
-              className="button secondary"
-              disabled={!accountId}
-              onClick={() => void onManualSync()}
+              className="button secondary ag-settings-btn"
+              disabled={!accountId || probing}
+              onClick={() => void probeSource()}
             >
-              立即同步
+              <RefreshCw size={13.5} className={probing ? "spin" : undefined} />
+              {probing ? "正在检测…" : "检测连接"}
             </button>
-          )}
+            {onManualSync && (
+              <button
+                type="button"
+                className="button secondary ag-settings-btn is-accent"
+                disabled={!accountId}
+                onClick={() => void onManualSync()}
+              >
+                立即同步
+              </button>
+            )}
+          </div>
           <button
             type="button"
-            className="button secondary"
+            className="ag-settings-help-link"
             onClick={() => setInfoOpen(true)}
           >
-            连接说明 <ExternalLink size={14} />
+            连接说明 <ExternalLink size={12.5} />
           </button>
         </div>
       </section>
@@ -366,24 +366,26 @@ export function SettingsPage({
           支持 DeepSeek 及任意 OpenAI 兼容接口；API 密钥仅保存在本机 Keychain。
         </p>
 
-        <div className="ag-preset-row">
-          <button
-            type="button"
-            className="button primary"
-            disabled={!accountId}
-            onClick={() => setModelOpen(true)}
-          >
-            {settings.model.state === "configured" ? "修改模型配置" : "配置模型"}
-          </button>
+        <div className="ag-settings-actions">
+          <div className="ag-settings-actions-main">
+            <button
+              type="button"
+              className="button primary ag-settings-btn"
+              disabled={!accountId}
+              onClick={() => setModelOpen(true)}
+            >
+              {settings.model.state === "configured" ? "修改模型配置" : "配置模型"}
+            </button>
+          </div>
         </div>
       </section>
 
-      {/* 3. 外观与数据治理 */}
+      {/* 3. 外观与历史数据 */}
       <section className="ag-settings-card">
         <header className="ag-settings-card-head">
           <span className="ag-settings-card-title">
             <Monitor size={18} aria-hidden="true" />
-            外观与数据治理
+            外观与历史数据
           </span>
         </header>
 
@@ -437,68 +439,65 @@ export function SettingsPage({
           </div>
           <button
             type="button"
-            className="button secondary"
+            className="button secondary ag-settings-btn"
             disabled={disabled}
             onClick={() => setImportOpen(true)}
           >
-            <Upload size={14} />
+            <Upload size={13.5} />
             导入文件
           </button>
         </div>
+      </section>
 
-        <div className="ag-purged-accordion">
-          <button
-            type="button"
-            className="ag-purged-toggle"
-            aria-expanded={purgedOpen}
-            disabled={!accountId}
-            onClick={() => setPurgedOpen((v) => !v)}
-          >
-            <span>
-              {purgedOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-              <strong>已永久隔离名单（{purgedItems.length} 人）</strong>
-            </span>
-            <small>防误删解除</small>
-          </button>
+      {/* 4. 永久隔离名单（独立防误删管理卡片） */}
+      <section className="ag-settings-card">
+        <header className="ag-settings-card-head">
+          <span className="ag-settings-card-title">
+            <UserX size={18} aria-hidden="true" />
+            永久隔离名单
+          </span>
+          <span className="ag-status-badge off" role="status">
+            {purgedLoading ? "读取中…" : `${purgedItems.length} 人已隔离`}
+          </span>
+        </header>
 
-          {purgedOpen && (
-            <div className="ag-purged-body">
-              <p className="field-hint">
-                解除隔离后，后续 wx-cli 同步将允许重新采集该联系人；此前已物理擦除的历史私聊不会自动恢复。
-              </p>
-              {purgedError && (
-                <p className="field-hint" role="alert">
-                  {purgedError}
-                </p>
-              )}
-              {purgedLoading ? (
-                <p className="field-hint">正在读取隔离名单…</p>
-              ) : purgedItems.length === 0 ? (
-                <p className="field-hint">当前没有已永久隔离的联系人。</p>
-              ) : (
-                <ul className="ag-purged-list">
-                  {purgedItems.map((item) => (
-                    <li key={item.contact_id} className="ag-purged-item">
-                      <div className="ag-purged-meta">
-                        <code>{item.masked_id}</code>
-                        <span>{formatBeijingShortTime(item.purged_at)} 移除</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="ag-btn ghost ag-btn-xs"
-                        disabled={unblockingId === item.contact_id}
-                        onClick={() => void handleUnblockPurged(item.contact_id)}
-                      >
-                        <RotateCcw size={12} />
-                        {unblockingId === item.contact_id ? "解除中…" : "解除隔离"}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
+        <p className="field-hint">
+          在「联系人身份」页执行确认永久移除的账号会记入此名单，后续微信同步与媒体读取均自动跳过；若误删业务客户可在此一键解除隔离。
+        </p>
+
+        {purgedError && (
+          <p className="field-hint" role="alert">
+            {purgedError}
+          </p>
+        )}
+
+        {purgedLoading ? (
+          <div className="ag-purged-empty">正在读取隔离名单…</div>
+        ) : purgedItems.length === 0 ? (
+          <div className="ag-purged-empty">
+            当前暂无已永久隔离的联系人
+          </div>
+        ) : (
+          <ul className="ag-purged-list">
+            {purgedItems.map((item) => (
+              <li key={item.contact_id} className="ag-purged-item">
+                <div className="ag-purged-meta">
+                  <code>{item.masked_id}</code>
+                  <span>{formatBeijingShortTime(item.purged_at)} 移除</span>
+                </div>
+                <button
+                  type="button"
+                  className="ag-btn ghost ag-btn-xs"
+                  disabled={unblockingId === item.contact_id}
+                  onClick={() => void handleUnblockPurged(item.contact_id)}
+                >
+                  <RotateCcw size={12} />
+                  {unblockingId === item.contact_id ? "解除中…" : "解除隔离"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       {importOpen && accountId && (

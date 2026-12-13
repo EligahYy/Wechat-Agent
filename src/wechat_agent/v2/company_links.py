@@ -10,7 +10,7 @@ from ..contacts.classifier import is_bot_name
 from ..contacts.conversations import resolve_contact_conversations
 from ..contacts.names import fallback_group_titles
 from ..source.contracts import ContactKey
-from .follow_up_rules import clear_presales_ai_todos
+from .follow_up_rules import clear_presales_ai_todos, normalize_stage
 
 
 
@@ -223,7 +223,7 @@ def link_company_member(
     has_ordered_stage = conn.execute(
         f"""
         SELECT 1 FROM merchant_cards
-        WHERE account_id = ? AND contact_id IN ({placeholders}) AND stage = '备货中'
+        WHERE account_id = ? AND contact_id IN ({placeholders}) AND stage = '已下单'
         LIMIT 1
         """,
         [account_id, *cluster_ids],
@@ -263,7 +263,7 @@ def link_company_member(
             account_id, contact_id, stage, stage_locked,
             goods_summary, route_quote, blocker, summary, manual_note,
             analysis_version, updated_at
-        ) VALUES (?, ?, '待破冰', 0, ?, ?, ?, ?, ?, 2, ?)
+        ) VALUES (?, ?, '新建联', 0, ?, ?, ?, ?, ?, 2, ?)
         ON CONFLICT(account_id, contact_id) DO UPDATE SET
             goods_summary = excluded.goods_summary,
             route_quote = excluded.route_quote,
@@ -284,19 +284,19 @@ def link_company_member(
         ),
     )
 
-    current_primary_stage = (primary_card["stage"] if primary_card else None) or "待破冰"
-    if (has_ordered_stage or has_ordered_batch) and current_primary_stage not in {"暂缓", "无效"}:
+    current_primary_stage = normalize_stage(primary_card["stage"] if primary_card else None)
+    if (has_ordered_stage or has_ordered_batch) and current_primary_stage != "暂缓":
         conn.execute(
             """
             UPDATE merchant_cards
-            SET stage = '备货中',
+            SET stage = '已下单',
                 stage_locked = 0,
                 updated_at = ?
             WHERE account_id = ? AND contact_id = ?
             """,
             (now, account_id, primary_id),
         )
-        clear_presales_ai_todos(conn, account_id, primary_id)
+        clear_presales_ai_todos(conn, account_id, primary_id, preserve_verify_intent=True)
 
     return primary_id
 
@@ -393,20 +393,20 @@ def _reconcile_stage_after_split(
             INSERT INTO merchant_cards (account_id, contact_id, stage, stage_locked, analysis_version, updated_at)
             VALUES (?, ?, ?, 0, 2, ?)
             """,
-            (account_id, primary_id, "备货中" if has_order else "待破冰", now),
+            (account_id, primary_id, "已下单" if has_order else "新建联", now),
         )
         return
-    if has_order and card["stage"] not in {"备货中", "暂缓", "无效"}:
+    if has_order and normalize_stage(card["stage"]) not in {"已下单", "暂缓"}:
         conn.execute(
-            "UPDATE merchant_cards SET stage = '备货中', stage_locked = 0, updated_at = ? WHERE account_id = ? AND contact_id = ?",
+            "UPDATE merchant_cards SET stage = '已下单', stage_locked = 0, updated_at = ? WHERE account_id = ? AND contact_id = ?",
             (now, account_id, primary_id),
         )
-        clear_presales_ai_todos(conn, account_id, primary_id)
-    elif not has_order and card["stage"] == "备货中" and not int(card["stage_locked"] or 0):
+        clear_presales_ai_todos(conn, account_id, primary_id, preserve_verify_intent=True)
+    elif not has_order and normalize_stage(card["stage"]) == "已下单" and not int(card["stage_locked"] or 0):
         fallback_stage = (
-            "询价中"
+            "报价促单"
             if (card["route_quote"] or "").strip()
-            else ("需求沟通" if (card["goods_summary"] or "").strip() else "待破冰")
+            else ("需求沟通" if (card["goods_summary"] or "").strip() else "新建联")
         )
         conn.execute(
             "UPDATE merchant_cards SET stage = ?, updated_at = ? WHERE account_id = ? AND contact_id = ?",
@@ -537,13 +537,13 @@ def promote_company_primary(
         [account_id, *cluster_ids],
     ).fetchone()
 
-    old_stage = (old_card["stage"] if old_card else None) or "待破冰"
-    new_stage = (new_card["stage"] if new_card else None) or "待破冰"
-    if old_stage in {"暂缓", "无效"}:
+    old_stage = normalize_stage(old_card["stage"] if old_card else None)
+    new_stage = normalize_stage(new_card["stage"] if new_card else None)
+    if old_stage == "暂缓":
         merged_stage = "暂缓"
         merged_locked = 1
-    elif has_ordered_batch or old_stage == "备货中" or new_stage == "备货中":
-        merged_stage = "备货中"
+    elif has_ordered_batch or old_stage == "已下单" or new_stage == "已下单":
+        merged_stage = "已下单"
         merged_locked = 0
     else:
         merged_stage = old_stage
@@ -688,8 +688,8 @@ def promote_company_primary(
         (new_primary_id, now, account_id, old_primary_id),
     )
 
-    if merged_stage in {"备货中", "暂缓"}:
-        clear_presales_ai_todos(conn, account_id, new_primary_id)
+    if merged_stage in {"已下单", "暂缓"}:
+        clear_presales_ai_todos(conn, account_id, new_primary_id, preserve_verify_intent=(merged_stage == "已下单"))
     clear_presales_ai_todos(conn, account_id, old_primary_id)
 
     # 5. Losslessly migrate follow_up_logs from old_primary_id -> new_primary_id

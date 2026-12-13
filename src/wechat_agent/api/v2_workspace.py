@@ -16,7 +16,7 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..accounts import authorize_account
 from ..contacts.classifier import classify_unknown_contacts_short_conn
@@ -43,6 +43,7 @@ from ..v2.privacy_purge import (
 from ..storage.db import open_existing_db
 from ..time_utils import beijing_today
 from ..v2.auto_patrol import admit_private_contacts, run_preshipment_patrol, seed_new_merchant_icebreaks
+from ..v2.campaigns import DEFAULT_MIN_SILENT_DAYS, get_campaign_status, preview_or_launch_campaign_wave
 from ..v2.auto_pipeline import (
     DEFAULT_AUTO_INTERVAL_MINUTES,
     MAX_AUTO_INTERVAL_MINUTES,
@@ -73,12 +74,15 @@ from ..v2.follow_up_rules import (
     compute_follow_up_priority,
     compute_follow_up_status,
     effective_awaiting_reply as _effective_awaiting_reply,
+    is_ordered_actionable,
+    normalize_stage,
 )
 from ..v2.shipment_scanner import (
     advance_card_on_new_order,
     backfill_merchant_shipments,
     extract_eu_fh_orders,
     normalize_channel,
+    reconcile_single_unverified_intent,
     withdraw_open_verify_intent_todos_if_clear,
 )
 from ..v2.summarizer import STAGES, Stage, refresh_merchant_card_short_conn
@@ -127,6 +131,11 @@ class CardPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
     stage: Stage | None = None
+
+    @field_validator("stage", mode="before")
+    @classmethod
+    def _norm_stage(cls, v):
+        return None if v is None else normalize_stage(str(v))
     stage_locked: bool | None = None
     goods_summary: str | None = Field(default=None, max_length=2000)
     route_quote: str | None = Field(default=None, max_length=2000)
@@ -143,6 +152,11 @@ class FollowUpLogCreate(BaseModel):
     account_id: str = Field(min_length=1, max_length=512)
     note: str = Field(default="", max_length=2000)
     stage: Stage | None = None
+
+    @field_validator("stage", mode="before")
+    @classmethod
+    def _norm_stage(cls, v):
+        return None if v is None else normalize_stage(str(v))
     next_follow_up_at: str | None = Field(default=None, max_length=32)
     next_action: str | None = Field(default=None, max_length=500)
 
@@ -366,11 +380,12 @@ def _build_cards_for_contacts(
         ph = ",".join("?" for _ in chunk)
         for tr in conn.execute(
             f"""
-            SELECT contact_id, todo_id, title, due_date, status, source, created_at
+            SELECT contact_id, todo_id, title, due_date, status, source, dedupe_key, created_at
             FROM merchant_todos
             WHERE account_id = ? AND contact_id IN ({ph}) AND status IN ('open', 'suggested')
             ORDER BY
                 CASE status WHEN 'open' THEN 0 ELSE 1 END,
+                CASE WHEN COALESCE(dedupe_key, '') LIKE 'campaign:%' THEN 1 ELSE 0 END,
                 CASE WHEN due_date IS NULL OR due_date = '' THEN 0 ELSE 1 END,
                 due_date ASC,
                 created_at DESC
@@ -420,7 +435,7 @@ def _build_cards_for_contacts(
     cards: list[dict] = []
     for r in rows:
         cid = r["contact_id"]
-        current_stage = r["stage"] or "待破冰"
+        current_stage = normalize_stage(r["stage"])
         sig = signals.get(cid)
         last_msg_at = sig.last_message_at if sig else None
         raw_awaiting = sig.awaiting_reply if sig else False
@@ -478,6 +493,34 @@ def _build_cards_for_contacts(
             priority=priority,
             next_follow_up_at=effective_next_due,
             today=today_date,
+        )
+        ordered_actionable = is_ordered_actionable(
+            stage=current_stage,
+            next_follow_up_at=effective_next_due,
+            has_immediate_todo=has_immediate_todo,
+            today=today_date,
+        )
+        in_todo_inbox = (
+            status in {"todo", "scheduled"}
+            if current_stage in UNCONVERTED_STAGES
+            else ordered_actionable
+        )
+        priv_awaiting_flag = sig.private_awaiting_reply if sig else False
+        eff_priv_awaiting = _effective_awaiting_reply(
+            awaiting_reply=priv_awaiting_flag,
+            last_message_at=last_msg_at,
+            last_followed_at=r["last_followed_at"],
+        )
+        has_due_today_or_overdue = parsed_effective_due is not None and parsed_effective_due <= today_date
+        has_urgent_priv_reply = eff_priv_awaiting and (silent_hours if silent_hours is not None else 999999.0) <= 72.0
+        campaign_only_todo = bool(
+            current_stage in UNCONVERTED_STAGES
+            and status == "todo"
+            and not has_due_today_or_overdue
+            and not has_manual_immediate_todo
+            and not has_urgent_priv_reply
+            and len(ai_immediate_todos) > 0
+            and all((t["dedupe_key"] or "").startswith("campaign:") for t in ai_immediate_todos)
         )
         ev_ids = parsed_ev_by_cid[cid]
         cards.append({
@@ -546,6 +589,8 @@ def _build_cards_for_contacts(
             "follow_up_priority": priority,
             "follow_up_badge": badge,
             "follow_up_status": status,
+            "in_todo_inbox": in_todo_inbox,
+            "campaign_only_todo": campaign_only_todo,
             "last_analyzed_at": r["last_analyzed_at"],
             "_sort_hours": sort_hours,
         })
@@ -621,11 +666,14 @@ def list_v2_merchants(
                 funnel_counts[current_stage] += 1
 
             st = card["follow_up_status"]
+            actionable_ordered = st == "ordered" and bool(card.get("in_todo_inbox"))
             if st == "archived":
                 status_counts["archived"] += 1
             elif st == "ordered":
                 status_counts["ordered"] += 1
                 status_counts["active"] += 1
+                if actionable_ordered:
+                    status_counts["todo"] += 1
             else:
                 status_counts["unconverted"] += 1
                 status_counts["active"] += 1
@@ -634,24 +682,24 @@ def list_v2_merchants(
                 elif st == "scheduled":
                     status_counts["scheduled"] += 1
 
-            if st == "todo":
+            if st == "todo" or actionable_ordered:
                 due_count += 1
 
             if stage == "everything":
                 pass
             elif stage == "due":
-                if st != "todo":
+                if st != "todo" and not actionable_ordered:
                     continue
             elif stage == "unconverted":
                 if current_stage not in UNCONVERTED_STAGES:
                     continue
             elif stage == "ordered":
-                if current_stage != "备货中":
+                if current_stage != "已下单":
                     continue
             elif stage == "all":
                 if st == "archived" and not needle:
                     continue
-            elif current_stage != stage:
+            elif current_stage != normalize_stage(stage):
                 continue
 
             member_names = " ".join(
@@ -679,6 +727,7 @@ def list_v2_merchants(
             "funnel_counts": funnel_counts,
             "status_counts": status_counts,
             "due_count": due_count,
+            "campaign_summary": get_campaign_status(conn, account_id),
             "total": len(items),
             "items": items,
         }
@@ -704,8 +753,8 @@ def patch_v2_merchant(request: Request, contact_id: str, body: CardPatch):
         ).fetchone()
         now = _utc_now()
 
-        prev_stage = existing["stage"] if existing else "待破冰"
-        requested_stage = "暂缓" if body.stage == "无效" else body.stage
+        prev_stage = normalize_stage(existing["stage"]) if existing else "新建联"
+        requested_stage = normalize_stage(body.stage) if body.stage is not None else None
         stage = requested_stage if requested_stage is not None else prev_stage
         stage_locked = (
             int(body.stage_locked)
@@ -768,14 +817,14 @@ def patch_v2_merchant(request: Request, contact_id: str, body: CardPatch):
                 (body.manual_note.strip(), body.account_id, contact_id),
             )
 
-        if stage in {"备货中", "暂缓"}:
+        if stage in {"已下单", "暂缓"}:
             for cid in cluster_ids:
-                clear_presales_ai_todos(conn, body.account_id, cid)
+                clear_presales_ai_todos(conn, body.account_id, cid, preserve_verify_intent=(stage == "已下单"))
         else:
-            if stage != "待破冰":
+            if stage != "新建联":
                 for cid in cluster_ids:
                     clear_open_icebreak_todos(conn, body.account_id, cid)
-            if stage not in {"询价中", "方案对接"}:
+            if stage not in {"报价促单", "已下单"}:
                 for cid in cluster_ids:
                     clear_open_verify_intent_todos(conn, body.account_id, cid)
 
@@ -981,7 +1030,7 @@ def create_follow_up_log(request: Request, contact_id: str, body: FollowUpLogCre
         ).fetchone()
         now = _utc_now()
 
-        prev_stage = existing["stage"] if existing else "待破冰"
+        prev_stage = normalize_stage(existing["stage"]) if existing else "新建联"
         next_stage = body.stage if body.stage is not None else prev_stage
         stage_locked = 1 if body.stage is not None else (existing["stage_locked"] if existing else 0)
         next_follow_up_at = normalized_date if body.next_follow_up_at is not None else (existing["next_follow_up_at"] if existing else None)
@@ -1012,14 +1061,14 @@ def create_follow_up_log(request: Request, contact_id: str, body: FollowUpLogCre
             ),
         )
 
-        if next_stage in {"备货中", "暂缓"}:
+        if next_stage in {"已下单", "暂缓"}:
             for cid in cluster_ids:
-                clear_presales_ai_todos(conn, body.account_id, cid)
+                clear_presales_ai_todos(conn, body.account_id, cid, preserve_verify_intent=(next_stage == "已下单"))
         else:
-            if next_stage != "待破冰":
+            if next_stage != "新建联":
                 for cid in cluster_ids:
                     clear_open_icebreak_todos(conn, body.account_id, cid)
-            if next_stage not in {"询价中", "方案对接"}:
+            if next_stage not in {"报价促单", "已下单"}:
                 for cid in cluster_ids:
                     clear_open_verify_intent_todos(conn, body.account_id, cid)
 
@@ -1509,9 +1558,10 @@ def create_demand_entry(request: Request, contact_id: str, body: DemandEntryCrea
             ),
         )
         if order_no:
+            reconcile_single_unverified_intent(conn, body.account_id, primary_id, order_no, ev_date)
             advance_card_on_new_order(conn, body.account_id, primary_id, now)
             for cid in cluster_ids:
-                clear_presales_ai_todos(conn, body.account_id, cid)
+                clear_presales_ai_todos(conn, body.account_id, cid, preserve_verify_intent=True)
         conn.commit()
         row = conn.execute(
             "SELECT * FROM merchant_demand_entries WHERE entry_id = ?",
@@ -1591,7 +1641,7 @@ def resolve_demand_entry(
         if body.action == "convert":
             advance_card_on_new_order(conn, body.account_id, primary_id, now)
             for cid in cluster_ids:
-                clear_presales_ai_todos(conn, body.account_id, cid)
+                clear_presales_ai_todos(conn, body.account_id, cid, preserve_verify_intent=True)
 
         entry_dk = (existing["dedupe_key"] or "").strip()
         if entry_dk:
@@ -1832,21 +1882,37 @@ def update_merchant_todo(request: Request, contact_id: str, todo_id: str, body: 
 
         created_next_id: str | None = None
         if next_status == "done" and existing["status"] != "done":
+            prev_card_row = conn.execute(
+                "SELECT stage, next_follow_up_at FROM merchant_cards WHERE account_id = ? AND contact_id = ?",
+                (body.account_id, contact_id),
+            ).fetchone()
+            prev_card_due = prev_card_row["next_follow_up_at"] if prev_card_row else None
+            parsed_prev_due = _parse_iso_date(prev_card_due)
+            next_card_due = (
+                follow_up_due
+                if follow_up_due is not None
+                else (
+                    None
+                    if (
+                        (parsed_prev_due is not None and parsed_prev_due <= beijing_today())
+                        or (prev_card_due and prev_card_due == existing["due_date"])
+                    )
+                    else prev_card_due
+                )
+            )
             conn.execute(
                 """
-                INSERT INTO merchant_cards (account_id, contact_id, last_followed_at, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO merchant_cards (account_id, contact_id, next_follow_up_at, last_followed_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(account_id, contact_id) DO UPDATE SET
+                    next_follow_up_at = excluded.next_follow_up_at,
                     last_followed_at = excluded.last_followed_at,
                     updated_at = excluded.updated_at
                 """,
-                (body.account_id, contact_id, now, now),
+                (body.account_id, contact_id, next_card_due, now, now),
             )
-            stage_row = conn.execute(
-                "SELECT stage FROM merchant_cards WHERE account_id = ? AND contact_id = ?",
-                (body.account_id, contact_id),
-            ).fetchone()
-            cur_stage = stage_row["stage"] if stage_row and stage_row["stage"] else "待破冰"
+            stage_row = prev_card_row
+            cur_stage = normalize_stage(stage_row["stage"]) if stage_row and stage_row["stage"] else "新建联"
             log_note = f"{next_title}：{next_note}" if next_note else next_title
             conn.execute(
                 """
@@ -1953,6 +2019,8 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
                         """,
                         (now, body.account_id, cid),
                     )
+                    backfill_merchant_shipments(conn, body.account_id, cid, commit=False)
+                    seed_new_merchant_icebreaks(conn, body.account_id, [cid], commit=False)
                 else:
                     promoted = detach_contact_from_company_on_non_merchant(
                         conn,
@@ -2560,3 +2628,53 @@ async def get_v2_source_status(
         "last_sync_at": last_sync_at,
         "message": message,
     }
+
+
+class CampaignWaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    title: str = Field(default="欧区头程最新价卡与船期", max_length=160)
+    stages: list[str] | None = None
+    min_silent_days: int = Field(default=DEFAULT_MIN_SILENT_DAYS, ge=0, le=365)
+    preview_only: bool = False
+
+
+@router.get("/campaigns/status")
+def read_v2_campaign_status(
+    request: Request,
+    account_id: str = Query(min_length=1, max_length=512),
+):
+    """读取最近一轮半月价卡触达进度、距今天数（>=15 天周期提醒）及默认可激活未转化人数。"""
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+        return get_campaign_status(conn, account_id)
+
+
+@router.post("/campaigns/waves")
+def create_or_preview_v2_campaign_wave(request: Request, body: CampaignWaveRequest):
+    """预览或一键发起新一轮半月价卡/海报触达（自动替换上一轮未发完的残余价卡待办）。"""
+    if not body.preview_only and not body.title.strip():
+        raise HTTPException(status_code=422, detail="请填写本轮价卡或海报主题")
+    if body.preview_only:
+        with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+            conn.execute("BEGIN")
+            authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+            return preview_or_launch_campaign_wave(
+                conn,
+                body.account_id,
+                title=body.title,
+                stages=body.stages,
+                min_silent_days=body.min_silent_days,
+                preview_only=True,
+            )
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        return preview_or_launch_campaign_wave(
+            conn,
+            body.account_id,
+            title=body.title,
+            stages=body.stages,
+            min_silent_days=body.min_silent_days,
+            preview_only=False,
+        )

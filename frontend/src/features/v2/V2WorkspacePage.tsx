@@ -40,6 +40,7 @@ import { beijingDateFromIso } from "./beijingTime";
 import { DemandTimelinePane } from "./DemandTimelinePane";
 import { FollowUpTimeline } from "./FollowUpTimeline";
 import { FollowUpTodoPane, type V2TodoPatchInput } from "./FollowUpTodoPane";
+import { CampaignWaveDialog } from "./CampaignWaveDialog";
 import { MerchantQueuePane } from "./MerchantQueuePane";
 import {
   ORDERED_STAGES,
@@ -98,6 +99,7 @@ export function V2WorkspacePage({
   const [stageFilter, setStageFilter] = useState<V2Stage | "all">("all");
   const [suspectedOnly, setSuspectedOnly] = useState(false);
   const [stageFilterMenuOpen, setStageFilterMenuOpen] = useState(false);
+  const [campaignDialogOpen, setCampaignDialogOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [undoBanner, setUndoBanner] = useState<{
     contactId: string;
@@ -110,6 +112,7 @@ export function V2WorkspacePage({
   const [reload, setReload] = useState(0);
 
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [pinnedContactId, setPinnedContactId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"todos" | "dossier" | "messages">("todos");
   const [messagesMountedFor, setMessagesMountedFor] = useState<string | null>(null);
   const [messageMemberId, setMessageMemberId] = useState<string | null>(null);
@@ -134,8 +137,18 @@ export function V2WorkspacePage({
   const remarkPopoverRef = useRef<HTMLDivElement | null>(null);
   const companyPopoverRef = useRef<HTMLDivElement | null>(null);
 
+  const dataRef = useRef<V2MerchantList | null>(data);
+  dataRef.current = data;
   const activeIdRef = useRef<string | null>(activeId);
   activeIdRef.current = activeId;
+  const pinnedContactIdRef = useRef<string | null>(pinnedContactId);
+  pinnedContactIdRef.current = pinnedContactId;
+  const clearPinnedContact = () => {
+    if (pinnedContactIdRef.current !== null) {
+      pinnedContactIdRef.current = null;
+      setPinnedContactId(null);
+    }
+  };
   const filtersRef = useRef({
     statusFilter,
     stageFilter,
@@ -239,10 +252,10 @@ export function V2WorkspacePage({
         statusFilter,
         stageFilter,
         query,
-        pinnedContactId: null,
+        pinnedContactId,
         suspectedOnly,
       }),
-    [data, statusFilter, stageFilter, query, suspectedOnly],
+    [data, statusFilter, stageFilter, query, pinnedContactId, suspectedOnly],
   );
 
   useEffect(() => {
@@ -253,9 +266,9 @@ export function V2WorkspacePage({
         (x.linked_members || []).some((m) => m.contact_id === focusContactId),
       );
     if (target) {
-      if (target.stage === "暂缓" || target.stage === "无效") {
+      if (target.stage === "暂缓") {
         setStatusFilter("archived");
-      } else if (target.stage === "备货中") {
+      } else if (target.stage === "已下单") {
         setStatusFilter("ordered");
       } else {
         setStatusFilter("unconverted");
@@ -263,6 +276,7 @@ export function V2WorkspacePage({
       setStageFilter("all");
       setSuspectedOnly(false);
       setQuery("");
+      clearPinnedContact();
       setActiveId(target.contact_id);
       if (target.contact_id !== focusContactId) {
         setMessageMemberId(focusContactId);
@@ -439,48 +453,84 @@ export function V2WorkspacePage({
   const applyCardAndAdvanceIfOut = (
     card: V2MerchantCard,
     options?: {
+      mode?: "advance" | "keep";
       extraRemoveIds?: string[];
       preferredActiveId?: string;
       sourceContactId?: string;
       alsoMergeCard?: V2MerchantCard;
     },
   ) => {
+    const mode = options?.mode ?? "keep";
     const extraRemoveIds = options?.extraRemoveIds ?? [];
     const preferredActiveId = options?.preferredActiveId;
     const sourceContactId = options?.sourceContactId;
     const alsoMergeCard = options?.alsoMergeCard;
 
-    setData((prevData) => {
-      if (!prevData) return prevData;
-      const liveFilters = filtersRef.current;
-      const liveActiveId = activeIdRef.current;
-      const prevVisible = filterMerchants(prevData.items, {
-        ...liveFilters,
-        pinnedContactId: null,
-      }).items;
+    const prevData = dataRef.current;
+    if (!prevData) {
+      setData((prev) => (prev ? mergeMerchantList(prev, card) : prev));
+      return;
+    }
 
-      let nextList = mergeMerchantList(prevData, card);
-      if (alsoMergeCard && alsoMergeCard.contact_id) {
-        nextList = mergeMerchantList(nextList, alsoMergeCard);
+    const liveFilters = filtersRef.current;
+    const liveActiveId = activeIdRef.current;
+    const livePinnedId = pinnedContactIdRef.current;
+
+    let nextList = mergeMerchantList(prevData, card);
+    if (alsoMergeCard && alsoMergeCard.contact_id) {
+      nextList = mergeMerchantList(nextList, alsoMergeCard);
+    }
+    for (const rid of extraRemoveIds) {
+      if (rid !== card.contact_id) {
+        nextList = removeMerchantFromList(nextList, rid);
       }
-      for (const rid of extraRemoveIds) {
-        if (rid !== card.contact_id) {
-          nextList = removeMerchantFromList(nextList, rid);
+    }
+
+    const userStayedOnTarget =
+      !sourceContactId ||
+      liveActiveId === sourceContactId ||
+      liveActiveId === card.contact_id ||
+      liveActiveId === null;
+
+    if (userStayedOnTarget) {
+      if (mode === "keep") {
+        const targetId = preferredActiveId || card.contact_id;
+        const targetCard =
+          nextList.items.find((x) => x.contact_id === targetId) ?? card;
+        const stillMatches =
+          filterMerchants([targetCard], {
+            ...liveFilters,
+            pinnedContactId: null,
+          }).items.length > 0;
+        const nextPin = stillMatches ? null : targetId;
+        if (nextPin !== livePinnedId) {
+          pinnedContactIdRef.current = nextPin;
+          setPinnedContactId(nextPin);
         }
-      }
-
-      const nextVisible = filterMerchants(nextList.items, {
-        ...liveFilters,
-        pinnedContactId: null,
-      }).items;
-
-      const userStayedOnTarget =
-        !sourceContactId ||
-        liveActiveId === sourceContactId ||
-        liveActiveId === card.contact_id ||
-        liveActiveId === null;
-
-      if (userStayedOnTarget) {
+        if (liveActiveId !== targetId) {
+          activeIdRef.current = targetId;
+          setActiveId(targetId);
+        }
+      } else {
+        const prevVisible = filterMerchants(prevData.items, {
+          ...liveFilters,
+          pinnedContactId: livePinnedId,
+        }).items;
+        const nextPin =
+          livePinnedId &&
+          (livePinnedId === sourceContactId ||
+            livePinnedId === card.contact_id ||
+            extraRemoveIds.includes(livePinnedId))
+            ? null
+            : livePinnedId;
+        if (nextPin !== livePinnedId) {
+          pinnedContactIdRef.current = nextPin;
+          setPinnedContactId(nextPin);
+        }
+        const nextVisible = filterMerchants(nextList.items, {
+          ...liveFilters,
+          pinnedContactId: nextPin,
+        }).items;
         const nextActive =
           preferredActiveId && nextVisible.some((x) => x.contact_id === preferredActiveId)
             ? preferredActiveId
@@ -490,8 +540,10 @@ export function V2WorkspacePage({
           setActiveId(nextActive);
         }
       }
-      return nextList;
-    });
+    }
+
+    dataRef.current = nextList;
+    setData(nextList);
   };
 
   const copyText = async (text: string, tip: string) => {
@@ -510,7 +562,7 @@ export function V2WorkspacePage({
   ) => {
     if (!account || merchant.stage === nextStage) return;
     const targetId = merchant.contact_id;
-    const wasArchived = merchant.stage === "暂缓" || merchant.stage === "无效";
+    const wasArchived = merchant.stage === "暂缓";
     try {
       const updated = await request<V2MerchantCard>(
         `/api/v2/merchants/${encodeURIComponent(targetId)}`,
@@ -523,14 +575,14 @@ export function V2WorkspacePage({
           }),
         },
       );
-      applyCardAndAdvanceIfOut(updated, { sourceContactId: targetId });
+      applyCardAndAdvanceIfOut(updated, { mode: "advance", sourceContactId: targetId });
       if (activeIdRef.current === updated.contact_id) {
         setTodosReload((v) => v + 1);
         setLogsReload((v) => v + 1);
       }
       notify(
-        nextStage === "无效" || nextStage === "暂缓"
-          ? `已将 ${merchant.display_name} 移入「已暂缓」（静默不提醒，有新 EU-FH 单或手动恢复时唤醒）`
+        nextStage === "暂缓"
+          ? `已将 ${merchant.display_name} 移入「已暂缓」（静默免打扰，主动询价或出新 EU-FH 单自动唤醒）`
           : wasArchived
             ? `已恢复 ${merchant.display_name} 跟进（当前阶段：${formatStageLabel(nextStage)}）`
             : `已流转至「${formatStageLabel(nextStage)}」`,
@@ -558,7 +610,10 @@ export function V2WorkspacePage({
         }),
       });
       if (res.card) {
-        applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+        applyCardAndAdvanceIfOut(res.card, {
+          mode: filtersRef.current.suspectedOnly ? "advance" : "keep",
+          sourceContactId: targetId,
+        });
       }
       notify(`已确认 ${merchant.display_name} 为「商家」身份，不再提示疑似非商家`);
     } catch (reason) {
@@ -585,31 +640,38 @@ export function V2WorkspacePage({
       clearDraft(targetId);
       if (res.promoted_primary_card) {
         applyCardAndAdvanceIfOut(res.promoted_primary_card, {
+          mode: "advance",
           extraRemoveIds: [targetId],
           preferredActiveId: res.promoted_primary_card.contact_id,
           sourceContactId: targetId,
         });
       } else {
-        setData((prevData) => {
-          if (!prevData) return prevData;
+        const prevData = dataRef.current;
+        if (prevData) {
           const liveFilters = filtersRef.current;
           const liveActiveId = activeIdRef.current;
+          const livePinnedId = pinnedContactIdRef.current;
           const prevVisible = filterMerchants(prevData.items, {
             ...liveFilters,
-            pinnedContactId: null,
+            pinnedContactId: livePinnedId,
           }).items;
+          if (livePinnedId === targetId) {
+            pinnedContactIdRef.current = null;
+            setPinnedContactId(null);
+          }
           const nextList = removeMerchantFromList(prevData, targetId);
           const nextVisible = filterMerchants(nextList.items, {
             ...liveFilters,
-            pinnedContactId: null,
+            pinnedContactId: livePinnedId === targetId ? null : livePinnedId,
           }).items;
           if (liveActiveId === targetId || liveActiveId === null) {
             const nextActive = resolveNextActiveIdAfterUpdate(prevVisible, nextVisible, liveActiveId);
             activeIdRef.current = nextActive;
             setActiveId(nextActive);
           }
-          return nextList;
-        });
+          dataRef.current = nextList;
+          setData(nextList);
+        }
       }
       setUndoBanner({
         contactId: targetId,
@@ -635,8 +697,10 @@ export function V2WorkspacePage({
         }),
       });
       if (res.card) {
-        setData((prev) => (prev ? mergeMerchantList(prev, res.card!) : prev));
-        setActiveId(target.contactId);
+        applyCardAndAdvanceIfOut(res.card, {
+          mode: "keep",
+          preferredActiveId: target.contactId,
+        });
       } else {
         setReload((v) => v + 1);
       }
@@ -886,7 +950,10 @@ export function V2WorkspacePage({
           return res.next_todo ? [res.next_todo, ...next] : next;
         });
       }
-      applyCardAndAdvanceIfOut(res.card, { sourceContactId: targetId });
+      applyCardAndAdvanceIfOut(res.card, {
+        mode: patch.status === "done" ? "advance" : "keep",
+        sourceContactId: targetId,
+      });
       if (patch.status === "done") {
         if (activeIdRef.current === res.card.contact_id) {
           setLogsReload((v) => v + 1);
@@ -1148,18 +1215,22 @@ export function V2WorkspacePage({
     unconverted: data ? UNCONVERTED_STAGES.reduce((sum, s) => sum + (data.funnel_counts[s] ?? 0), 0) : 0,
     ordered: data ? ORDERED_STAGES.reduce((sum, s) => sum + (data.funnel_counts[s] ?? 0), 0) : 0,
     active: data ? PIPELINE_STAGES.reduce((sum, s) => sum + (data.funnel_counts[s] ?? 0), 0) : 0,
-    archived: data ? (data.funnel_counts["暂缓"] ?? 0) + (data.funnel_counts["无效"] ?? 0) : 0,
+    archived: data ? data.funnel_counts["暂缓"] ?? 0 : 0,
   };
 
   const combinedTodoCount = statusCounts.todo + statusCounts.scheduled;
-  const statusTabs: { value: V2StatusFilter; label: string; count: number }[] = [
-    { value: "todo", label: "待跟进", count: combinedTodoCount },
-    { value: "unconverted", label: "未转化商家", count: statusCounts.unconverted },
+  const inboxTab: { value: V2StatusFilter; label: string; count: number } = {
+    value: "todo",
+    label: "待跟进",
+    count: combinedTodoCount,
+  };
+  const poolTabs: { value: V2StatusFilter; label: string; count: number }[] = [
+    { value: "unconverted", label: "未转化", count: statusCounts.unconverted },
     { value: "ordered", label: "已下单", count: statusCounts.ordered },
     { value: "archived", label: "已暂缓", count: statusCounts.archived },
   ];
 
-  const availableStages: V2Stage[] = UNCONVERTED_STAGES;
+  const availableStages: V2Stage[] = statusFilter === "todo" ? PIPELINE_STAGES : UNCONVERTED_STAGES;
 
   const stageCounts = useMemo(
     () => countStagesInStatus(data?.items || [], statusFilter),
@@ -1222,39 +1293,71 @@ export function V2WorkspacePage({
     <section className="ag-workspace" aria-label="半托商家跟进控制台">
       <div className="ag-command-strip ag-command-single">
         <div className="ag-command-top">
-          <div className="ag-funnel-rail" role="tablist" aria-label="跟进待办状态">
-            {statusTabs.map((opt) => {
-              const active = statusFilter === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={`ag-stage-tab${active ? " active" : ""}${opt.value === "todo" && opt.count > 0 ? " has-due" : ""}`}
-                  onClick={() => {
-                    setStatusFilter(opt.value);
-                    setStageFilter("all");
-                    setSuspectedOnly(false);
-                    setStageFilterMenuOpen(false);
-                  }}
-                >
-                  {active && (
-                    <motion.span
-                      className="ag-stage-bg"
-                      layoutId="ag-funnel-pill"
-                      transition={SPRING_PILL}
-                    />
-                  )}
-                  <span className="ag-stage-label">{opt.label}</span>
-                  <em className="ag-stage-count">{opt.count}</em>
-                </button>
-              );
-            })}
+          <div className="ag-dual-rail-wrap">
+            <div className="ag-inbox-rail" role="tablist" aria-label="行动收件箱">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === inboxTab.value}
+                className={`ag-stage-tab is-inbox${statusFilter === inboxTab.value ? " active" : ""}${inboxTab.count > 0 ? " has-due" : ""}`}
+                onClick={() => {
+                  clearPinnedContact();
+                  setStatusFilter(inboxTab.value);
+                  setStageFilter("all");
+                  setSuspectedOnly(false);
+                  setStageFilterMenuOpen(false);
+                }}
+              >
+                {statusFilter === inboxTab.value && (
+                  <motion.span
+                    className="ag-stage-bg"
+                    layoutId="ag-funnel-pill"
+                    transition={SPRING_PILL}
+                  />
+                )}
+                <span className="ag-inbox-dot" aria-hidden="true" />
+                <span className="ag-stage-label">{inboxTab.label}</span>
+                <em className="ag-stage-count">{inboxTab.count}</em>
+              </button>
+            </div>
+
+            <span className="ag-rail-divider" aria-hidden="true" />
+
+            <div className="ag-pool-rail" role="tablist" aria-label="客户资产池">
+              {poolTabs.map((opt) => {
+                const active = statusFilter === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`ag-stage-tab${active ? " active" : ""}`}
+                    onClick={() => {
+                      clearPinnedContact();
+                      setStatusFilter(opt.value);
+                      setStageFilter("all");
+                      setSuspectedOnly(false);
+                      setStageFilterMenuOpen(false);
+                    }}
+                  >
+                    {active && (
+                      <motion.span
+                        className="ag-stage-bg"
+                        layoutId="ag-funnel-pill"
+                        transition={SPRING_PILL}
+                      />
+                    )}
+                    <span className="ag-stage-label">{opt.label}</span>
+                    <em className="ag-stage-count">{opt.count}</em>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="ag-command-right">
-            {(statusFilter === "todo" || statusFilter === "unconverted") && (
+            {statusFilter === "todo" && (
               <div className="ag-popover-wrap" ref={stageFilterPopoverRef}>
                 <button
                   type="button"
@@ -1273,6 +1376,7 @@ export function V2WorkspacePage({
                       role="menuitem"
                       className={`ag-popover-item${stageFilter === "all" && !suspectedOnly ? " active" : ""}`}
                       onClick={() => {
+                        clearPinnedContact();
                         setStageFilter("all");
                         setSuspectedOnly(false);
                         setStageFilterMenuOpen(false);
@@ -1291,6 +1395,7 @@ export function V2WorkspacePage({
                           role="menuitem"
                           className={`ag-popover-item${active ? " active" : ""}`}
                           onClick={() => {
+                            clearPinnedContact();
                             setStageFilter(s);
                             setSuspectedOnly(false);
                             setStageFilterMenuOpen(false);
@@ -1311,6 +1416,7 @@ export function V2WorkspacePage({
                 type="button"
                 className={`ag-filter-trigger is-warn${suspectedOnly ? " active" : ""}`}
                 onClick={() => {
+                  clearPinnedContact();
                   setSuspectedOnly((v) => !v);
                   setStageFilter("all");
                   setStageFilterMenuOpen(false);
@@ -1327,7 +1433,10 @@ export function V2WorkspacePage({
               <input
                 type="search"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  clearPinnedContact();
+                  setQuery(e.target.value);
+                }}
                 placeholder="搜索商家、备注或同公司成员…"
                 aria-label="搜索商家队列"
               />
@@ -1378,12 +1487,26 @@ export function V2WorkspacePage({
         <MerchantQueuePane
           heading={queueHeading}
           statusFilter={statusFilter}
+          stageFilter={stageFilter}
+          stageCounts={stageCounts}
+          campaignSummary={data?.campaign_summary}
           items={items}
           activeId={activeId}
           pinnedOutOfFilter={pinnedOutOfFilter}
           busy={busy}
           hasData={!!data}
-          onSelect={(cid) => setActiveId(cid)}
+          onSelect={(cid) => {
+            setActiveId(cid);
+            if (pinnedContactIdRef.current && pinnedContactIdRef.current !== cid) {
+              clearPinnedContact();
+            }
+          }}
+          onChangeStageFilter={(next) => {
+            clearPinnedContact();
+            setStageFilter(next);
+            setSuspectedOnly(false);
+          }}
+          onOpenCampaignDialog={() => setCampaignDialogOpen(true)}
         />
 
         <section className="ag-inspector-pane" aria-label="商家跟进状态工作区">
@@ -1645,7 +1768,7 @@ export function V2WorkspacePage({
                         )}
                       </div>
                     </div>
-                    {(selected.stage === "暂缓" || selected.stage === "无效") && (
+                    {selected.stage === "暂缓" && (
                       <span className="ag-stage-trigger is-paused">已暂缓</span>
                     )}
                     <div className="ag-inline-stage-bar" role="group" aria-label="一键流转转化阶段">
@@ -1687,7 +1810,7 @@ export function V2WorkspacePage({
                         ))}
                       </select>
                     </div>
-                    {selected.stage === "暂缓" || selected.stage === "无效" ? (
+                    {selected.stage === "暂缓" ? (
                       <button
                         type="button"
                         className="ag-btn reactivate"
@@ -1702,7 +1825,7 @@ export function V2WorkspacePage({
                         type="button"
                         className="ag-btn ghost"
                         onClick={() => void changeStage(selected, "暂缓")}
-                        title="暂缓跟进（默认静默，仅手动恢复或出新 EU-FH 单唤醒）"
+                        title="暂缓跟进（默认静默，客户主动发头程询价、出新 EU-FH 单或手动恢复时自动唤醒）"
                       >
                         <PauseCircle size={13} />
                         暂缓
@@ -1894,6 +2017,22 @@ export function V2WorkspacePage({
           })()}
         </section>
       </div>
+
+      {campaignDialogOpen && account && (
+        <CampaignWaveDialog
+          open={campaignDialogOpen}
+          accountId={account}
+          summary={data?.campaign_summary}
+          onClose={() => setCampaignDialogOpen(false)}
+          onLaunched={(res) => {
+            setCampaignDialogOpen(false);
+            setStatusFilter("todo");
+            setStageFilter("all");
+            setReload((v) => v + 1);
+            notify(`已发起「${res.title}」，${res.target_count} 家未转化商家已推入待跟进`);
+          }}
+        />
+      )}
     </section>
   );
 }

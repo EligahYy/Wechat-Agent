@@ -24,7 +24,7 @@ from ..source.contracts import ContactKey
 from ..storage.db import open_existing_db
 from .company_links import resolve_company_cluster_ids, resolve_primary_contact_id
 from .context_loader import format_transcript, load_merchant_context
-from .follow_up_rules import clear_open_icebreak_todos, clear_open_verify_intent_todos, clear_presales_ai_todos
+from .follow_up_rules import ACTIVE_STAGES, STAGES, Stage, VALID_STAGES, clear_open_icebreak_todos, clear_open_verify_intent_todos, clear_presales_ai_todos, normalize_stage
 from ..contacts.conversations import resolve_contact_conversations
 from .shipment_scanner import (
     backfill_merchant_shipments,
@@ -36,10 +36,7 @@ from .shipment_scanner import (
 
 logger = logging.getLogger(__name__)
 
-Stage = Literal["待破冰", "需求沟通", "询价中", "方案对接", "备货中", "暂缓", "无效"]
-STAGES: tuple[str, ...] = ("待破冰", "需求沟通", "询价中", "方案对接", "备货中", "暂缓", "无效")
-ACTIVE_STAGES: set[str] = {"待破冰", "需求沟通", "询价中", "方案对接", "备货中"}
-VALID_STAGES: set[str] = set(STAGES)
+# Canonical 5 stages imported from follow_up_rules
 VALID_ROLES: set[str] = {"merchant", "provider", "platform", "unknown"}
 DEMAND_CATEGORIES: tuple[str, ...] = ("发货批次", "备货意向")
 VALID_DEMAND_CATEGORIES: set[str] = set(DEMAND_CATEGORIES)
@@ -66,9 +63,9 @@ SUMMARIZE_PROMPT = """你是平台“欧区半托管头程备货”产品助手�
 1. has_business_update（布尔值，最先判断）：
    - 若【近期微信沟通】中包含上述白名单相关的有效进展、新批次/新意向、或报价已更新，返回 true；
    - 若全是发货后履约杂项或无关寒暄，必须返回 false。
-2. stage 必须从以下 7 个值中选最符合当前进展的一个：
-   - 待破冰 / 需求沟通 / 询价中 / 方案对接 / 备货中 / 暂缓 / 无效
-   - 若已有 `EU-FH` 平台发货单号且仍在活跃合作，优先标为“备货中”；若对方明确不做欧区或纯广告推销，标为“无效”或“暂缓”。
+2. stage 必须从以下 5 个值中选最符合当前进展的一个：
+   - 新建联 / 需求沟通 / 报价促单 / 已下单 / 暂缓
+   - 刚建联尚未聊具体货品标为“新建联”；已沟通品类/目的国但未报价标为“需求沟通”；已报价或正在谈渠道时效/补贴走货方案标为“报价促单”；已有 `EU-FH` 平台发货单号标为“已下单”；明确不做欧区或纯广告推销标为“暂缓”。
 3. suggested_role：辅助判断对方真实身份（merchant=有发货需求的跨境商家；provider=同行货代/报关行/海外仓服务商；platform=平台方/官方运营；unknown=生活好友/无关人员）。
 4. role_reason：若 suggested_role 不是 merchant，用 15 字以内说明判断依据（否则留空）。
 5. goods_summary：一句话概括货品/品类/货量（不确定则留空）。
@@ -84,10 +81,10 @@ SUMMARIZE_PROMPT = """你是平台“欧区半托管头程备货”产品助手�
     - summary（15~60 字精简备货事实：目的国+货量+渠道，严禁写清关/查验/付款细节）
     - evidence_msg_ids（1~2 条原文消息 ID）
 11. suggested_todos（数组，0~1 条，最多只允许输出当前最关键的 1 条）：**宁缺毋滥**！仅针对当前**仍未回复闭环**且**必须平台介入**的事项生成待办：
-    - 若当前 stage 判定为“备货中”、“暂缓”或“无效”，suggested_todos 必须返回空数组 `[]`！
+    - 若当前 stage 判定为“已下单”或“暂缓”，suggested_todos 必须返回空数组 `[]`！
     - `(私聊)` 中商家询问欧区头程价格/时效/渠道/拉群且 `我方` 尚未回复；
     - `(群:...)` 中商家询问**平台政策/补贴减免（如平台下单减附加费）/系统下单问题**尚未获解答，或商家嫌平台贵/慢有**走外部货代流失风险**需平台协调，或商家 `@我方` 未回；
-    - `(群:...)` 由平台同事/买手刚拉群介绍新商家（stage 仍为 `待破冰`），且 `我方` 与 `服务商` 尚未开口破冰了解货品与目的国需求时，可生成 1 条新客破冰待办。
+    - `(群:...)` 由平台同事/买手刚拉群介绍新商家（stage 仍为 `新建联`），且 `我方` 与 `服务商` 尚未开口破冰了解货品与目的国需求时，可生成 1 条新客破冰待办。
     - 凡已被 `服务商` / `平台同事` / `我方` 回复解答的问题、或【已有待执行待办】中已有的事项，严禁输出！（无待办时返回空数组 `[]`）
     - 每条包含：title（8~50 字明确动作）、due_date（YYYY-MM-DD 或 ""）、evidence_msg_id（触发该待办的原文消息 ID）。
 
@@ -135,7 +132,7 @@ class TodoDraft(BaseModel):
 
 class CardUpdate(BaseModel):
     has_business_update: bool = True
-    stage: str = "待破冰"
+    stage: str = "新建联"
     suggested_role: str = "merchant"
     role_reason: str = ""
     goods_summary: str = ""
@@ -152,7 +149,7 @@ class CardUpdate(BaseModel):
         return _coerce_null_fields(
             data,
             ("evidence_msg_ids", "demand_entries", "suggested_todos"),
-            {"stage": "待破冰", "suggested_role": "merchant"},
+            {"stage": "新建联", "suggested_role": "merchant"},
         )
 
 
@@ -312,7 +309,7 @@ def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey, *, force: bool =
         empty = _normalize_card_dict(dict(existing)) if existing else {
             "account_id": key.account_id,
             "contact_id": key.contact_id,
-            "stage": "待破冰",
+            "stage": "新建联",
             "stage_locked": 0,
             "suggested_role": "merchant",
             "role_reason": "",
@@ -330,7 +327,7 @@ def _prepare_refresh(conn: sqlite3.Connection, key: ContactKey, *, force: bool =
         return empty, None
 
     old_view = {
-        "stage": existing["stage"] if existing else "待破冰",
+        "stage": normalize_stage(existing["stage"]) if existing else "新建联",
         "goods_summary": existing["goods_summary"] if existing else "",
         "route_quote": existing["route_quote"] if existing else "",
         "blocker": existing["blocker"] if existing else "",
@@ -421,7 +418,7 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         role_reason = parsed.role_reason.strip() if suggested_role != "merchant" else ""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-    prev_stage = existing["stage"] if existing else "待破冰"
+    prev_stage = normalize_stage(existing["stage"]) if existing else "新建联"
     was_locked = bool(existing["stage_locked"]) if existing else False
     prev_watermark = existing["last_analyzed_msg_id"] if existing else None
     watermark_advanced = bool(prev_watermark and ctx.last_message_id and ctx.last_message_id != prev_watermark)
@@ -439,8 +436,8 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         ).fetchone()
     )
 
-    # 暂缓默认静默（含兼容历史「无效」）：不自动唤醒、不生成新建议待办（新 EU-FH 单已由前置扫描唤醒为「备货中」）
-    if prev_stage in {"暂缓", "无效"}:
+    # 暂缓默认静默（含兼容历史「无效」）：不自动唤醒、不生成新建议待办（新 EU-FH 单已由前置扫描唤醒为「已下单」）
+    if prev_stage == "暂缓":
         for cid in cluster_ids:
             clear_presales_ai_todos(conn, key.account_id, cid)
         conn.execute(
@@ -463,28 +460,29 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         return dict(row)
 
     # 计算阶段水线锁定
+    norm_parsed_stage = normalize_stage(parsed.stage, default=old_view["stage"])
     if was_locked:
-        if watermark_advanced and parsed.has_business_update and parsed.stage in ACTIVE_STAGES:
-            final_stage = "备货中" if has_eu_fh_order else parsed.stage
+        if watermark_advanced and parsed.has_business_update and norm_parsed_stage in ACTIVE_STAGES:
+            final_stage = "已下单" if has_eu_fh_order else norm_parsed_stage
             final_stage_locked = False
         else:
             final_stage = prev_stage
             final_stage_locked = True
     else:
-        candidate = parsed.stage if parsed.stage in VALID_STAGES else old_view["stage"]
-        final_stage = "备货中" if (has_eu_fh_order and candidate in ACTIVE_STAGES) else candidate
+        candidate = norm_parsed_stage if norm_parsed_stage in VALID_STAGES else old_view["stage"]
+        final_stage = "已下单" if (has_eu_fh_order and candidate in ACTIVE_STAGES) else candidate
         final_stage_locked = False
 
     if not parsed.has_business_update:
-        if final_stage in {"备货中", "暂缓", "无效"}:
+        if final_stage in {"已下单", "暂缓"}:
             for cid in cluster_ids:
-                clear_presales_ai_todos(conn, key.account_id, cid)
+                clear_presales_ai_todos(conn, key.account_id, cid, preserve_verify_intent=(final_stage == "已下单"))
         else:
             _sweep_active_llm_todos(conn, key.account_id, cluster_ids)
-            if final_stage != "待破冰":
+            if final_stage != "新建联":
                 for cid in cluster_ids:
                     clear_open_icebreak_todos(conn, key.account_id, cid)
-            if final_stage not in {"询价中", "方案对接"}:
+            if final_stage not in {"报价促单", "已下单"}:
                 for cid in cluster_ids:
                     clear_open_verify_intent_todos(conn, key.account_id, cid)
         if existing:
@@ -507,7 +505,7 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
                     goods_summary, route_quote, blocker, summary,
                     evidence_msg_ids, suggested_role, role_reason,
                     last_analyzed_msg_id, last_analyzed_at, analysis_version, updated_at
-                ) VALUES (?, ?, '待破冰', 0, '', '', '', '近期无头程相关有效沟通', '[]', ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, '新建联', 0, '', '', '', '近期无头程相关有效沟通', '[]', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     key.account_id,
@@ -714,16 +712,16 @@ def _persist_refresh(conn: sqlite3.Connection, key: ContactKey, prepared, raw: d
         ).fetchall()
     }
     _sweep_active_llm_todos(conn, key.account_id, cluster_ids)
-    if final_stage != "待破冰":
+    if final_stage != "新建联":
         for cid in cluster_ids:
             clear_open_icebreak_todos(conn, key.account_id, cid)
-    if final_stage not in {"询价中", "方案对接"}:
+    if final_stage not in {"报价促单", "已下单"}:
         for cid in cluster_ids:
             clear_open_verify_intent_todos(conn, key.account_id, cid)
 
-    if final_stage in {"备货中", "暂缓", "无效"}:
+    if final_stage in {"已下单", "暂缓"}:
         for cid in cluster_ids:
-            clear_presales_ai_todos(conn, key.account_id, cid)
+            clear_presales_ai_todos(conn, key.account_id, cid, preserve_verify_intent=(final_stage == "已下单"))
     else:
         for todo in parsed.suggested_todos[:1]:
             todo_title = todo.title.strip()

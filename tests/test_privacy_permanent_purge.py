@@ -360,7 +360,7 @@ def test_purge_physically_wipes_private_chats_fts_company_links_and_anonymizes_g
             (ACCOUNT,),
         )
         conn.execute(
-            "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, manual_note, updated_at) VALUES (?, 'wxid_private_friend', '询价中', '摘要', '重要备注', '2026-12-10T10:00:00Z')",
+            "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, manual_note, updated_at) VALUES (?, 'wxid_private_friend', '报价促单', '摘要', '重要备注', '2026-12-10T10:00:00Z')",
             (ACCOUNT,),
         )
         from wechat_agent.v2.company_links import link_company_member

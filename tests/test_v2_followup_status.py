@@ -47,7 +47,7 @@ def _seed_workspace(conn):
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id,contact_id,stage,evidence_msg_ids,next_follow_up_at) "
-        "VALUES ('acc1','wxid_m1','询价中','[\"m101\"]','2026-12-09')"
+        "VALUES ('acc1','wxid_m1','报价促单','[\"m101\"]','2026-12-09')"
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id,contact_id,stage,next_follow_up_at) "
@@ -85,10 +85,10 @@ def test_compute_follow_up_status_four_buckets():
     assert compute_follow_up_status(stage="需求沟通", priority=p_await, next_follow_up_at=None, today=today) == "todo"
 
     p_ord, _, _ = compute_follow_up_priority(
-        stage="备货中", awaiting_reply=False, silent_hours=72.0,
+        stage="已下单", awaiting_reply=False, silent_hours=72.0,
         has_messages=True, next_follow_up_at=None, shipment_batch_count=2, last_order_date="2026-12-01", today=today,
     )
-    assert compute_follow_up_status(stage="备货中", priority=p_ord, next_follow_up_at=None, today=today) == "ordered"
+    assert compute_follow_up_status(stage="已下单", priority=p_ord, next_follow_up_at=None, today=today) == "ordered"
 
     p_sched, _, _ = compute_follow_up_priority(
         stage="需求沟通", awaiting_reply=False, silent_hours=10.0,
@@ -97,10 +97,10 @@ def test_compute_follow_up_status_four_buckets():
     assert compute_follow_up_status(stage="需求沟通", priority=p_sched, next_follow_up_at="2026-12-12", today=today) == "scheduled"
 
     p_normal, _, _ = compute_follow_up_priority(
-        stage="待破冰", awaiting_reply=False, silent_hours=12.0,
+        stage="新建联", awaiting_reply=False, silent_hours=12.0,
         has_messages=True, next_follow_up_at=None, today=today,
     )
-    assert compute_follow_up_status(stage="待破冰", priority=p_normal, next_follow_up_at=None, today=today) == "normal"
+    assert compute_follow_up_status(stage="新建联", priority=p_normal, next_follow_up_at=None, today=today) == "normal"
 
     p_arch, _, _ = compute_follow_up_priority(
         stage="暂缓", awaiting_reply=True, silent_hours=2.0,
@@ -137,12 +137,12 @@ def test_workspace_api_returns_status_counts_and_full_single_cards(tmp_path):
 
         patch_res = client.patch(
             "/api/v2/merchants/wxid_m1",
-            json={"account_id": "acc1", "stage": "方案对接", "next_follow_up_at": "2099-01-01"},
+            json={"account_id": "acc1", "stage": "报价促单", "next_follow_up_at": "2099-01-01"},
         )
         assert patch_res.status_code == 200
         patched = patch_res.json()
         assert patched["display_name"] == "欧洲灯具张总"
-        assert patched["stage"] == "方案对接"
+        assert patched["stage"] == "报价促单"
         assert "follow_up_status" in patched
         assert "follow_up_badge" in patched
         assert len(patched["evidence_snippets"]) == 1

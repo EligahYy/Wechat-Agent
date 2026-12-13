@@ -5,6 +5,7 @@ import { App } from "../../app/App";
 import { Dialog } from "../../components/Dialog";
 import { MessageTimeline } from "../messages/MessageTimeline";
 import { SettingsPage } from "../settings/SettingsPage";
+import { DemandTimelinePane } from "./DemandTimelinePane";
 import { evaluateAutoPipelineTransition, filterMerchants } from "./workspaceState";
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -24,7 +25,7 @@ function makeCard(overrides: Partial<V2MerchantCard> = {}): V2MerchantCard {
     role_reason: "",
     display_name: "深圳储能科技",
     copy_name: "深圳储能科技",
-    stage: "备货中",
+    stage: "已下单",
     stage_locked: false,
     goods_summary: "储能逆变器",
     route_quote: "海运 12/kg",
@@ -284,7 +285,30 @@ describe("Local Edition final features", () => {
       return jsonResp({});
     });
 
-    render(<SettingsPage settings={mockSettings} saving={false} onSave={async () => {}} />);
+    let manualSyncClicked = 0;
+    const { container } = render(
+      <SettingsPage
+        settings={mockSettings}
+        saving={false}
+        onSave={async () => {}}
+        onManualSync={() => {
+          manualSyncClicked += 1;
+        }}
+      />,
+    );
+
+    // Source card footer must split main operational buttons (left) and lightweight help link (right) in one row
+    const actionsBar = container.querySelector(".ag-settings-actions");
+    expect(actionsBar).not.toBeNull();
+    const mainGroup = actionsBar!.querySelector(".ag-settings-actions-main");
+    await waitFor(() => {
+      expect(mainGroup?.textContent).toContain("检测连接");
+    });
+    expect(mainGroup?.textContent).toContain("立即同步");
+    const helpBtn = screen.getByRole("button", { name: /连接说明/ });
+    expect(helpBtn.classList.contains("ag-settings-help-link")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /立即同步/ }));
+    expect(manualSyncClicked).toBe(1);
 
     // Select 15 minutes interval
     const select = await screen.findByLabelText("自动同步频率");
@@ -293,9 +317,11 @@ describe("Local Edition final features", () => {
       expect(calls.some((c) => c.url.includes("/api/v2/pipeline/auto-config") && (c.body as { interval_minutes?: number })?.interval_minutes === 15)).toBe(true);
     });
 
-    // Expand purged blocklist and click unblock
-    const toggleBtn = await screen.findByRole("button", { name: /已永久隔离名单/ });
-    fireEvent.click(toggleBtn);
+    // Verify 永久隔离名单 is rendered as its own standalone settings card (separate from 外观与历史数据)
+    const appearanceHead = screen.getByText("外观与历史数据");
+    const purgedHead = await screen.findByText("永久隔离名单");
+    expect(purgedHead.closest(".ag-settings-card")).not.toBeNull();
+    expect(purgedHead.closest(".ag-settings-card")).not.toBe(appearanceHead.closest(".ag-settings-card"));
     expect(await screen.findByText("wxid_fr***d_99")).toBeTruthy();
 
     const unblockBtn = screen.getByRole("button", { name: "解除隔离" });
@@ -328,7 +354,7 @@ describe("Local Edition final features", () => {
       }
       if (url.includes("/api/v2/merchants")) {
         return jsonResp({
-          funnel_counts: { 待破冰: 0, 需求沟通: 0, 询价中: 0, 方案对接: 0, 备货中: 0, 暂缓: 0, 无效: 0 },
+          funnel_counts: { 新建联: 0, 需求沟通: 0, 报价促单: 0, 已下单: 0, 暂缓: 0 },
           status_counts: { todo: 0, scheduled: 0, unconverted: 0, ordered: 0, active: 0, archived: 0 },
           due_count: 0,
           total: 0,
@@ -661,6 +687,94 @@ describe("Local Edition final features", () => {
       const recovered = screen.getAllByAltText("微信图片预览");
       expect(recovered.length).toBe(1);
       expect(recovered[0].getAttribute("src")).toContain("retry=1");
+    });
+  });
+
+  it("splits crowded DemandTimelinePane row buttons into primary 补录单号 + 更多操作 menu + drawer mode tabs", async () => {
+    const resolvedPayloads: unknown[] = [];
+    const deletedIds: string[] = [];
+    const jumpedIds: string[] = [];
+
+    const { container } = render(
+      <DemandTimelinePane
+        selected={makeCard()}
+        entries={[
+          {
+            entry_id: "dem-1",
+            contact_id: "wxid_merchant_1",
+            event_date: "2026-12-11",
+            category: "备货意向",
+            channel: "卡航",
+            order_status: "unverified_intent",
+            summary: "英国卡航29件/0.98CBM/571KGS，待确认舱位",
+            source: "ai",
+            evidence_msg_ids: ["m-101"],
+            evidence_snippets: [
+              {
+                message_id: "m-101",
+                sent_at: "2026-12-11T02:00:00Z",
+                sender_label: "深圳储能科技",
+                text: "29件英国卡航",
+              },
+            ],
+            created_at: "2026-12-11T02:00:00Z",
+          },
+        ]}
+        busy={false}
+        manualNote=""
+        savingNotes={false}
+        onChangeManualNote={() => {}}
+        onSaveNotes={() => {}}
+        onCreateEntry={async () => true}
+        onResolveEntry={async (entryId, payload) => {
+          resolvedPayloads.push({ entryId, ...payload });
+          return true;
+        }}
+        onCleanupLegacy={async () => {}}
+        onDeleteEntry={async (id) => {
+          deletedIds.push(id);
+        }}
+        onCopyOrderNo={() => {}}
+        onJumpToMessage={(snip) => jumpedIds.push(snip.message_id)}
+      />,
+    );
+
+    const rowActions = container.querySelector(".ag-demand-row .ag-demand-row-actions")!;
+    // Resting row must NOT render 走了外部 or 取消 inline on the row, nor put AI tag inside rowActions
+    expect(rowActions.textContent).toContain("补录单号");
+    expect(rowActions.textContent).toContain("看原文");
+    expect(rowActions.textContent).not.toContain("走了外部");
+    expect(rowActions.textContent).not.toContain("取消");
+    expect(rowActions.textContent).not.toContain("AI");
+
+    // Open 更多操作 menu -> reveals 走了外部渠道, 取消备货意向, 删除该条记录
+    const moreBtn = screen.getByRole("button", { name: /更多操作/ });
+    fireEvent.click(moreBtn);
+    const externalMenuItem = await screen.findByRole("menuitem", { name: /走了外部/ });
+    expect(screen.getByRole("menuitem", { name: /取消备货/ })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /删除/ })).toBeTruthy();
+
+    // Selecting 走了外部 opens the inline resolve drawer pre-selected on external mode
+    fireEvent.click(externalMenuItem);
+    const noteInput = screen.getByPlaceholderText(/记录流失原因/);
+    fireEvent.change(noteInput, { target: { value: "同行海运报价更低" } });
+
+    // Also verify user can switch mode tabs right inside the resolve drawer and back
+    const convertTab = screen.getByRole("tab", { name: "补录单号" });
+    fireEvent.click(convertTab);
+    expect(screen.getByPlaceholderText(/输入平台发货单号/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "走了外部" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "确认核销" }));
+    await waitFor(() => {
+      expect(resolvedPayloads).toEqual([
+        {
+          entryId: "dem-1",
+          action: "external",
+          order_no: "",
+          resolution_note: "同行海运报价更低",
+        },
+      ]);
     });
   });
 });

@@ -1,4 +1,4 @@
-"""Pure 5-bucket follow-up priority and status rules aligned with the direct-open todo lifecycle and independent ordered pool."""
+"""Pure 5-stage follow-up priority, action-inbox visibility, and status rules."""
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -7,19 +7,76 @@ from typing import Literal
 
 from ..time_utils import beijing_today
 
+Stage = Literal["新建联", "需求沟通", "报价促单", "已下单", "暂缓"]
+STAGES: tuple[str, ...] = ("新建联", "需求沟通", "报价促单", "已下单", "暂缓")
+UNCONVERTED_STAGES: tuple[str, ...] = ("新建联", "需求沟通", "报价促单")
+ACTIVE_STAGES: set[str] = {"新建联", "需求沟通", "报价促单", "已下单"}
+VALID_STAGES: set[str] = set(STAGES)
+
+_LEGACY_STAGE_ALIASES: dict[str, str] = {
+    "新建联": "新建联",
+    "待破冰": "新建联",
+    "需求沟通": "需求沟通",
+    "聊需求": "需求沟通",
+    "报价促单": "报价促单",
+    "询价中": "报价促单",
+    "已报价": "报价促单",
+    "方案对接": "报价促单",
+    "待下单": "报价促单",
+    "已下单": "已下单",
+    "备货中": "已下单",
+    "暂缓": "暂缓",
+    "已暂缓": "暂缓",
+    "无效": "暂缓",
+}
+
 FollowUpStatus = Literal["todo", "scheduled", "normal", "ordered", "archived"]
-UNCONVERTED_STAGES: tuple[str, ...] = ("待破冰", "需求沟通", "询价中", "方案对接")
 
 
-def clear_presales_ai_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> int:
-    """Remove uncompleted AI/patrol presales todos while preserving manual todos and done/dismissed history."""
+def normalize_stage(raw: str | None, *, default: str = "新建联") -> str:
+    """Map any canonical or legacy 7-stage / UI alias string into the 5 canonical stages."""
+    fallback = _LEGACY_STAGE_ALIASES.get((default or "").strip(), "新建联")
+    if not raw:
+        return fallback
+    cleaned = raw.strip()
+    return _LEGACY_STAGE_ALIASES.get(cleaned, fallback)
+
+
+def clear_presales_ai_todos(
+    conn: sqlite3.Connection,
+    account_id: str,
+    contact_id: str,
+    *,
+    preserve_verify_intent: bool = False,
+) -> int:
+    """Remove uncompleted AI/patrol/campaign presales todos while preserving manual todos and done/dismissed history."""
+    extra_clause = (
+        " AND COALESCE(dedupe_key, '') NOT LIKE 'verify_intent:%'"
+        if preserve_verify_intent
+        else ""
+    )
+    cur = conn.execute(
+        f"""
+        DELETE FROM merchant_todos
+        WHERE account_id = ?
+          AND contact_id = ?
+          AND status IN ('open', 'suggested')
+          AND source = 'ai'{extra_clause}
+        """,
+        (account_id, contact_id),
+    )
+    return int(cur.rowcount or 0)
+
+
+def clear_open_campaign_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> int:
+    """Remove uncompleted campaign:* price-card todos on a merchant."""
     cur = conn.execute(
         """
         DELETE FROM merchant_todos
         WHERE account_id = ?
           AND contact_id = ?
           AND status IN ('open', 'suggested')
-          AND source = 'ai'
+          AND COALESCE(dedupe_key, '') LIKE 'campaign:%'
         """,
         (account_id, contact_id),
     )
@@ -27,7 +84,7 @@ def clear_presales_ai_todos(conn: sqlite3.Connection, account_id: str, contact_i
 
 
 def clear_open_icebreak_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> int:
-    """Remove uncompleted AI icebreak:* todos once a merchant leaves '待破冰'."""
+    """Remove uncompleted AI icebreak:* / icebreak_followup:* todos once a merchant leaves '新建联'."""
     cur = conn.execute(
         """
         DELETE FROM merchant_todos
@@ -35,7 +92,10 @@ def clear_open_icebreak_todos(conn: sqlite3.Connection, account_id: str, contact
           AND contact_id = ?
           AND status IN ('open', 'suggested')
           AND source = 'ai'
-          AND COALESCE(dedupe_key, '') LIKE 'icebreak:%'
+          AND (
+              COALESCE(dedupe_key, '') LIKE 'icebreak:%'
+              OR COALESCE(dedupe_key, '') LIKE 'icebreak_followup:%'
+          )
         """,
         (account_id, contact_id),
     )
@@ -43,7 +103,7 @@ def clear_open_icebreak_todos(conn: sqlite3.Connection, account_id: str, contact
 
 
 def clear_open_verify_intent_todos(conn: sqlite3.Connection, account_id: str, contact_id: str) -> int:
-    """Remove uncompleted AI verify_intent:* todos when a merchant is outside ('询价中', '方案对接')."""
+    """Remove uncompleted AI verify_intent:* and quote_followup:* todos when a merchant is outside ('报价促单', '已下单')."""
     cur = conn.execute(
         """
         DELETE FROM merchant_todos
@@ -51,7 +111,10 @@ def clear_open_verify_intent_todos(conn: sqlite3.Connection, account_id: str, co
           AND contact_id = ?
           AND status IN ('open', 'suggested')
           AND source = 'ai'
-          AND COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
+          AND (
+              COALESCE(dedupe_key, '') LIKE 'verify_intent:%'
+              OR COALESCE(dedupe_key, '') LIKE 'quote_followup:%'
+          )
         """,
         (account_id, contact_id),
     )
@@ -105,6 +168,28 @@ def effective_awaiting_reply(
     return True
 
 
+def is_ordered_actionable(
+    *,
+    stage: str,
+    next_follow_up_at: str | None,
+    has_immediate_todo: bool,
+    has_due_48h_intent: bool = False,
+    today: date | None = None,
+) -> bool:
+    """Return True iff an '已下单' merchant needs immediate operator attention in the unified 待跟进 inbox today.
+    Future scheduled callbacks (due_date > today) stay quietly in the '已下单' pool until due.
+    """
+    if normalize_stage(stage) != "已下单":
+        return False
+    today_date = today or beijing_today()
+    due_date = parse_iso_date(next_follow_up_at)
+    if due_date is not None and due_date <= today_date:
+        return True
+    if has_immediate_todo or has_due_48h_intent:
+        return True
+    return False
+
+
 def compute_follow_up_priority(
     *,
     stage: str,
@@ -126,18 +211,19 @@ def compute_follow_up_priority(
 ) -> tuple[int, str, float]:
     """返回 (优先级0~5越小越前, 展示标签, 同级排序键越小越前)。"""
     _ = suggested_todo_count
+    norm_stage = normalize_stage(stage)
     h = silent_hours if silent_hours is not None else 999999.0
     today_date = today or beijing_today()
     due_date = parse_iso_date(next_follow_up_at)
 
-    # 1. 暂缓（含兼容历史「无效」）：默认静默归档，仅手动恢复或出新 EU-FH 单唤醒
-    if stage in {"暂缓", "无效"}:
+    # 1. 暂缓：默认静默归档，仅手动恢复、主动发头程询价或出新 EU-FH 单唤醒
+    if norm_stage == "暂缓":
         return (5, "已暂缓", h)
 
-    # 2. 已下单（数据库枚举「备货中」）：独立低频复购池，不混入售前待跟进队列
-    if stage == "备货中":
+    # 2. 已下单：平时留在老客复购池；回访到期 / 即时待办 / 48h 新意向待办时带老客复购标识上浮
+    if norm_stage == "已下单":
         if (due_date is not None and due_date <= today_date) or has_immediate_todo:
-            return (2, "复购待跟进", -5000.0)
+            return (2, "老客复购", -5000.0)
         if unverified_intent_count > 0:
             return (2, f"新意向 {unverified_intent_count}批未见单", -2000.0 - float(unverified_intent_count))
         if due_date is not None and due_date > today_date:
@@ -164,7 +250,7 @@ def compute_follow_up_priority(
         has_immediate_todo if has_manual_immediate_todo is None else bool(has_manual_immediate_todo)
     )
 
-    # 3. P0（未转化商家待跟进 todo）：逾期 -> 今日 -> 人工尽快待办 -> 72h私聊待回 -> 纯AI尽快待办
+    # 3. P0（未转化商家待跟进 todo）：逾期 -> 今日 -> 人工尽快待办 -> 72h私聊待回 -> AI尽快待办
     if due_date is not None and due_date <= today_date:
         overdue_days = (today_date - due_date).days
         if overdue_days > 0:
@@ -192,7 +278,7 @@ def compute_follow_up_priority(
 
     if has_messages:
         return (4, f"沉睡 {int(h // 24)}天", h)
-    return (4, "待破冰", h)
+    return (4, "新建联", h)
 
 
 def compute_follow_up_status(
@@ -202,10 +288,11 @@ def compute_follow_up_status(
     next_follow_up_at: str | None = None,
     today: date | None = None,
 ) -> FollowUpStatus:
-    """将商家映射为前端五态跟进桶：todo / scheduled / normal / ordered / archived。"""
-    if stage in {"暂缓", "无效"}:
+    """将商家映射为五态资产/跟进桶：todo / scheduled / normal / ordered / archived。"""
+    norm_stage = normalize_stage(stage)
+    if norm_stage == "暂缓":
         return "archived"
-    if stage == "备货中":
+    if norm_stage == "已下单":
         return "ordered"
     if priority == 0:
         return "todo"

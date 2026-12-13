@@ -1,9 +1,16 @@
 import { useState } from "react";
-import { ChevronDown, FileText, RefreshCw } from "lucide-react";
-import type { V2MerchantCard, V2StatusFilter } from "../../api/types";
+import { ChevronDown, FileText, Megaphone, RefreshCw } from "lucide-react";
+import type {
+  V2CampaignSummary,
+  V2MerchantCard,
+  V2Stage,
+  V2StatusFilter,
+} from "../../api/types";
 import { beijingOffsetDate } from "./beijingTime";
 import {
+  UNCONVERTED_STAGES,
   formatCompactScheduleTag,
+  formatStageLabel,
   groupTodoMerchantsBySchedule,
   isSuspectedNonMerchant,
 } from "./workspaceState";
@@ -18,21 +25,31 @@ function dotClass(priority: number): string {
 export function MerchantQueuePane({
   heading,
   statusFilter,
+  stageFilter = "all",
+  stageCounts,
+  campaignSummary,
   items,
   activeId,
   pinnedOutOfFilter,
   busy,
   hasData,
   onSelect,
+  onChangeStageFilter,
+  onOpenCampaignDialog,
 }: {
   heading: string;
   statusFilter: V2StatusFilter;
+  stageFilter?: V2Stage | "all";
+  stageCounts?: { total: number; byStage: Record<V2Stage, number> };
+  campaignSummary?: V2CampaignSummary;
   items: V2MerchantCard[];
   activeId: string | null;
   pinnedOutOfFilter: boolean;
   busy: boolean;
   hasData: boolean;
   onSelect: (contactId: string) => void;
+  onChangeStageFilter?: (next: V2Stage | "all") => void;
+  onOpenCampaignDialog?: () => void;
 }) {
   const todayStr = beijingOffsetDate(0);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -45,7 +62,7 @@ export function MerchantQueuePane({
     const isPinnedOut = isSelected && pinnedOutOfFilter;
     const tag = formatCompactScheduleTag(m, todayStr);
     const previewText =
-      m.stage === "备货中"
+      m.stage === "已下单"
         ? m.next_todo_title ||
           m.next_action ||
           ((m.unverified_intent_count ?? 0) > 0
@@ -82,8 +99,15 @@ export function MerchantQueuePane({
           {isSuspectedNonMerchant(m) && (
             <span className="ag-suspect-dot" title="AI 提示疑似非商家" aria-label="疑似非商家" />
           )}
-          <span className={`ag-time-tag ${tag.tone}`}>
-            {isPinnedOut ? "已处理" : tag.text}
+          <span
+            className={`ag-time-tag ${isPinnedOut ? "muted" : tag.tone}`}
+            title={
+              isPinnedOut
+                ? "该商家已移出当前筛选列表，切换至其他商家或筛选条件后自动收起"
+                : undefined
+            }
+          >
+            {isPinnedOut ? "当前查看" : tag.text}
           </span>
         </div>
         <p className="ag-queue-preview">{previewText}</p>
@@ -91,15 +115,60 @@ export function MerchantQueuePane({
     );
   };
 
+  const pinnedItem =
+    pinnedOutOfFilter && items.length > 0 && items[0].contact_id === activeId
+      ? items[0]
+      : null;
+  const groupableItems = pinnedItem ? items.slice(1) : items;
   const scheduleGroups =
-    statusFilter === "todo" ? groupTodoMerchantsBySchedule(items, todayStr) : null;
+    statusFilter === "todo" ? groupTodoMerchantsBySchedule(groupableItems, todayStr) : null;
 
   return (
     <aside className="ag-queue-pane" aria-label="商家跟进队列">
       <div className="ag-pane-caption">
-        <span>{heading}</span>
-        <em>{items.length}</em>
+        <span className="ag-pane-caption-main">
+          <span>{heading}</span>
+          <em>{groupableItems.length}</em>
+        </span>
+        {statusFilter === "unconverted" && onOpenCampaignDialog && (
+          <button
+            type="button"
+            className={`ag-wave-trigger-btn${campaignSummary?.cycle_due ? " is-due" : ""}`}
+            onClick={onOpenCampaignDialog}
+            title={
+              campaignSummary?.cycle_due
+                ? `距上一轮价卡触达已 ${campaignSummary.days_since_last_wave} 天，建议发起新一轮触达`
+                : "按半月节奏一键向未转化商家发起新价卡或海报跟进"
+            }
+          >
+            {campaignSummary?.cycle_due && <span className="ag-wave-due-dot" aria-hidden="true" />}
+            <Megaphone size={12.5} />
+            <span>发起价卡触达</span>
+          </button>
+        )}
       </div>
+
+      {statusFilter === "unconverted" && onChangeStageFilter && (
+        <div className="ag-unconverted-subbar" aria-label="未转化阶段细分">
+          <button
+            type="button"
+            className={`ag-substage-pill${stageFilter === "all" ? " active" : ""}`}
+            onClick={() => onChangeStageFilter("all")}
+          >
+            全部 <em>{stageCounts?.total ?? items.length}</em>
+          </button>
+          {UNCONVERTED_STAGES.map((st) => (
+            <button
+              key={st}
+              type="button"
+              className={`ag-substage-pill${stageFilter === st ? " active" : ""}`}
+              onClick={() => onChangeStageFilter(st)}
+            >
+              {formatStageLabel(st)} <em>{stageCounts?.byStage[st] ?? 0}</em>
+            </button>
+          ))}
+        </div>
+      )}
 
       {busy && !hasData ? (
         <div className="ag-empty">
@@ -114,12 +183,13 @@ export function MerchantQueuePane({
         </div>
       ) : scheduleGroups ? (
         <div className="ag-queue-list" role="listbox" aria-label="按时间分组的待跟进商家">
+          {pinnedItem && renderCard(pinnedItem)}
           {scheduleGroups.map((group) => {
             const isCollapsed = !!collapsedGroups[group.key];
             return (
               <div
                 key={group.key}
-                className={`ag-schedule-group${isCollapsed ? " is-collapsed" : ""}`}
+                className={`ag-schedule-group${group.key === "campaign" ? " is-campaign" : ""}${isCollapsed ? " is-collapsed" : ""}`}
               >
                 <button
                   type="button"

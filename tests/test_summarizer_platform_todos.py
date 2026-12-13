@@ -32,7 +32,7 @@ def _seed(conn):
 
 def test_prompt_enforces_platform_boundary_single_todo_cap_and_ordered_exclusion():
     assert CURRENT_ANALYSIS_VERSION == 2
-    for required in ("服务商", "平台同事", "严禁生成待办", "海运", "班列", "卡航", "EU-FH", "0~1 条", "备货中"):
+    for required in ("服务商", "平台同事", "严禁生成待办", "海运", "班列", "卡航", "EU-FH", "0~1 条", "已下单"):
         assert required in SUMMARIZE_PROMPT
 
 
@@ -69,7 +69,7 @@ def test_summarizer_caps_direct_open_llm_todo_at_one_and_sweeps_stale_ai_open_to
         seen_user_prompts.append(user_msg)
         return {
             "has_business_update": True,
-            "stage": "询价中",
+            "stage": "报价促单",
             "goods_summary": "英国59件、德国68件",
             "route_quote": "服务商已报德国14.5/kg、英国16/kg",
             "blocker": "待确认平台下单减附加费政策",
@@ -126,7 +126,7 @@ def test_summarizer_caps_direct_open_llm_todo_at_one_and_sweeps_stale_ai_open_to
     async def fake_caller_dismissed(_conn, _acc, _creds, _sys, _user_msg, **_kw):
         return {
             "has_business_update": True,
-            "stage": "询价中",
+            "stage": "报价促单",
             "summary": "测试忽略防复活",
             "evidence_msg_ids": ["m10"],
             "suggested_todos": [{"title": "再次发送报价单给客户", "due_date": "", "evidence_msg_id": "m10"}],
@@ -149,7 +149,7 @@ def test_summarizer_blocks_todos_for_ordered_merchants_while_recording_new_deman
     _seed(conn)
     key = ContactKey(account_id="acc1", contact_id="m1")
 
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm1', '备货中', 0)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm1', '已下单', 0)")
     conn.executemany(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) VALUES (?, 'acc1', 'm1', ?, 'open', ?, ?)",
         [
@@ -162,7 +162,7 @@ def test_summarizer_blocks_todos_for_ordered_merchants_while_recording_new_deman
     async def fake_ordered_caller(_conn, _acc, _creds, _sys, _user, **_kw):
         return {
             "has_business_update": True,
-            "stage": "备货中",
+            "stage": "已下单",
             "goods_summary": "德国二批80箱",
             "summary": "老客沟通第二批德国80箱计划",
             "evidence_msg_ids": ["m12"],
@@ -182,7 +182,7 @@ def test_summarizer_blocks_todos_for_ordered_merchants_while_recording_new_deman
         }
 
     card = asyncio.run(refresh_merchant_card(conn, key, None, force=True, caller=fake_ordered_caller))
-    assert card["stage"] == "备货中"
+    assert card["stage"] == "已下单"
     intents = conn.execute("SELECT summary, order_status FROM merchant_demand_entries WHERE contact_id='m1'").fetchall()
     assert len(intents) == 1 and intents[0]["order_status"] == "unverified_intent"
 
@@ -197,7 +197,7 @@ def test_summarizer_clears_open_icebreak_todo_once_stage_advances_past_icebreak(
     _seed(conn)
     key = ContactKey(account_id="acc1", contact_id="m1")
 
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm1', '待破冰', 0)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm1', '新建联', 0)")
     conn.execute(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) "
         "VALUES ('td_ice_open', 'acc1', 'm1', '新客破冰：了解欧区头程货品与目的国需求', 'open', 'ai', 'icebreak:m1')"
@@ -233,7 +233,7 @@ def test_stage_lock_holds_on_same_watermark_unlocks_on_new_message_wakes_paused_
     async def caller_advance(_conn, _acc, _creds, _sys, _user, **_kw):
         return {
             "has_business_update": True,
-            "stage": "方案对接",
+            "stage": "报价促单",
             "summary": "推进方案",
             "evidence_msg_ids": ["m12"],
             "suggested_todos": [{"title": "确认平台补贴方案", "evidence_msg_id": "m12"}],
@@ -249,7 +249,7 @@ def test_stage_lock_holds_on_same_watermark_unlocks_on_new_message_wakes_paused_
     )
     conn.commit()
     card_new = asyncio.run(refresh_merchant_card(conn, key, None, force=False, caller=caller_advance))
-    assert card_new["stage"] == "方案对接"
+    assert card_new["stage"] == "报价促单"
     assert card_new["stage_locked"] in (0, False)
 
     conn.execute("UPDATE merchant_cards SET stage='暂缓', stage_locked=1, last_analyzed_msg_id='m13', updated_at='2026-12-10T01:00:00Z' WHERE contact_id='m1'")
@@ -270,7 +270,7 @@ def test_stage_lock_holds_on_same_watermark_unlocks_on_new_message_wakes_paused_
     )
     conn.commit()
     card_woken = asyncio.run(refresh_merchant_card(conn, key, None, force=True, caller=caller_advance))
-    assert card_woken["stage"] == "备货中"
+    assert card_woken["stage"] == "已下单"
     assert card_woken["stage_locked"] in (0, False)
     assert conn.execute("SELECT COUNT(*) FROM merchant_todos WHERE contact_id='m1'").fetchone()[0] == 0
     conn.close()

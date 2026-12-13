@@ -43,12 +43,12 @@ def _migrate_to_34(conn):
 
 def test_ordered_stage_always_maps_to_ordered_bucket_with_repurchase_badges():
     today = date(2026, 12, 10)
-    assert "备货中" not in UNCONVERTED_STAGES
-    assert UNCONVERTED_STAGES == ("待破冰", "需求沟通", "询价中", "方案对接")
+    assert "已下单" not in UNCONVERTED_STAGES
+    assert UNCONVERTED_STAGES == ("新建联", "需求沟通", "报价促单")
 
     # 1) Ordered merchant with new unverified intent floats above plain repeat customers
     p_intent, badge_intent, sk_intent = compute_follow_up_priority(
-        stage="备货中",
+        stage="已下单",
         awaiting_reply=True,
         private_awaiting_reply=True,
         silent_hours=2.0,
@@ -58,12 +58,12 @@ def test_ordered_stage_always_maps_to_ordered_bucket_with_repurchase_badges():
         shipment_batch_count=3,
         last_order_date="2026-12-01",
     )
-    assert compute_follow_up_status(stage="备货中", priority=p_intent, today=today) == "ordered"
+    assert compute_follow_up_status(stage="已下单", priority=p_intent, today=today) == "ordered"
     assert badge_intent == "新意向 2批未见单"
 
     # 2) Ordered merchant without unverified intent shows days since last order & batch count
     p_old, badge_old, sk_old = compute_follow_up_priority(
-        stage="备货中",
+        stage="已下单",
         awaiting_reply=False,
         silent_hours=48.0,
         has_messages=True,
@@ -71,13 +71,13 @@ def test_ordered_stage_always_maps_to_ordered_bucket_with_repurchase_badges():
         shipment_batch_count=4,
         last_order_date="2026-11-20",
     )
-    assert compute_follow_up_status(stage="备货中", priority=p_old, today=today) == "ordered"
+    assert compute_follow_up_status(stage="已下单", priority=p_old, today=today) == "ordered"
     assert badge_old == "上次下单 20天前 · 共4单"
     assert (p_intent, sk_intent) < (p_old, sk_old)
 
     # Older repeat customer sorts ahead of recently ordered customer for low-freq check-in
     p_recent, badge_recent, sk_recent = compute_follow_up_priority(
-        stage="备货中",
+        stage="已下单",
         awaiting_reply=False,
         silent_hours=12.0,
         has_messages=True,
@@ -90,7 +90,7 @@ def test_ordered_stage_always_maps_to_ordered_bucket_with_repurchase_badges():
 
     # 3) Ordered merchant with manual open todo stays in 'ordered' pool at top
     p_manual, badge_manual, sk_manual = compute_follow_up_priority(
-        stage="备货中",
+        stage="已下单",
         awaiting_reply=False,
         silent_hours=10.0,
         has_messages=True,
@@ -101,31 +101,31 @@ def test_ordered_stage_always_maps_to_ordered_bucket_with_repurchase_badges():
         shipment_batch_count=1,
         last_order_date="2026-12-08",
     )
-    assert compute_follow_up_status(stage="备货中", priority=p_manual, today=today) == "ordered"
-    assert badge_manual == "复购待跟进"
+    assert compute_follow_up_status(stage="已下单", priority=p_manual, today=today) == "ordered"
+    assert badge_manual == "老客复购"
     assert (p_manual, sk_manual) < (p_intent, sk_intent)
 
 
 def test_ai_only_immediate_todo_ranks_below_manual_and_private_awaiting():
     today = date(2026, 12, 10)
     p_over, _, sk_over = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=12.0, has_messages=True,
+        stage="报价促单", awaiting_reply=False, silent_hours=12.0, has_messages=True,
         next_follow_up_at="2026-12-08", today=today, open_todo_count=1,
     )
     p_today, _, sk_today = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=12.0, has_messages=True,
+        stage="报价促单", awaiting_reply=False, silent_hours=12.0, has_messages=True,
         next_follow_up_at="2026-12-10", today=today, open_todo_count=1,
     )
     p_man, _, sk_man = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=12.0, has_messages=True,
+        stage="报价促单", awaiting_reply=False, silent_hours=12.0, has_messages=True,
         today=today, open_todo_count=1, has_immediate_todo=True, has_manual_immediate_todo=True,
     )
     p_priv, _, sk_priv = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=True, private_awaiting_reply=True, silent_hours=5.0,
+        stage="报价促单", awaiting_reply=True, private_awaiting_reply=True, silent_hours=5.0,
         has_messages=True, today=today,
     )
     p_ai, badge_ai, sk_ai = compute_follow_up_priority(
-        stage="询价中", awaiting_reply=False, silent_hours=5.0, has_messages=True,
+        stage="报价促单", awaiting_reply=False, silent_hours=5.0, has_messages=True,
         today=today, open_todo_count=1, has_immediate_todo=True, has_manual_immediate_todo=False,
     )
     assert p_over == p_today == p_man == p_priv == p_ai == 0
@@ -221,8 +221,8 @@ def test_workspace_api_ordered_unconverted_counts_and_patch_ordered_clears_ai_to
     conn.executemany(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked, summary, analysis_version) VALUES ('acc1', ?, ?, 0, 's', 2)",
         [
-            ("m_unc", "询价中"),
-            ("m_ord", "备货中"),
+            ("m_unc", "报价促单"),
+            ("m_ord", "已下单"),
             ("m_pau", "暂缓"),
         ],
     )
@@ -268,8 +268,8 @@ def test_workspace_api_ordered_unconverted_counts_and_patch_ordered_clears_ai_to
         ord_only = client.get("/api/v2/merchants", params={"account_id": "acc1", "stage": "ordered"}).json()
         assert [x["contact_id"] for x in ord_only["items"]] == ["m_ord"]
 
-        # Patching m_unc to '备货中' must clear AI open todos while preserving manual open todos
-        patched = client.patch("/api/v2/merchants/m_unc", json={"account_id": "acc1", "stage": "备货中"}).json()
+        # Patching m_unc to '已下单' must clear AI open todos while preserving manual open todos
+        patched = client.patch("/api/v2/merchants/m_unc", json={"account_id": "acc1", "stage": "已下单"}).json()
         assert patched["follow_up_status"] == "ordered"
         assert patched["ai_open_todo_count"] == 0
         assert patched["manual_open_todo_count"] == 1
@@ -282,7 +282,7 @@ def test_future_scheduled_merchant_with_immediate_ai_todo_exposes_immediate_coun
     migrate(conn)
     conn.execute("INSERT INTO accounts(account_id, display_name) VALUES ('acc1', 'PM')")
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, is_self, role) VALUES ('acc1', 'm1', '排期加AI客', 0, 'merchant')")
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, next_follow_up_at, summary, analysis_version) VALUES ('acc1', 'm1', '询价中', '2099-01-15', 's', 2)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, next_follow_up_at, summary, analysis_version) VALUES ('acc1', 'm1', '报价促单', '2099-01-15', 's', 2)")
     conn.executemany(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, due_date, status, source, dedupe_key) VALUES (?, 'acc1', 'm1', ?, ?, 'open', ?, ?)",
         [
@@ -313,7 +313,7 @@ def test_manual_stage_advance_past_icebreak_clears_open_icebreak_todo(tmp_path):
         [("m1", "破冰客1"), ("m2", "破冰客2")],
     )
     conn.executemany(
-        "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', ?, '待破冰', 's', 2)",
+        "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', ?, '新建联', 's', 2)",
         [("m1",), ("m2",)],
     )
     conn.executemany(
@@ -333,7 +333,7 @@ def test_manual_stage_advance_past_icebreak_clears_open_icebreak_todo(tmp_path):
         assert c1["manual_open_todo_count"] == 1
         assert c1["ai_open_todo_count"] == 0
 
-        c2 = client.post("/api/v2/merchants/m2/follow-up", json={"account_id": "acc1", "stage": "询价中", "note": "已报价"}).json()
+        c2 = client.post("/api/v2/merchants/m2/follow-up", json={"account_id": "acc1", "stage": "报价促单", "note": "已报价"}).json()
         assert c2["card"]["open_todo_count"] == 0
 
 
@@ -353,7 +353,7 @@ def test_editing_ai_todo_promotes_to_manual_and_completing_todo_chains_next_foll
         "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
         "VALUES ('acc1', 'm10', 'm1', 'm1', '2026-12-10T01:00:00Z', 'text', '整柜海运怎么收费？', 'r1', '{}')"
     )
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', 'm1', '询价中', 's', 2)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, summary, analysis_version) VALUES ('acc1', 'm1', '报价促单', 's', 2)")
     conn.execute(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, due_date, status, source, evidence_msg_id, dedupe_key) "
         "VALUES ('td_ai_1', 'acc1', 'm1', '跟进商家整柜询价决策', '2026-08-25', 'open', 'ai', 'm10', 'ai|m10|oldhash')"
@@ -381,7 +381,7 @@ def test_editing_ai_todo_promotes_to_manual_and_completing_todo_chains_next_foll
     async def fake_llm(_conn, _acc, _creds, _sys, _user, **_kw):
         return {
             "has_business_update": True,
-            "stage": "询价中",
+            "stage": "报价促单",
             "summary": "整柜询价",
             "evidence_msg_ids": ["m10"],
             "suggested_todos": [{"title": "跟进商家整柜询价", "due_date": "", "evidence_msg_id": "m10"}],

@@ -8,8 +8,8 @@ describe("FollowUpTimeline manual edit, delete & top-left time+tag layout", () =
   const sampleLog: V2FollowUpLog = {
     id: 42,
     action_type: "check_in",
-    stage_before: "询价中",
-    stage_after: "询价中",
+    stage_before: "报价促单",
+    stage_after: "报价促单",
     note: "初版跟进记录有错字",
     next_follow_up_at: "2026-12-15",
     created_at: "2026-12-10T03:00:00Z",

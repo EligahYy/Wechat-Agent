@@ -56,7 +56,7 @@ def _seed_pipeline_db(conn):
         )
     conn.execute(
         "INSERT INTO merchant_cards(account_id,contact_id,stage,summary,evidence_msg_ids,last_analyzed_msg_id,last_analyzed_at) "
-        "VALUES ('acc1','m_clean','询价中','已有摘要','[\"msg_clean\"]','msg_clean','2026-12-08T11:00:00Z')"
+        "VALUES ('acc1','m_clean','报价促单','已有摘要','[\"msg_clean\"]','msg_clean','2026-12-08T11:00:00Z')"
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id,contact_id,stage,summary,evidence_msg_ids,last_analyzed_msg_id,last_analyzed_at) "
@@ -77,7 +77,7 @@ def test_refresh_merchant_card_short_circuits_when_unchanged_and_penetrates_on_f
         calls += 1
         return {
             "has_business_update": True,
-            "stage": "方案对接",
+            "stage": "报价促单",
             "suggested_role": "merchant",
             "role_reason": "",
             "goods_summary": "灯具 10方",

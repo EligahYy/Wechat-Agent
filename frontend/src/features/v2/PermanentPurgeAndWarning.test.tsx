@@ -62,7 +62,7 @@ describe("Permanent contact purge & WeChat version warning banner", () => {
                 role_locked: true,
                 role_source: "manual",
                 role_reason: "",
-                stage: "询价中",
+                stage: "报价促单",
                 suggested_role: "merchant",
                 suggested_reason: "",
                 is_suspected: false,

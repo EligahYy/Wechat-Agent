@@ -460,7 +460,7 @@ def test_single_merchant_refresh_pulls_latest_wx_cli_messages_and_degrades_when_
     assert seen_in_llm == [True]
     card = resp.json()
     assert "EU-FH2612119901" in card["tracking_numbers"]
-    assert card["stage"] == "备货中"
+    assert card["stage"] == "已下单"
 
     # Offline fallback: if wx-cli raises SourceError, single-merchant refresh still succeeds cleanly
     class OfflineSource:

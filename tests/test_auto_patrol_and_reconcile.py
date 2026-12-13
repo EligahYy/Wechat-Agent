@@ -23,8 +23,8 @@ def _seed_common(conn):
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, role) VALUES ('acc1', 'm2', '英国卖家B', 'merchant')")
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, role) VALUES ('acc1', 'm_inv', '无效广告号', 'merchant')")
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, role) VALUES ('acc1', 'prov1', '服务商小王', 'provider')")
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm1', '询价中', 0)")
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm2', '方案对接', 0)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm1', '报价促单', 0)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm2', '报价促单', 0)")
     conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm_inv', '暂缓', 1)")
     conn.commit()
 
@@ -44,7 +44,7 @@ def test_patrol_creates_verify_todo_after_48h_without_dropping_cross_week_intent
         ) VALUES ('e_12h', 'acc1', 'm1', '2026-12-10', '备货意向', '12h前刚提50箱海运', 'ai', 'dk_12h', '', '海运', 'unverified_intent', '2026-12-10T00:00:00Z')
         """
     )
-    # 2) 50h old intent on m1 ('询价中') -> MUST trigger as direct 'open'
+    # 2) 50h old intent on m1 ('报价促单') -> MUST trigger as direct 'open'
     conn.execute(
         """
         INSERT INTO merchant_demand_entries(
@@ -53,7 +53,7 @@ def test_patrol_creates_verify_todo_after_48h_without_dropping_cross_week_intent
         ) VALUES ('e_50h', 'acc1', 'm1', '2026-12-08', '备货意向', '50h前200箱德国卡航', 'ai', 'dk_50h', '', '卡航', 'unverified_intent', '2026-12-08T10:00:00Z')
         """
     )
-    # 3) 10-day cross-week unresolved intent on m2 ('方案对接') -> MUST ALSO trigger (zero cutoff leak!)
+    # 3) 10-day cross-week unresolved intent on m2 ('报价促单') -> MUST ALSO trigger (zero cutoff leak!)
     conn.execute(
         """
         INSERT INTO merchant_demand_entries(
@@ -96,7 +96,7 @@ def test_patrol_skips_ordered_merchants_and_new_order_clears_presales_ai_todos(t
         [("self1",), ("m2",), ("prov1",)],
     )
 
-    # m2 ('方案对接') currently has AI open patrol todos AND a manual open todo
+    # m2 ('报价促单') currently has AI open patrol todos AND a manual open todo
     conn.executemany(
         "INSERT INTO merchant_todos(todo_id, account_id, contact_id, title, status, source, dedupe_key) VALUES (?, 'acc1', 'm2', ?, 'open', ?, ?)",
         [
@@ -126,13 +126,13 @@ def test_patrol_skips_ordered_merchants_and_new_order_clears_presales_ai_todos(t
 
     backfill_merchant_shipments(conn, "acc1")
     stage = conn.execute("SELECT stage FROM merchant_cards WHERE contact_id='m2'").fetchone()[0]
-    assert stage == "备货中"
+    assert stage == "已下单"
 
     # Both presales AI todos were cleared on order transition, while manual todo was preserved!
     todos_after_order = conn.execute("SELECT todo_id, source, status FROM merchant_todos WHERE contact_id='m2'").fetchall()
     assert [(r["todo_id"], r["source"], r["status"]) for r in todos_after_order] == [("td_man_rep", "manual", "open")]
 
-    # Subsequent patrol must completely skip '备货中' merchant m2
+    # Subsequent patrol must completely skip '已下单' merchant m2
     patrol_res = run_preshipment_patrol(conn, "acc1", now=datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc))
     assert patrol_res["intent_todos_created"] == 0
     assert patrol_res["provider_timeout_todos_created"] == 0
@@ -146,9 +146,9 @@ def test_patrol_merges_multiple_48h_intents_and_respects_dismissed_until_newer_b
     migrate(conn)
     _seed_common(conn)
 
-    # Add an icebreak-stage merchant m_ice ('待破冰') whose aged intent MUST be ignored
+    # Add an icebreak-stage merchant m_ice ('新建联') whose aged intent MUST be ignored
     conn.execute("INSERT INTO contacts(account_id, contact_id, remark, role) VALUES ('acc1', 'm_ice', '刚加新客', 'merchant')")
-    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm_ice', '待破冰', 0)")
+    conn.execute("INSERT INTO merchant_cards(account_id, contact_id, stage, stage_locked) VALUES ('acc1', 'm_ice', '新建联', 0)")
     conn.execute(
         """
         INSERT INTO merchant_demand_entries(
@@ -158,7 +158,7 @@ def test_patrol_merges_multiple_48h_intents_and_respects_dismissed_until_newer_b
         """
     )
 
-    # m1 ('询价中') has 2 aged unverified intents
+    # m1 ('报价促单') has 2 aged unverified intents
     conn.executemany(
         """
         INSERT INTO merchant_demand_entries(
@@ -301,8 +301,8 @@ def test_new_eu_fh_order_auto_converts_single_unverified_intent_and_advances_loc
     conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES ('acc1', 'dm2', 'private', 'B')")
     conn.execute("INSERT INTO members(account_id, conversation_id, contact_id) VALUES ('acc1', 'dm2', 'm2')")
 
-    # m1 has stage manually locked at 询价中, 1 unverified intent + its open verify todo
-    conn.execute("UPDATE merchant_cards SET stage='询价中', stage_locked=1 WHERE account_id='acc1' AND contact_id='m1'")
+    # m1 has stage manually locked at 报价促单, 1 unverified intent + its open verify todo
+    conn.execute("UPDATE merchant_cards SET stage='报价促单', stage_locked=1 WHERE account_id='acc1' AND contact_id='m1'")
     conn.execute(
         """
         INSERT INTO merchant_demand_entries(
@@ -343,13 +343,13 @@ def test_new_eu_fh_order_auto_converts_single_unverified_intent_and_advances_loc
 
     backfill_merchant_shipments(conn, "acc1")
 
-    # m1: single intent converted, open verify todo withdrawn, locked stage advanced to 备货中!
+    # m1: single intent converted, open verify todo withdrawn, locked stage advanced to 已下单!
     m1_intent = conn.execute("SELECT order_status, resolution_note FROM merchant_demand_entries WHERE entry_id='i_m1'").fetchone()
     assert m1_intent["order_status"] == "converted"
     assert "EU-FH2612100001" in m1_intent["resolution_note"]
     assert conn.execute("SELECT COUNT(*) FROM merchant_todos WHERE contact_id='m1'").fetchone()[0] == 0
     m1_card = conn.execute("SELECT stage, stage_locked FROM merchant_cards WHERE contact_id='m1'").fetchone()
-    assert m1_card["stage"] == "备货中"
+    assert m1_card["stage"] == "已下单"
     assert m1_card["stage_locked"] == 0
 
     # m2: 2 intents left untouched as unverified_intent in dossier for low-freq review
@@ -394,7 +394,7 @@ def test_admit_private_contacts_zero_token_icebreak(tmp_path):
     role = conn.execute("SELECT role FROM contacts WHERE contact_id='c_new_friend'").fetchone()[0]
     assert role == "merchant"
     stage = conn.execute("SELECT stage FROM merchant_cards WHERE contact_id='c_new_friend'").fetchone()[0]
-    assert stage == "待破冰"
+    assert stage == "新建联"
     todo = conn.execute("SELECT title, status, dedupe_key FROM merchant_todos WHERE contact_id='c_new_friend'").fetchone()
     assert todo["status"] == "open"
     assert todo["dedupe_key"] == "icebreak:c_new_friend"
@@ -442,7 +442,7 @@ def test_resolving_latest_intent_with_older_dismissed_intent_or_leaving_quote_st
         assert r.status_code == 200
         assert r.json()["card"]["open_todo_count"] == 0
 
-        # 2) Move m2 from '方案对接' back to '需求沟通' -> verify_intent todo must clear
+        # 2) Move m2 from '报价促单' back to '需求沟通' -> verify_intent todo must clear
         r2 = client.patch("/api/v2/merchants/m2", json={"account_id": "acc1", "stage": "需求沟通"})
         assert r2.status_code == 200
         assert r2.json()["open_todo_count"] == 0
@@ -474,7 +474,7 @@ def test_new_eu_fh_order_creates_ordered_card_when_merchant_has_no_card_row_yet(
     backfill_merchant_shipments(conn, "acc1")
     card = conn.execute("SELECT stage, stage_locked FROM merchant_cards WHERE contact_id='m_nocard'").fetchone()
     assert card is not None
-    assert card["stage"] == "备货中"
+    assert card["stage"] == "已下单"
     assert card["stage_locked"] == 0
 
     seed_new_merchant_icebreaks(conn, "acc1", ["m_nocard"])
