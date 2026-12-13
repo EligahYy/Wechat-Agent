@@ -84,8 +84,10 @@ Wechat-Agent/
 环境基线：**macOS**、**Python 3.12+**、**Node.js 24.14.1+**（推荐 `brew install python@3.12 node ffmpeg rust`，详见 [docs/MAC_SETUP.md](docs/MAC_SETUP.md)）。
 
 ```bash
-# 1. 首次一键部署安装（自动建 .venv、装锁定依赖、编译补丁版 wx-cli、构建前端、迁移 Schema 38 数据库）
-bash scripts/deploy-local.sh --account wxid_your_account
+# 1. 首次一键部署安装（自动建 .venv、实时进度装锁定依赖、编译补丁版 wx-cli、自动识别当前登录微信 wxid 并回车绑定、构建前端、迁移 Schema 38 数据库）
+bash scripts/deploy-local.sh
+# 国内网络如遇 PyPI 缓慢可直连清华镜像（全程保留 SHA-256 哈希防篡改校验）：
+# bash scripts/deploy-local.sh --pypi-mirror tuna
 
 # 2. 日常一键联启（自动拉起或复用 wx-cli + 启动 EU Desk + 打开浏览器，Ctrl+C 一键全停）
 bash scripts/start-local.sh

@@ -242,6 +242,7 @@ describe("Local Edition final features", () => {
           ready: true,
           warning_level: "none",
           bound_account_id: "wxid_self_01",
+          bound_account_name: "欧区头程阿泽",
           ffmpeg_available: false,
           last_sync_at: null,
           message: "就绪",
@@ -305,6 +306,7 @@ describe("Local Edition final features", () => {
       expect(mainGroup?.textContent).toContain("检测连接");
     });
     expect(mainGroup?.textContent).toContain("立即同步");
+    expect(await screen.findByText(/欧区头程阿泽/)).toBeTruthy();
     const helpBtn = screen.getByRole("button", { name: /连接说明/ });
     expect(helpBtn.classList.contains("ag-settings-help-link")).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: /立即同步/ }));

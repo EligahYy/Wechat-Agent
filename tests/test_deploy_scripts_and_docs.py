@@ -210,3 +210,206 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
         dtext = v101_doc.read_text(encoding="utf-8")
         assert "v1.0.1" in dtext, f"Missing v1.0.1 in {v101_doc}"
         assert "v1.0.0" not in dtext, f"Stale v1.0.0 in {v101_doc}"
+
+
+def test_detect_logged_in_wechat_account_reads_running_health_and_ephemeral_wx_cli(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    mod = load_deploy_module()
+
+    # Case A: wx-cli is already running on configured base_url
+    class HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/api/v1/health":
+                body = json.dumps(
+                    {
+                        "ready": True,
+                        "worker_id": "w1",
+                        "cli_version": "0.7.4+wechat-agent.2",
+                        "current_account": {"wxid": "wxid_live_01", "name": "欧区头程小助手"},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), HealthHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        detected = mod.detect_logged_in_wechat_account(
+            tmp_path / "missing-wx-cli",
+            base_url=f"http://127.0.0.1:{port}",
+            timeout_seconds=2.0,
+        )
+        assert detected == {
+            "wxid": "wxid_live_01",
+            "name": "欧区头程小助手",
+            "cli_version": "0.7.4+wechat-agent.2",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Case B: base_url is not running yet -> spawn local wx-cli binary on an ephemeral port, read wxid, and clean up child process
+    pid_file = tmp_path / "spawned.pid"
+    fake_wx = tmp_path / "fake-wx-cli"
+    fake_wx.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, signal, sys\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        b = json.dumps({'ready': True, 'cli_version': '0.7.4+wechat-agent.2', 'current_account': {'wxid': 'wxid_spawned_02', 'name': '张三'}}).encode()\n"
+        "        self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+        "    def log_message(self, *a): pass\n"
+        "srv = HTTPServer(('127.0.0.1', port), H)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "srv.serve_forever()\n",
+        encoding="utf-8",
+    )
+    fake_wx.chmod(0o755)
+
+    spawned = mod.detect_logged_in_wechat_account(
+        fake_wx,
+        base_url="http://127.0.0.1:9",
+        timeout_seconds=3.0,
+    )
+    assert spawned == {
+        "wxid": "wxid_spawned_02",
+        "name": "张三",
+        "cli_version": "0.7.4+wechat-agent.2",
+    }
+    assert pid_file.is_file()
+    spawned_pid = int(pid_file.read_text().strip())
+    import os, time
+
+    for _ in range(15):
+        try:
+            os.kill(spawned_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            break
+    with pytest.raises(ProcessLookupError):
+        os.kill(spawned_pid, 0)
+
+    # Case C: WeChat not logged in (wx-cli exits non-zero immediately) -> returns None fast
+    exiting_wx = tmp_path / "exit-wx-cli"
+    exiting_wx.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    exiting_wx.chmod(0o755)
+    t0 = time.monotonic()
+    assert mod.detect_logged_in_wechat_account(exiting_wx, base_url="http://127.0.0.1:9", timeout_seconds=4.0) is None
+    assert time.monotonic() - t0 < 2.0
+
+
+def test_resolve_account_for_deploy_auto_binds_on_enter_and_handles_unbound_existing_config(tmp_path):
+    mod = load_deploy_module()
+    cfg_path = tmp_path / ".local/config/source.json"
+
+    # 1) Interactive Enter ("") binds the auto-detected logged-in WeChat account
+    acct_id, acct_name = mod.resolve_account_for_deploy(
+        cfg_path=cfg_path,
+        account_arg=None,
+        overwrite_account=False,
+        auto_account=False,
+        is_tty=True,
+        detector=lambda: {"wxid": "wxid_auto_88", "name": "李四", "cli_version": "0.7.4+wechat-agent.2"},
+        input_fn=lambda _prompt: "",
+    )
+    assert (acct_id, acct_name) == ("wxid_auto_88", "李四")
+
+    # 2) Interactive "-" explicitly skips binding even when detected
+    skip_id, skip_name = mod.resolve_account_for_deploy(
+        cfg_path=cfg_path,
+        account_arg=None,
+        overwrite_account=False,
+        auto_account=False,
+        is_tty=True,
+        detector=lambda: {"wxid": "wxid_auto_88", "name": "李四", "cli_version": "0.7.4+wechat-agent.2"},
+        input_fn=lambda _prompt: "-",
+    )
+    assert (skip_id, skip_name) == (None, None)
+
+    # 3) Existing source.json that only has base_url (no expected_account_id yet) STILL triggers detection!
+    mod.ensure_source_config(cfg_path, account_id=None, base_url="http://127.0.0.1:9100")
+    rebound_id, rebound_name = mod.resolve_account_for_deploy(
+        cfg_path=cfg_path,
+        account_arg=None,
+        overwrite_account=False,
+        auto_account=True,
+        is_tty=False,
+        detector=lambda: {"wxid": "wxid_rebound_99", "name": "王五", "cli_version": "0.7.4+wechat-agent.2"},
+        input_fn=lambda _prompt: "",
+    )
+    assert (rebound_id, rebound_name) == ("wxid_rebound_99", "王五")
+
+    # 4) Once expected_account_id IS saved, subsequent runs without --overwrite-account preserve it without re-prompting
+    mod.ensure_source_config(cfg_path, account_id="wxid_rebound_99", base_url="http://127.0.0.1:9100")
+    kept_id, _ = mod.resolve_account_for_deploy(
+        cfg_path=cfg_path,
+        account_arg=None,
+        overwrite_account=False,
+        auto_account=False,
+        is_tty=True,
+        detector=lambda: pytest.fail("should not probe wx-cli when account already bound"),
+        input_fn=lambda _prompt: pytest.fail("should not prompt when account already bound"),
+    )
+    assert kept_id == "wxid_rebound_99"
+
+
+def test_initialize_local_database_seeds_bound_account_without_clobbering_existing_data(tmp_path):
+    mod = load_deploy_module()
+    data_dir = tmp_path / "fresh_data"
+
+    # Fresh DB with bound account seeds accounts row immediately
+    db_path, ver = mod.initialize_local_database(
+        data_dir,
+        account_id="wxid_colleague_01",
+        display_name="新同事工作号",
+    )
+    assert ver == 38
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT account_id, display_name FROM accounts WHERE account_id='wxid_colleague_01'"
+        ).fetchone()
+        assert row == ("wxid_colleague_01", "新同事工作号")
+
+    # Re-running on existing DB preserves existing display_name and never deletes data
+    db_path2, _ = mod.initialize_local_database(
+        data_dir,
+        account_id="wxid_colleague_01",
+        display_name="其它名字不覆盖已有昵称",
+    )
+    with sqlite3.connect(db_path2) as conn:
+        row2 = conn.execute(
+            "SELECT account_id, display_name FROM accounts WHERE account_id='wxid_colleague_01'"
+        ).fetchone()
+        assert row2 == ("wxid_colleague_01", "新同事工作号")
+
+
+def test_deploy_and_start_scripts_eliminate_silent_pip_hang_and_auto_bind_wxid():
+    deploy_sh = (REPO_ROOT / "scripts/deploy-local.sh").read_text(encoding="utf-8")
+    # Must NOT pass --quiet to pip install -r requirements-dev.lock (causes frozen terminal look)
+    for line in deploy_sh.splitlines():
+        if "requirements-dev.lock" in line and "pip install" in line:
+            assert "--quiet" not in line and " -q " not in line
+    assert "--require-hashes" in deploy_sh
+    assert "--pypi-mirror" in deploy_sh
+    assert ".eu-desk-deps.sha256" in deploy_sh
+
+    start_sh = (REPO_ROOT / "scripts/start-local.sh").read_text(encoding="utf-8")
+    # start-local.sh must auto-bind detected current_account.wxid when WX_ACCOUNT is initially empty
+    assert "current_account" in start_sh
+    assert "自动识别并绑定" in start_sh

@@ -2503,6 +2503,22 @@ async def get_v2_source_status(
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
         last_sync_at = _resolve_latest_sync_at(conn, account_id)
+        self_row = conn.execute(
+            """SELECT COALESCE(NULLIF(trim(nickname), ''), NULLIF(trim(remark), ''), '')
+               FROM contacts
+               WHERE account_id = ? AND (contact_id = ? OR is_self = 1)
+               ORDER BY CASE WHEN contact_id = ? THEN 0 ELSE 1 END
+               LIMIT 1""",
+            (account_id, account_id, account_id),
+        ).fetchone()
+        acct_row = conn.execute(
+            "SELECT COALESCE(NULLIF(trim(display_name), ''), '') FROM accounts WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        bound_account_name = (
+            (self_row[0] if self_row and self_row[0] else "")
+            or (acct_row[0] if acct_row and acct_row[0] else "")
+        )
 
     wechat_info = detect_macos_wechat_app(DEFAULT_WECHAT_APP_PATH)
     wechat_ver = wechat_info["version"]
@@ -2536,11 +2552,13 @@ async def get_v2_source_status(
             "warning_level": "incompatible",
             "cli_version": "",
             "active_account_id": "",
+            "active_account_name": "",
             "wechat_installed": wechat_info["installed"],
             "wechat_version": wechat_ver,
             "wechat_is_app_store": wechat_info["is_app_store"],
             "ffmpeg_available": detect_local_ffmpeg(),
             "bound_account_id": account_id,
+            "bound_account_name": bound_account_name,
             "last_sync_at": last_sync_at,
             "message": config_error,
         }
@@ -2550,6 +2568,7 @@ async def get_v2_source_status(
     warning_level = "offline"
     cli_version = ""
     active_account_id = ""
+    active_account_name = ""
     message = "本机 wx-cli 未启动或端口未监听"
     try:
         async with _build_probe_http_client() as client:
@@ -2562,10 +2581,14 @@ async def get_v2_source_status(
                     health = WxCliHealth.model_validate(payload)
                     cli_version = health.cli_version
                     active_account_id = health.current_account.wxid
+                    active_account_name = (health.current_account.name or "").strip()
+                    if active_account_id == account_id and active_account_name:
+                        bound_account_name = active_account_name
                     if active_account_id and active_account_id != account_id:
                         ready = False
                         warning_level = "account_mismatch"
-                        message = f"本机当前登录微信号（{active_account_id}）与工作台绑定账号不一致，已暂停同步防串号"
+                        active_label = f"{active_account_name} · {active_account_id}" if active_account_name else active_account_id
+                        message = f"本机当前登录微信号（{active_label}）与工作台绑定账号不一致，已暂停同步防串号"
                     elif not verified_identity_patch(health):
                         ready = False
                         warning_level = "incompatible"
@@ -2620,11 +2643,13 @@ async def get_v2_source_status(
         "warning_level": warning_level,
         "cli_version": cli_version,
         "active_account_id": active_account_id,
+        "active_account_name": active_account_name,
         "wechat_installed": wechat_info["installed"],
         "wechat_version": wechat_ver,
         "wechat_is_app_store": wechat_info["is_app_store"],
         "ffmpeg_available": detect_local_ffmpeg(),
         "bound_account_id": account_id,
+        "bound_account_name": bound_account_name,
         "last_sync_at": last_sync_at,
         "message": message,
     }

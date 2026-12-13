@@ -229,7 +229,13 @@ export function SettingsPage({
         <div className="ag-kv-list">
           <div className="ag-kv-row">
             <span>绑定账号</span>
-            <strong>{accountId || "未绑定"}</strong>
+            <strong>
+              {accountId
+                ? sourceLive?.bound_account_name && sourceLive.bound_account_name !== accountId
+                  ? `${sourceLive.bound_account_name}（${accountId}）`
+                  : accountId
+                : "未绑定"}
+            </strong>
           </div>
           <div className="ag-kv-row">
             <span>本地服务地址</span>

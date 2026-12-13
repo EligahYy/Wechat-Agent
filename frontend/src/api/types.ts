@@ -136,11 +136,13 @@ export type V2SourceLiveStatus = {
   warning_level?: V2SourceWarningLevel;
   cli_version?: string;
   active_account_id?: string;
+  active_account_name?: string;
   wechat_installed?: boolean;
   wechat_version?: string;
   wechat_is_app_store?: boolean;
   ffmpeg_available?: boolean;
   bound_account_id: string;
+  bound_account_name?: string;
   last_sync_at: string | null;
   message: string;
 };

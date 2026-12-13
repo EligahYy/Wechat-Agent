@@ -99,6 +99,8 @@ def archive_metadata(conn, account_id, contacts, conversations, *, metadata=None
                          (account_id, person.key.contact_id, person.remark, person.nickname, int(person.is_self),
                           "active" if valid else "quarantined", None if valid else "source_identity_invalid",
                           person.remark_state, person.nickname_state, now))
+            if person.is_self and person.nickname and person.nickname.strip():
+                conn.execute("UPDATE accounts SET display_name = ? WHERE account_id = ?", (person.nickname.strip(), account_id))
         for room in conversations:
             conn.execute("""INSERT INTO conversations(account_id,conversation_id,kind,title,provenance,title_state) VALUES (?,?,?,?,?,?)
                             ON CONFLICT(account_id,conversation_id) DO UPDATE SET kind=excluded.kind,
