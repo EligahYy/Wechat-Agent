@@ -1,6 +1,6 @@
 import { ReadCache } from "./ReadCache";
 import { useMessageEdges } from "./useMessageEdges";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Search,
@@ -80,6 +80,23 @@ function inferMediaKind(item: TimelineItem, att: TimelineAttachment): "image" | 
   return "file";
 }
 
+
+const formatDayBannerZh = (value: string) => {
+  const stamp = new Date(value);
+  if (Number.isNaN(stamp.getTime())) return value;
+  const ymd = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(stamp);
+  const wk = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    weekday: "short",
+  }).format(stamp);
+  return `${ymd.replaceAll("-", " / ")} · ${wk}`;
+};
+
 export function MessageTimeline({
   contact,
   revision,
@@ -89,6 +106,8 @@ export function MessageTimeline({
   latestVersion = 0,
   focusTarget = null,
   onSourceChange,
+  onClearFocus,
+  onSpeechAnchorChange,
 }: {
   contact: ContactKey;
   revision: number;
@@ -96,8 +115,10 @@ export function MessageTimeline({
   scrollBookmark?: number | null;
   day?: string;
   latestVersion?: number;
-  focusTarget?: { messageId: string; seq: number } | null;
+  focusTarget?: { messageId: string; seq: number; preserveFilters?: boolean } | null;
   onSourceChange?: (value: string) => void;
+  onClearFocus?: () => void;
+  onSpeechAnchorChange?: (messageId: string | null) => void;
 }) {
   const [query, setQuery] = useState("");
   const [source, setSource] = useState("");
@@ -207,6 +228,16 @@ export function MessageTimeline({
     cache.current.clear();
   }, [revision, reload]);
   useEffect(() => {
+    if (!data) return;
+    const anchor =
+      data.speech?.current_id ||
+      data.speech?.previous_id ||
+      data.speech?.next_id ||
+      null;
+    onSpeechAnchorChange?.(anchor);
+  }, [data, onSpeechAnchorChange]);
+
+  useEffect(() => {
     if (!focusTarget) {
       setFocusedMessageId(null);
       return;
@@ -214,12 +245,37 @@ export function MessageTimeline({
     if (focusTarget.seq === lastFocusSeq.current) return;
     lastFocusSeq.current = focusTarget.seq;
     setFocusedMessageId(focusTarget.messageId);
-    if (query) setQuery("");
-    if (source) {
-      setSource("");
-      onSourceChange?.("");
+    if (!focusTarget.preserveFilters) {
+      if (query) setQuery("");
+      if (source) {
+        setSource("");
+        onSourceChange?.("");
+      }
     }
-  }, [focusTarget?.seq, focusTarget?.messageId]);
+  }, [focusTarget?.seq, focusTarget?.messageId, focusTarget?.preserveFilters]);
+
+  const dayGroups = useMemo(() => {
+    const items = displayData?.items || [];
+    const groups: Array<{
+      dayKey: string;
+      bannerLabel: string;
+      items: typeof items;
+    }> = [];
+    for (const item of items) {
+      const dayKey = date(item.sent_at, true);
+      const last = groups[groups.length - 1];
+      if (!last || last.dayKey !== dayKey) {
+        groups.push({
+          dayKey,
+          bannerLabel: formatDayBannerZh(item.sent_at),
+          items: [item],
+        });
+      } else {
+        last.items.push(item);
+      }
+    }
+    return groups;
+  }, [displayData?.items]);
   useEffect(() => {
     const id = ++generation.current;
     const controller = new AbortController();
@@ -426,12 +482,12 @@ export function MessageTimeline({
       scroll.scrollTop = 0;
       return;
     }
-    if (position.current === "latest" && scroll) {
+    const targetMsgId =
+      position.current === "focus" ? focusedMessageId : data.speech?.current_id;
+    if (position.current === "latest" && scroll && !targetMsgId) {
       scroll.scrollTop = scroll.scrollHeight;
       return;
     }
-    const targetMsgId =
-      position.current === "focus" ? focusedMessageId : data.speech?.current_id;
     const frame = requestAnimationFrame(() => {
       const node = Array.from(
         root.current?.querySelectorAll<HTMLElement>("[data-message]") || [],
@@ -728,14 +784,22 @@ export function MessageTimeline({
           placeholder="搜索原文内容"
           value={query}
           leading={<Search size={17} />}
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            if (focusedMessageId) setFocusedMessageId(null);
+            onClearFocus?.();
+            setQuery(event.target.value);
+          }}
           trailing={
             query ? (
               <button
                 type="button"
                 className="icon-button"
                 aria-label="清空原文搜索"
-                onClick={() => setQuery("")}
+                onClick={() => {
+                  if (focusedMessageId) setFocusedMessageId(null);
+                  onClearFocus?.();
+                  setQuery("");
+                }}
               >
                 <X size={15} />
               </button>
@@ -746,6 +810,8 @@ export function MessageTimeline({
           label="消息来源"
           value={source}
           onValueChange={(value) => {
+            if (focusedMessageId) setFocusedMessageId(null);
+            onClearFocus?.();
             setSource(value);
             onSourceChange?.(value);
           }}
@@ -781,11 +847,7 @@ export function MessageTimeline({
           </span>
           <span>北京时间 · 不含系统通知</span>
         </div>
-        {!!displayData?.items.length && (
-          <div className="timeline-day">
-            {date(displayData.items[0].sent_at, true)}
-          </div>
-        )}
+
         <div className="speech-navigation-slot">
           <div
             className="speech-navigation"
@@ -864,59 +926,58 @@ export function MessageTimeline({
           </p>
         )}
         <div className="timeline-items" aria-busy={pending}>
-          {displayData?.items.length ? (
-            displayData.items.map((item, index) => {
-              const hasRichMedia =
-                item.attachments.length > 0 &&
-                item.attachments.some((a) => a.previewable || a.downloadable);
-              const hidePlaceholderBody =
-                hasRichMedia &&
-                ((item.kind === "image" && item.body === "[图片]") ||
-                  (item.kind === "voice" && item.body === "[语音]") ||
-                  (item.kind === "video" && item.body === "[视频]") ||
-                  item.kind === "file");
-
-              return (
-                <div key={item.message_id}>
-                  {index > 0 &&
-                    date(item.sent_at, true) !==
-                      date(displayData.items[index - 1].sent_at, true) && (
-                      <div className="timeline-day">
-                        {date(item.sent_at, true)}
-                      </div>
-                    )}
-                  <article
-                    className={`timeline-message ${item.sender.is_self ? "is-self" : ""} ${item.sender.contact_id === contact.contact_id ? "is-contact" : ""} ${item.message_id === displayData.speech?.current_id ? "is-current-speech" : ""} ${item.message_id === focusedMessageId ? "is-evidence-focus" : ""}`}
-                    data-message={item.message_id}
-                  >
-                    <div className="timeline-meta">
-                      <strong className={item.sender.is_self ? "self-speaker" : ""}>
-                        {item.sender.display_name}
-                      </strong>
-                      {item.sender.role && <RoleTag role={item.sender.role} />}
-                      <time dateTime={item.sent_at}>{date(item.sent_at)}</time>
-                      {item.origin === "import" && <span>手动导入</span>}
-                    </div>
-                    {!hidePlaceholderBody && (
-                      <p className="original-body">
-                        {item.body || `${kinds[item.kind] || "消息"}（暂无文本）`}
-                      </p>
-                    )}
-                    {!!item.attachments.length && (
-                      <div className="message-attachments">
-                        {item.attachments.map((attachment) =>
-                          renderAttachment(item, attachment),
-                        )}
-                      </div>
-                    )}
-                    <span className="source-line">
-                      {item.source_title ||
-                        (item.source_kind === "group" ? "群名称缺失" : "私聊")}
-                    </span>
-                  </article>
+          {dayGroups.length ? (
+            dayGroups.map((group) => (
+              <div key={group.dayKey} className="timeline-day-group">
+                <div className="timeline-day">
+                  <span className="timeline-day-pill">{group.bannerLabel}</span>
                 </div>
-              );
-            })
+                {group.items.map((item) => {
+                  const hasRichMedia =
+                    item.attachments.length > 0 &&
+                    item.attachments.some((a) => a.previewable || a.downloadable);
+                  const hidePlaceholderBody =
+                    hasRichMedia &&
+                    ((item.kind === "image" && item.body === "[图片]") ||
+                      (item.kind === "voice" && item.body === "[语音]") ||
+                      (item.kind === "video" && item.body === "[视频]") ||
+                      item.kind === "file");
+
+                  return (
+                    <article
+                      key={item.message_id}
+                      className={`timeline-message ${item.sender.is_self ? "is-self" : ""} ${item.sender.contact_id === contact.contact_id ? "is-contact" : ""} ${item.message_id === displayData?.speech?.current_id ? "is-current-speech" : ""} ${item.message_id === focusedMessageId ? "is-evidence-focus" : ""}`}
+                      data-message={item.message_id}
+                    >
+                      <div className="timeline-meta">
+                        <strong className={item.sender.is_self ? "self-speaker" : ""}>
+                          {item.sender.display_name}
+                        </strong>
+                        {item.sender.role && <RoleTag role={item.sender.role} />}
+                        <time dateTime={item.sent_at}>{date(item.sent_at)}</time>
+                        {item.origin === "import" && <span>手动导入</span>}
+                      </div>
+                      {!hidePlaceholderBody && (
+                        <p className="original-body">
+                          {item.body || `${kinds[item.kind] || "消息"}（暂无文本）`}
+                        </p>
+                      )}
+                      {!!item.attachments.length && (
+                        <div className="message-attachments">
+                          {item.attachments.map((attachment) =>
+                            renderAttachment(item, attachment),
+                          )}
+                        </div>
+                      )}
+                      <span className="source-line">
+                        {item.source_title ||
+                          (item.source_kind === "group" ? "群名称缺失" : "私聊")}
+                      </span>
+                    </article>
+                  );
+                })}
+              </div>
+            ))
           ) : pending ? (
             <p className="muted">正在读取原文…</p>
           ) : !error ? (

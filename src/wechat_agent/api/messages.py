@@ -14,7 +14,7 @@ from ..operations.service import OperationError
 from ..source.wx_cli import parse_wx_cli_media_attachment_id
 from ..storage.db import open_existing_db
 from ..messages.presentation import display_body
-from ..messages.queries import timeline_sources,message_scope,ORDER
+from ..messages.queries import resolve_scope_contacts,timeline_sources,message_scope,ORDER
 from ..messages.calendar import day_bounds,read_calendar
 
 router=APIRouter()
@@ -95,6 +95,14 @@ def _cursor(value,scope,marker):
 
 
 def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_size=50,cursor=None,before_cursor=None,focus_id=None,focus_latest=False,day=None,date_latest=False):
+    is_company,cids=resolve_scope_contacts(conn,account_id,contact_id)
+    if sum(bool(value) for value in (cursor,before_cursor,focus_id,focus_latest,date_latest))>1:raise OperationError('message_navigation_invalid',422)
+    if day:day_bounds(day)
+    if is_company and not cids:
+        if conversation_id is not None:raise OperationError('messages_not_found',404)
+        return {'items':[],'total':0,'sources':[],'next_cursor':None,'previous_cursor':None,'speech':{'total':0,'current_id':None,'index':0,'previous_id':None,'next_id':None,'positions':[]},'has_more':False,'timezone':'Asia/Shanghai'}
+    cset=set(cids)
+    cph=','.join('?' for _ in cids)
     sources=timeline_sources(conn,account_id,contact_id,conversation_id)
     preserve_rooms:set[str]=set()
     if day and focus_id and conversation_id is None:
@@ -111,8 +119,8 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
                 preserve_rooms.add(fcid)
             elif focus_row['kind']=='group':
                 is_mem=conn.execute(
-                    "SELECT 1 FROM members WHERE account_id=? AND conversation_id=? AND contact_id=?",
-                    (account_id,fcid,contact_id),
+                    f"SELECT 1 FROM members WHERE account_id=? AND conversation_id=? AND contact_id IN ({cph})",
+                    [account_id,fcid,*cids],
                 ).fetchone()
                 if is_mem is not None:
                     from ..contacts.names import fallback_group_titles,present_source_title
@@ -125,7 +133,6 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
     scope=[account_id,contact_id,q,conversation_id,page_size]+([day] if day else [])
     revision=conn.execute('SELECT COALESCE(MAX(rowid),0) FROM message_revisions WHERE account_id=?',(account_id,)).fetchone()[0]
     marker=hashlib.sha256(json.dumps(['daily-author-v2',revision,[source['conversation_id'] for source in sources]],ensure_ascii=False).encode()).hexdigest()
-    if sum(bool(value) for value in (cursor,before_cursor,focus_id,focus_latest,date_latest))>1:raise OperationError('message_navigation_invalid',422)
     last=_cursor(cursor,scope,marker) if cursor else _cursor(before_cursor,[*scope,'before'],marker) if before_cursor else None
     bounds=day_bounds(day) if day else None
     scope_where,params=message_scope(conn,account_id,contact_id,sources=sources,conversation_id=conversation_id,bounds=bounds,preserve_rooms=preserve_rooms)
@@ -150,7 +157,7 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
     target=None
     if focus_id or focus_latest or date_latest:
         only_contact_sender=not (date_latest or (day and focus_id))
-        candidates=select(('' if not only_contact_sender else ' AND m.sender_id=?')+(' AND m.message_id=?' if focus_id else ''),([] if not only_contact_sender else [contact_id])+([focus_id] if focus_id else []),descending=True,limit=1)
+        candidates=select(('' if not only_contact_sender else f' AND m.sender_id IN ({cph})')+(' AND m.message_id=?' if focus_id else ''),([] if not only_contact_sender else list(cids))+([focus_id] if focus_id else []),descending=True,limit=1)
         if focus_id and not candidates:raise OperationError('message_focus_not_found',404)
         target=candidates[0] if candidates else None
     if target:
@@ -168,16 +175,16 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
         if select(extra,values,limit=1):next_cursor=encode(rows[-1])
         extra,values=boundary(rows[0],'<')
         if select(extra,values,limit=1):previous_cursor=encode(rows[0],True)
-    own_where=base_where+' AND m.sender_id=?';own_params=[*base_params,contact_id]
+    own_where=base_where+f' AND m.sender_id IN ({cph})';own_params=[*base_params,*cids]
     own_total=conn.execute('SELECT COUNT(*) FROM messages m WHERE '+own_where,own_params).fetchone()[0]
-    own_rows=[row for row in rows if row['sender_id']==contact_id]
+    own_rows=[row for row in rows if row['sender_id'] in cset]
     positions=[]
     if own_rows:
         extra,values=boundary(own_rows[0],'<')
         first_index=1+conn.execute('SELECT COUNT(*) FROM messages m WHERE '+own_where+extra,[*own_params,*values]).fetchone()[0]
-        before=select(' AND m.sender_id=?'+extra,[contact_id,*values],descending=True,limit=1)
+        before=select(f' AND m.sender_id IN ({cph})'+extra,[*cids,*values],descending=True,limit=1)
         extra,values=boundary(own_rows[-1],'>')
-        after=select(' AND m.sender_id=?'+extra,[contact_id,*values],limit=1)
+        after=select(f' AND m.sender_id IN ({cph})'+extra,[*cids,*values],limit=1)
         for index,row in enumerate(own_rows):
             positions.append({'current_id':row['message_id'],'index':first_index+index,
                 'previous_id':own_rows[index-1]['message_id'] if index else before[0]['message_id'] if before else None,
@@ -187,7 +194,7 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
     if chosen is None and positions:chosen=positions[-1] if date_latest else positions[0]
     if chosen:speech.update(chosen)
     elif own_total:
-        first=select(' AND m.sender_id=?',[contact_id],descending=date_latest,limit=1)
+        first=select(f' AND m.sender_id IN ({cph})',list(cids),descending=date_latest,limit=1)
         if first:speech['previous_id' if date_latest else 'next_id']=first[0]['message_id']
     senders={row['sender_id'] for row in rows if row['sender_id'] is not None}
     people={}

@@ -347,7 +347,7 @@ def test_schema_33_reverts_polluted_zero_message_icebreaks_while_preserving_real
     )
     conn.execute(
         "INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) "
-        "VALUES ('acc1', 'mf1', 'real_f', 'real_f', '2026-12-10T05:00:00Z', 'system', '我通过了你的好友验证', 'r1', '{}')"
+        "VALUES ('acc1', 'mf1', 'real_f', 'real_f', '2026-12-10T05:00:00Z', 'text', '请问本周德国卡航20箱厨具多少钱一公斤？', 'r1', '{}')"
     )
     conn.execute(
         "INSERT INTO merchant_cards(account_id, contact_id, stage, summary, manual_note) "

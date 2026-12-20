@@ -7,7 +7,7 @@ from wechat_agent.v2.summarizer import CardUpdate
 
 
 def test_schema_38_migrates_legacy_seven_stages_and_creates_campaign_waves(tmp_path):
-    assert SCHEMA_VERSION == 38
+    assert SCHEMA_VERSION >= 38
     assert STAGES == ("新建联", "需求沟通", "报价促单", "已下单", "暂缓")
     assert UNCONVERTED_STAGES == ("新建联", "需求沟通", "报价促单")
 
@@ -51,7 +51,7 @@ def test_schema_38_migrates_legacy_seven_stages_and_creates_campaign_waves(tmp_p
     conn.commit()
 
     migrate(conn)
-    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == 38
+    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
 
     mapped = dict(conn.execute("SELECT contact_id, stage FROM merchant_cards WHERE account_id='acc1'").fetchall())
     assert mapped == {

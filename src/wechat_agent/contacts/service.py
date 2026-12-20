@@ -237,7 +237,14 @@ def set_roles(conn, keys: list[ContactKey], role: str, expected_versions: dict[s
                 conn.execute("""UPDATE contacts SET role_locked=1,role_source='manual',role_reason=''
                                 WHERE account_id=? AND contact_id=?""",
                              (key.account_id, key.contact_id))
+            has_companies_table = (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='companies'").fetchone()
+                is not None
+            )
             if role != "merchant":
+                if has_companies_table:
+                    from ..v2.companies_service import handle_purged_contact_in_companies
+                    handle_purged_contact_in_companies(conn, key.account_id, key.contact_id)
                 if changed:
                     from ..v2.company_links import detach_contact_from_company_on_non_merchant
                     from ..v2.follow_up_rules import clear_presales_ai_todos
@@ -255,6 +262,9 @@ def set_roles(conn, keys: list[ContactKey], role: str, expected_versions: dict[s
                     error_code='contact_not_merchant',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
                     WHERE account_id=? AND contact_id=? AND state='queued' AND phase='analysis'""",
                     (key.account_id, key.contact_id)).rowcount
+            elif has_companies_table:
+                from ..v2.companies_service import ensure_seed_company_for_contact
+                ensure_seed_company_for_contact(conn, key.account_id, key.contact_id)
             result.updated.append(RoleChange(key=key, role=role, role_version=expected + int(changed), changed=changed,
                                              cancelled_analysis_items=cancelled_items, cancelled_operations=cancelled_operations))
         conn.commit()

@@ -340,6 +340,8 @@ export type V2ContactDirectoryItem = {
   copy_name: string;
   primary_contact_id?: string | null;
   primary_display_name?: string;
+  company_id?: string | null;
+  company_name?: string;
   role: Role;
   role_version: number;
   role_locked: boolean;
@@ -354,7 +356,11 @@ export type V2ContactDirectoryItem = {
   preview_snippet: string;
 };
 
+export type V2DirectoryCompanyOption = { company_id: string; company_name: string; stage: V2Stage };
+
 export type V2ContactDirectoryResponse = {
+  companies?: V2DirectoryCompanyOption[];
+  hidden_silent_count?: number;
   counts: {
     all: number;
     merchant: number;
@@ -373,4 +379,176 @@ export type V2RoleUpdateResponse = {
   role: Role;
   card: V2MerchantCard | null;
   promoted_primary_card?: V2MerchantCard | null;
+};
+
+
+export type V2MessageSnippetQuote = {
+  message_id: string;
+  sent_at: string;
+  day: string;
+  sender_name: string;
+  source_title: string;
+  text: string;
+};
+
+export type V2CompanyShop = {
+  shop_id: string;
+  shop_name: string;
+  merchant_entity_id: string;
+  route_note: string;
+  created_at?: string;
+};
+
+export type V2CompanyContact = {
+  contact_id: string;
+  display_name: string;
+  copy_name: string;
+  is_primary: boolean;
+  created_at?: string;
+};
+
+export type V2CompanyMergeSuggestion = {
+  contact_id: string;
+  display_name: string;
+  copy_name: string;
+  shared_group_title: string;
+};
+
+export type V2ShipmentStatus = "intent" | "ordered" | "external" | "cancelled";
+export type V2ShipmentChannel = "" | "海运" | "班列" | "卡航" | "空派";
+
+export type V2CompanyShipment = {
+  shipment_id: string;
+  company_id: string;
+  shop_id: string;
+  event_date: string;
+  status: V2ShipmentStatus;
+  order_no: string;
+  channel: V2ShipmentChannel;
+  cargo_summary: string;
+  target_warehouse: string;
+  quote_note: string;
+  evidence_msg_ids: string[];
+  evidence_snippet?: V2MessageSnippetQuote | null;
+  source: "ai" | "manual";
+  created_at: string;
+  updated_at: string;
+};
+
+export type V2CompanyTodoKind =
+  | "icebreak"
+  | "reply_inquiry"
+  | "chase_provider"
+  | "follow_quote"
+  | "verify_intent"
+  | "campaign"
+  | "manual";
+
+export type V2CompanyTodo = {
+  todo_id: string;
+  company_id: string;
+  contact_id: string | null;
+  contact_name: string;
+  kind: V2CompanyTodoKind;
+  title: string;
+  reason: string;
+  due_date: string | null;
+  status: "open" | "done" | "dismissed";
+  source: "ai" | "manual";
+  evidence_msg_id: string | null;
+  evidence_snippet: V2MessageSnippetQuote | null;
+  completion_note: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+};
+
+export type V2TodoFeedItem = V2CompanyTodo & {
+  company_name: string;
+  company_stage: V2Stage;
+  primary_contact_name: string;
+  bucket: "immediate" | "quoting" | "verify" | "planned";
+  is_overdue: boolean;
+};
+
+export type V2TodosFeedResponse = {
+  today: string;
+  total: number;
+  counts: { immediate: number; quoting: number; verify: number; planned: number };
+  items: V2TodoFeedItem[];
+};
+
+export type V2CargoProfile = {
+  target_markets: string;
+  preferred_channels: string;
+  cargo_category: string;
+  typical_volume: string;
+  latest_quote_summary: string;
+};
+
+export type V2CompanySummary = {
+  company_id: string;
+  company_name: string;
+  name_confirmed: boolean;
+  ai_suggested_name: string;
+  name_evidence_msg_id: string | null;
+  name_evidence_snippet?: V2MessageSnippetQuote | null;
+  primary_contact_id: string | null;
+  primary_contact_name: string;
+  primary_contact_copy: string;
+  contact_count: number;
+  shop_count: number;
+  shops_preview: V2CompanyShop[];
+  stage: V2Stage;
+  stage_locked: boolean;
+  rolling_memory: string;
+  manual_note: string;
+  ordered_shipment_count: number;
+  intent_shipment_count: number;
+  total_shipment_count: number;
+  latest_shipment_summary: string;
+  cargo_profile?: V2CargoProfile;
+  cargo_profile_summary?: string;
+  open_todo_count: number;
+  top_todo_title: string;
+  top_todo_due_date: string | null;
+  merge_suggestions_count: number;
+  search_text?: string;
+  last_message_at: string | null;
+  last_analyzed_at: string | null;
+  updated_at: string;
+};
+
+export type V2CompanyListResponse = {
+  funnel_counts: Record<V2Stage, number>;
+  total: number;
+  items: V2CompanySummary[];
+};
+
+export type V2CompanyLog = {
+  id: number;
+  action_type: "check_in" | "stage_change" | "note" | "merge";
+  stage_before: string;
+  stage_after: string;
+  note: string;
+  next_follow_up_at: string | null;
+  created_at: string;
+};
+
+export type V2CompanyBentoDetail = {
+  company: V2CompanySummary;
+  contacts: V2CompanyContact[];
+  merge_suggestions: V2CompanyMergeSuggestion[];
+  shops: V2CompanyShop[];
+  shipments: V2CompanyShipment[];
+  todos: V2CompanyTodo[];
+  logs: V2CompanyLog[];
+};
+
+export type V2ContactCandidateItem = {
+  contact_id: string;
+  display_name: string;
+  copy_name: string;
+  role: Role;
+  current_company_name: string;
 };

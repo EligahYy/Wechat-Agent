@@ -96,14 +96,14 @@ def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_latest_sc
     assert mod.parse_and_check_node_version("v24.15.0") == (True, "24.15.0")
     assert mod.parse_and_check_node_version("v22.11.0")[0] is False
 
-    # Verify database migration initializes archive.sqlite3 at latest SCHEMA_VERSION (37)
+    # Verify database migration initializes archive.sqlite3 at latest SCHEMA_VERSION (39)
     data_dir = tmp_path / "app_support"
     db_path, ver = mod.initialize_local_database(data_dir)
     assert db_path == data_dir / "archive.sqlite3"
-    assert ver == SCHEMA_VERSION == 38
+    assert ver == SCHEMA_VERSION == 41
     with sqlite3.connect(db_path) as conn:
         row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
-        assert row == (38,)
+        assert row == (41,)
 
 
 def test_shell_scripts_syntax_and_documentation_completeness():
@@ -173,6 +173,9 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
         text = doc.read_text(encoding="utf-8")
         assert "Schema 37" not in text, f"Stale Schema 37 reference in {doc}"
         assert '"schema_version": 37' not in text and '"schema_version":37' not in text, f"Stale health schema 37 in {doc}"
+        assert "EU Desk" not in text, f"Stale EU Desk brand name in {doc}"
+        assert "公司卡片库" not in text, f"Stale 公司卡片库 card-wall copy in {doc}"
+        assert "半托头程CRM" in text, f"Missing 半托头程CRM brand name in {doc}"
         for alias in deprecated_stage_aliases:
             assert alias not in text, f"Deprecated stage label {alias!r} still in {doc}"
 
@@ -191,6 +194,7 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
     ug_text = (REPO_ROOT / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
     assert "MAC_SETUP.md" in ug_text
     assert "brew install python@3.12" not in ug_text
+    assert "跟进待办" in ug_text and "公司档案" in ug_text
 
     # start-local.sh must auto-rebuild frontend/dist when frontend/src is newer than dist/index.html
     start_sh = (REPO_ROOT / "scripts/start-local.sh").read_text(encoding="utf-8")
@@ -379,7 +383,7 @@ def test_initialize_local_database_seeds_bound_account_without_clobbering_existi
         account_id="wxid_colleague_01",
         display_name="新同事工作号",
     )
-    assert ver == 38
+    assert ver == 41
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT account_id, display_name FROM accounts WHERE account_id='wxid_colleague_01'"

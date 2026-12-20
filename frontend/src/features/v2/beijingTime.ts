@@ -46,3 +46,7 @@ export function formatBeijingShortTime(iso: string | null | undefined): string {
   const hour = rawHour === "24" ? "00" : rawHour;
   return `${pick("month")}-${pick("day")} ${hour}:${pick("minute")}`;
 }
+
+export function beijingTodayIso(): string {
+  return beijingOffsetDate(0);
+}

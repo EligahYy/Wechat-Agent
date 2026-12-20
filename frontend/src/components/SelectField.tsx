@@ -50,6 +50,18 @@ export function SelectField({label,options,id,value,onValueChange,disabled=false
   },[open,options.length]);
   useEffect(()=>{if(open)panel.current?.querySelector('[data-highlight="true"]')?.scrollIntoView({block:'nearest'});},[open,highlight]);
   useEffect(()=>{if(disabled)setOpen(false);},[disabled]);
+  useEffect(()=>{
+    if(!open)return;
+    const onEsc=(ev:globalThis.KeyboardEvent)=>{
+      if(ev.key!=='Escape')return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    };
+    window.addEventListener('keydown',onEsc,true);
+    return()=>window.removeEventListener('keydown',onEsc,true);
+  },[open]);
   const keydown=(event:KeyboardEvent<HTMLButtonElement>)=>{
     if(event.key==='Escape'&&open){event.preventDefault();event.stopPropagation();setOpen(false);return;}
     if(event.key==='Tab'){setOpen(false);return;}

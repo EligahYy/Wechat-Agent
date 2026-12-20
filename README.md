@@ -1,8 +1,8 @@
-# EU Desk (v1.0.1)
+# 半托头程CRM (v1.0.1)
 
-**EU Desk** 是一款运行在 macOS 本机的**跨境电商欧区半托管头程促单工作台**。它通过本机回环接口只读归档桌面微信（WeChat 4.x）的私聊与业务群聊，将碎片化的微信沟通自动沉淀为**跨池行动收件箱与三池客户底盘、标准 5 阶段转化进度、双周期跟进闭环（72h 热追单 + 半月价卡波次触达）、同公司多角色协同视图、EU-FH 备货档案与可溯源富媒体原文**。
+**半托头程CRM** 是一款运行在 macOS 本机的**跨境电商欧区半托管头程促单工作台**。它通过本机回环接口只读归档桌面微信（WeChat 4.x）的私聊与业务群聊，将碎片化的微信沟通自动沉淀为**跨池行动收件箱与三池客户底盘、标准 5 阶段转化进度、双周期跟进闭环（72h 热追单 + 半月价卡波次触达）、同公司多角色协同视图、EU-FH 备货档案与可溯源富媒体原文**。
 
-所有聊天原文、附件流与业务档案均 **100% 保存在本机 SQLite（Schema 38）**，不向微信注入任何写入或群发操作，API 密钥仅保存在 macOS 系统钥匙串（Keychain）。
+所有聊天原文、附件流与业务档案均 **100% 保存在本机 SQLite（Schema 41）**，不向微信注入任何写入或群发操作，API 密钥仅保存在 macOS 系统钥匙串（Keychain）。
 
 ---
 
@@ -64,7 +64,7 @@ Wechat-Agent/
 │   ├── contacts/            # 联系人目录、业务范围判定与规则+AI 混合识人
 │   ├── messages/            # 游标分页时间线、群聊上下文与日历检索
 │   ├── model/               # DeepSeek / OpenAI 兼容客户端、连通探针与 macOS Keychain 凭证管理
-│   └── storage/             # SQLite 连接管理与 001..037 版本化原子迁移（Schema 38）
+│   └── storage/             # SQLite 连接管理与 001..037 版本化原子迁移（Schema 41）
 ├── frontend/
 │   └── src/
 │       ├── app/             # 全局侧栏、微信兼容告警横幅、顶栏立即同步/自动同步控制
@@ -84,12 +84,12 @@ Wechat-Agent/
 环境基线：**macOS**、**Python 3.11 ~ 3.13**（推荐 3.12）、**Node.js 24.14.1+**（推荐 `brew install python@3.12 node ffmpeg rust`，详见 [docs/MAC_SETUP.md](docs/MAC_SETUP.md)）。
 
 ```bash
-# 1. 首次一键部署安装（自动建 .venv、实时进度装锁定依赖、编译补丁版 wx-cli、自动识别当前登录微信 wxid 并回车绑定、构建前端、迁移 Schema 38 数据库）
+# 1. 首次一键部署安装（自动建 .venv、实时进度装锁定依赖、编译补丁版 wx-cli、自动识别当前登录微信 wxid 并回车绑定、构建前端、迁移 Schema 41 数据库）
 bash scripts/deploy-local.sh
 # 国内网络如遇 PyPI 缓慢可直连清华镜像（全程保留 SHA-256 哈希防篡改校验）：
 # bash scripts/deploy-local.sh --pypi-mirror tuna
 
-# 2. 日常一键联启（自动拉起或复用 wx-cli + 启动 EU Desk + 打开浏览器，Ctrl+C 一键全停）
+# 2. 日常一键联启（自动拉起或复用 wx-cli + 启动 半托头程CRM + 打开浏览器，Ctrl+C 一键全停）
 bash scripts/start-local.sh
 
 # 3. 运行全量前后端自动化回归测试

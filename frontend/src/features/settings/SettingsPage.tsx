@@ -520,7 +520,7 @@ export function SettingsPage({
         onClose={() => setInfoOpen(false)}
       >
         <p className="field-hint">
-          EU Desk 通过本机回环地址（默认 <code>http://127.0.0.1:9100</code>）以只读方式拉取微信消息，所有数据仅保存在本机 SQLite 数据库中。
+          半托头程CRM 通过本机回环地址（默认 <code>http://127.0.0.1:9100</code>）以只读方式拉取微信消息，所有数据仅保存在本机 SQLite 数据库中。
         </p>
         <p className="field-hint">
           如需自定义端口或令牌，可在运行目录 <code>.local/config/source.json</code> 中配置 <code>base_url</code> 与 <code>token_env</code>，随后点击「检测连接」验证即可。

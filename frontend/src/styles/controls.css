@@ -397,7 +397,7 @@ html:has(.dialog[open]) {
 .select-trigger > span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .select-chevron {flex-shrink:0;color:var(--muted);transition:transform 180ms var(--ease);}
 .select-chevron.expanded {transform:rotate(180deg);}
-.select-menu {position:fixed;inset:auto;margin:0;padding:6px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--ink);box-shadow:0 12px 36px #0002;overflow:auto;overscroll-behavior:contain;z-index:100;}
+.select-menu {position:fixed;inset:auto;margin:0;padding:6px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--ink);box-shadow:0 12px 36px #0002;overflow:auto;overscroll-behavior:contain;z-index:140;}
 .select-option {display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:40px;padding:10px 12px;border-radius:10px;font-size:14px;line-height:20px;cursor:pointer;transition:background-color 140ms var(--ease),color 140ms var(--ease);}
 .select-option > span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .select-option[aria-selected="true"],.select-option[data-highlight="true"] {background:var(--blue-soft);color:var(--accent);}

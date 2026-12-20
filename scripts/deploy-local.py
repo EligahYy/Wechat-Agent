@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Idempotent one-click deployment & environment initializer for EU Desk Local Edition (macOS)."""
+"""Idempotent one-click deployment & environment initializer for 半托头程CRM Local Edition (macOS)."""
 from __future__ import annotations
 
 import argparse
@@ -300,7 +300,7 @@ def _step(title: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="EU Desk macOS 本地版一键部署与初始化工具")
+    parser = argparse.ArgumentParser(description="半托头程CRM macOS 本地版一键部署与初始化工具")
     parser.add_argument("--account", help="绑定工作微信账号 ID（wxid_xxx）；不传则自动探测当前登录桌面微信")
     parser.add_argument("--auto-account", action="store_true", help="非交互模式下自动绑定探测到的当前登录微信 wxid")
     parser.add_argument("--overwrite-account", action="store_true", help="强制覆盖已有 source.json 中的绑定账号")
@@ -487,7 +487,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "\n============================================================\n"
-        "EU Desk v1.0.1 本地版部署就绪！\n"
+        "半托头程CRM v1.0.1 本地版部署就绪！\n"
         f"  - 数据库版本 : Schema {schema_ver} ({db_path})\n"
         f"  - 绑定微信   : {bound_display}\n"
         "  - 一键启动   : bash scripts/start-local.sh\n"

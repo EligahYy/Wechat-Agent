@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EU Desk (macOS 本地版 v1.0.1) 一键联启脚本：自动拉起 wx-cli 来源服务 + 自动识别绑定微信 + EU Desk Web 工作台
+# 半托头程CRM (macOS 本地版 v1.0.1) 一键联启脚本：自动拉起 wx-cli 来源服务 + 自动识别绑定微信 + 半托头程CRM Web 工作台
 # 用法示例:
 #   bash scripts/start-local.sh
 #   bash scripts/start-local.sh --account wxid_your_account --port 8766
@@ -8,6 +8,7 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
+export PYTHONPATH="$PROJECT_ROOT/src${PYTHONPATH:+:$PYTHONPATH}"
 
 # 确保 Homebrew ffmpeg / Node / Cargo 工具在子进程 wx-cli 中始终可见（支持 WXGF 高清图与语音转码）
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.cargo/bin:$PATH"
@@ -87,16 +88,40 @@ PY
 
 IFS='|' read -r WX_BASE_URL WX_HOST WX_PORT WX_ACCOUNT <<< "$SOURCE_INFO"
 
+FE_STAMP_FILE="$PROJECT_ROOT/frontend/dist/.eu-desk-fe.sha256"
+CURRENT_FE_STAMP="$("$VENV_PY" - "$PROJECT_ROOT/frontend" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+fe = Path(sys.argv[1])
+h = hashlib.sha256()
+for rel in ("index.html", "package.json", "vite.config.ts"):
+    p = fe / rel
+    if p.is_file():
+        h.update(rel.encode("utf-8"))
+        h.update(p.read_bytes())
+for sub in ("public", "src"):
+    d = fe / sub
+    if d.is_dir():
+        for p in sorted(x for x in d.rglob("*") if x.is_file()):
+            h.update(str(p.relative_to(fe)).encode("utf-8"))
+            h.update(p.read_bytes())
+print(h.hexdigest())
+PY
+)"
+
 NEED_FE_BUILD="0"
-if [[ ! -f "$PROJECT_ROOT/frontend/dist/index.html" ]]; then
+if [[ ! -f "$PROJECT_ROOT/frontend/dist/index.html" ]] || [[ ! -f "$FE_STAMP_FILE" ]] || [[ "$(cat "$FE_STAMP_FILE" 2>/dev/null || true)" != "$CURRENT_FE_STAMP" ]]; then
   NEED_FE_BUILD="1"
 elif [[ -n "$(find "$PROJECT_ROOT/frontend/src" "$PROJECT_ROOT/frontend/index.html" "$PROJECT_ROOT/frontend/package.json" -newer "$PROJECT_ROOT/frontend/dist/index.html" -print -quit 2>/dev/null)" ]]; then
   NEED_FE_BUILD="1"
 fi
 
 if [[ "$NEED_FE_BUILD" == "1" ]]; then
-  echo "==> 检测到前端源码更新或首次启动，正在自动构建前端生产静态包…"
+  echo "==> 检测到前端源码变更或首次启动，正在重新构建前端生产静态包…"
   npm --prefix "$PROJECT_ROOT/frontend" run build
+  printf '%s\n' "$CURRENT_FE_STAMP" > "$FE_STAMP_FILE"
 fi
 
 WX_PID=""
@@ -219,8 +244,22 @@ PY
 )"
 echo "==> 本地数据库就绪: $DB_STATUS"
 
+if command -v lsof >/dev/null 2>&1; then
+  OLD_APP_PIDS="$(lsof -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true)"
+  if [[ -n "$OLD_APP_PIDS" ]]; then
+    echo "==> 检测到端口 $APP_PORT 存在旧版工作台进程 ($OLD_APP_PIDS)，正在自动关闭并切换至最新代码…"
+    kill $OLD_APP_PIDS 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      if [[ -z "$(lsof -tiTCP:"$APP_PORT" -sTCP:LISTEN 2>/dev/null || true)" ]]; then
+        break
+      fi
+      sleep 0.15
+    done
+  fi
+fi
+
 APP_URL="http://$APP_HOST:$APP_PORT"
-echo "==> 正在启动 EU Desk v1.0.1 工作台 ($APP_URL) — 按 Ctrl+C 一键停止全部服务…"
+echo "==> 正在启动 半托头程CRM v1.0.1 工作台 ($APP_URL) — 按 Ctrl+C 一键停止全部服务…"
 "$VENV_PY" -m uvicorn wechat_agent.api.app:app_factory --factory \
   --host "$APP_HOST" --port "$APP_PORT" &
 APP_PID="$!"

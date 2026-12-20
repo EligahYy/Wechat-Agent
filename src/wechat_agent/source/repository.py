@@ -27,12 +27,22 @@ class ArchiveDelta:
 def transaction(conn):
     if conn.in_transaction:
         raise SourceError("archive_requires_idle_connection")
+    import sqlite3 as _sqlite3
+    for attempt in range(8):
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            break
+        except _sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" not in msg and "busy" not in msg) or attempt == 7:
+                raise
+            time.sleep(min(0.4, 0.04 * (attempt + 1)))
     try:
-        conn.execute("BEGIN IMMEDIATE")
         yield
         conn.commit()
     except BaseException:
-        conn.rollback()
+        if conn.in_transaction:
+            conn.rollback()
         raise
 
 
@@ -54,6 +64,8 @@ def _person(conn, account_id, contact_id):
 
 
 def archive_metadata(conn, account_id, contacts, conversations, *, metadata=None, cancellation=None):
+    if not account_id.strip():
+        raise SourceError("source_account_missing")
     try:
         contacts = [ContactRecord.model_validate(person.model_dump()) for person in contacts]
         conversations = [ConversationRecord.model_validate(room.model_dump()) for room in conversations]
@@ -62,6 +74,14 @@ def archive_metadata(conn, account_id, contacts, conversations, *, metadata=None
     if any(person.key.account_id != account_id for person in contacts) or any(
             room.account_id != account_id for room in conversations):
         raise SourceError("source_metadata_scope_mismatch")
+    # Pre-validate all member ContactKeys upfront so malformed input fails atomically before any micro-batch commits
+    for room in conversations:
+        for member in room.member_ids:
+            try:
+                ContactKey(account_id=account_id, contact_id=member)
+            except ValidationError:
+                raise SourceError("source_sender_identity_invalid") from None
+
     purged_ids = load_purged_contact_ids(conn, account_id)
     if purged_ids:
         contacts = [p for p in contacts if p.key.contact_id not in purged_ids]
@@ -78,53 +98,116 @@ def archive_metadata(conn, account_id, contacts, conversations, *, metadata=None
                 )
             filtered_rooms.append(room)
         conversations = filtered_rooms
+
     invalid = set()
+    # Micro-batch 1: start_metadata + contacts batch upsert
     with transaction(conn):
         if cancellation_requested(conn, account_id, cancellation):
             raise SourceError('source_sync_stopped')
         _account(conn, account_id)
         now = start_metadata(conn, account_id)
+        contact_rows = []
+        self_nick = None
         for person in contacts:
             valid = is_person_identifier(person.key.contact_id)
             if not valid:
                 invalid.add(person.key.contact_id)
-            conn.execute("""INSERT INTO contacts(account_id,contact_id,remark,nickname,is_self,identity_state,identity_reason,
-                            remark_state,nickname_state,metadata_current,metadata_seen_at) VALUES (?,?,?,?,?,?,?,?,?,1,?)
-                            ON CONFLICT(account_id,contact_id) DO UPDATE SET
-                            remark=CASE WHEN excluded.remark_state IN ('known','empty') THEN excluded.remark ELSE contacts.remark END,
-                            nickname=CASE WHEN excluded.nickname_state IN ('known','empty') THEN excluded.nickname ELSE contacts.nickname END,
-                            is_self=excluded.is_self,identity_state=excluded.identity_state,identity_reason=excluded.identity_reason,
-                            remark_state=excluded.remark_state,nickname_state=excluded.nickname_state,
-                            metadata_current=1,metadata_seen_at=excluded.metadata_seen_at""",
-                         (account_id, person.key.contact_id, person.remark, person.nickname, int(person.is_self),
-                          "active" if valid else "quarantined", None if valid else "source_identity_invalid",
-                          person.remark_state, person.nickname_state, now))
+            contact_rows.append(
+                (
+                    account_id,
+                    person.key.contact_id,
+                    person.remark,
+                    person.nickname,
+                    int(person.is_self),
+                    "active" if valid else "quarantined",
+                    None if valid else "source_identity_invalid",
+                    person.remark_state,
+                    person.nickname_state,
+                    now,
+                )
+            )
             if person.is_self and person.nickname and person.nickname.strip():
-                conn.execute("UPDATE accounts SET display_name = ? WHERE account_id = ?", (person.nickname.strip(), account_id))
-        for room in conversations:
-            conn.execute("""INSERT INTO conversations(account_id,conversation_id,kind,title,provenance,title_state) VALUES (?,?,?,?,?,?)
-                            ON CONFLICT(account_id,conversation_id) DO UPDATE SET kind=excluded.kind,
-                            title=CASE WHEN excluded.title_state IN ('known','empty') THEN excluded.title ELSE conversations.title END,
-                            provenance=excluded.provenance,title_state=excluded.title_state""",
-                         (account_id, room.conversation_id, room.kind, room.title, room.origin, room.title_state))
-            if room.kind=='group' and room.membership_state in ('known','empty'):
-                conn.execute("DELETE FROM members WHERE account_id=? AND conversation_id=? AND provenance='source_membership'",(account_id,room.conversation_id))
-            for member in room.member_ids:
-                if not is_person_identifier(member):
-                    invalid.add(member)
-                if room.kind == 'group' and room.membership_state == 'known' and not conn.execute(
-                        'SELECT 1 FROM contacts WHERE account_id=? AND contact_id=?', (account_id, member)).fetchone():
-                    continue
-                _person(conn, account_id, member)
-                if not is_person_identifier(member):
-                    invalid.add(member)
-                conn.execute("""INSERT INTO members(account_id,conversation_id,contact_id,provenance)
-                                VALUES (?,?,?,'source_membership') ON CONFLICT DO NOTHING""",
-                             (account_id, room.conversation_id, member))
-            archive_room_names(conn, account_id, room, now)
-        finish_metadata(conn, account_id, contacts, conversations, metadata, now)
+                self_nick = person.nickname.strip()
+        if contact_rows:
+            conn.executemany(
+                """INSERT INTO contacts(account_id,contact_id,remark,nickname,is_self,identity_state,identity_reason,
+                                remark_state,nickname_state,metadata_current,metadata_seen_at) VALUES (?,?,?,?,?,?,?,?,?,1,?)
+                                ON CONFLICT(account_id,contact_id) DO UPDATE SET
+                                remark=CASE WHEN excluded.remark_state IN ('known','empty') THEN excluded.remark ELSE contacts.remark END,
+                                nickname=CASE WHEN excluded.nickname_state IN ('known','empty') THEN excluded.nickname ELSE contacts.nickname END,
+                                is_self=excluded.is_self,identity_state=excluded.identity_state,identity_reason=excluded.identity_reason,
+                                remark_state=excluded.remark_state,nickname_state=excluded.nickname_state,
+                                metadata_current=1,metadata_seen_at=excluded.metadata_seen_at""",
+                contact_rows,
+            )
+        if self_nick:
+            conn.execute("UPDATE accounts SET display_name = ? WHERE account_id = ?", (self_nick, account_id))
+
+    # Micro-batches 2..K: process conversations in chunks of 20 rooms so each write lock lasts < 15ms
+    room_chunk_size = 20
+    for start_idx in range(0, len(conversations), room_chunk_size):
+        room_chunk = conversations[start_idx : start_idx + room_chunk_size]
+        with transaction(conn):
+            if cancellation_requested(conn, account_id, cancellation):
+                raise SourceError('source_sync_stopped')
+            known_contacts = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT contact_id FROM contacts WHERE account_id=?", (account_id,)
+                ).fetchall()
+            }
+            for room in room_chunk:
+                conn.execute(
+                    """INSERT INTO conversations(account_id,conversation_id,kind,title,provenance,title_state) VALUES (?,?,?,?,?,?)
+                                ON CONFLICT(account_id,conversation_id) DO UPDATE SET kind=excluded.kind,
+                                title=CASE WHEN excluded.title_state IN ('known','empty') THEN excluded.title ELSE conversations.title END,
+                                provenance=excluded.provenance,title_state=excluded.title_state""",
+                    (account_id, room.conversation_id, room.kind, room.title, room.origin, room.title_state),
+                )
+                if room.kind == 'group' and room.membership_state in ('known', 'empty'):
+                    conn.execute(
+                        "DELETE FROM members WHERE account_id=? AND conversation_id=? AND provenance='source_membership'",
+                        (account_id, room.conversation_id),
+                    )
+                new_people_rows = []
+                member_rows = []
+                for member in room.member_ids:
+                    valid_m = is_person_identifier(member)
+                    if not valid_m:
+                        invalid.add(member)
+                    if room.kind == 'group' and room.membership_state == 'known' and member not in known_contacts:
+                        continue
+                    if member not in known_contacts:
+                        new_people_rows.append(
+                            (
+                                account_id,
+                                member,
+                                int(member == account_id),
+                                "active" if valid_m else "quarantined",
+                                None if valid_m else "source_identity_invalid",
+                            )
+                        )
+                        known_contacts.add(member)
+                    member_rows.append((account_id, room.conversation_id, member))
+                if new_people_rows:
+                    conn.executemany(
+                        """INSERT INTO contacts(account_id,contact_id,is_self,identity_state,identity_reason) VALUES (?,?,?,?,?)
+                                        ON CONFLICT DO NOTHING""",
+                        new_people_rows,
+                    )
+                if member_rows:
+                    conn.executemany(
+                        """INSERT INTO members(account_id,conversation_id,contact_id,provenance)
+                                        VALUES (?,?,?,'source_membership') ON CONFLICT DO NOTHING""",
+                        member_rows,
+                    )
+                archive_room_names(conn, account_id, room, now)
+
+    # Final micro-batch: finish_metadata
+    with transaction(conn):
         if cancellation_requested(conn, account_id, cancellation):
             raise SourceError('source_sync_stopped')
+        finish_metadata(conn, account_id, contacts, conversations, metadata, now)
     return len(invalid)
 
 

@@ -64,7 +64,7 @@ from ..v2.company_links import (
     unlink_company_member,
 )
 from ..v2.context_loader import _parse_iso, batch_merchant_signals, load_merchant_context
-from ..v2.direct_comm import collect_direct_communications
+from ..v2.effective_comm import collect_effective_communications
 from ..v2.follow_up_rules import (
     FollowUpStatus,
     UNCONVERTED_STAGES,
@@ -1232,7 +1232,8 @@ async def run_sync_digest_pipeline(request: Request, body: PipelineDigestRequest
     db_path = request.app.state.database_path
     with closing(open_existing_db(db_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
-        admit_private_contacts(conn, body.account_id)
+        from ..v2.rolling_engine import seed_offline_company_signals
+        seed_offline_company_signals(conn, body.account_id)
         backfill_merchant_shipments(conn, body.account_id)
         run_preshipment_patrol(conn, body.account_id)
 
@@ -1240,7 +1241,7 @@ async def run_sync_digest_pipeline(request: Request, body: PipelineDigestRequest
 
     if body.classify_limit > 0:
         role_scan = await classify_unknown_contacts_short_conn(
-            db_path, body.account_id, creds, limit=body.classify_limit, require_direct_communication=True
+            db_path, body.account_id, creds, limit=body.classify_limit, skip_zero_messages=True, require_direct_communication=False
         )
     else:
         role_scan = {
@@ -2021,7 +2022,11 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
                     )
                     backfill_merchant_shipments(conn, body.account_id, cid, commit=False)
                     seed_new_merchant_icebreaks(conn, body.account_id, [cid], commit=False)
+                    from ..v2.companies_service import ensure_seed_company_for_contact
+                    ensure_seed_company_for_contact(conn, body.account_id, cid)
                 else:
+                    from ..v2.companies_service import handle_purged_contact_in_companies
+                    handle_purged_contact_in_companies(conn, body.account_id, cid, now=now)
                     promoted = detach_contact_from_company_on_non_merchant(
                         conn,
                         body.account_id,
@@ -2065,8 +2070,22 @@ def list_v2_contacts_directory(
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
 
-        direct_profiles = collect_direct_communications(conn, account_id)
+        direct_profiles = collect_effective_communications(conn, account_id)
         member_to_primary, _ = load_company_link_maps(conn, account_id)
+        co_by_cid = {
+            r["contact_id"]: (r["company_id"], r["company_name"])
+            for r in conn.execute(
+                "SELECT cc.contact_id, co.company_id, co.company_name FROM company_contacts cc JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id WHERE cc.account_id = ?",
+                (account_id,),
+            ).fetchall()
+        }
+        all_companies_opts = [
+            {"company_id": r["company_id"], "company_name": r["company_name"], "stage": r["stage"]}
+            for r in conn.execute(
+                "SELECT company_id, company_name, stage FROM companies WHERE account_id = ? ORDER BY updated_at DESC, company_name ASC",
+                (account_id,),
+            ).fetchall()
+        ]
 
         rows = conn.execute(
             """
@@ -2108,6 +2127,7 @@ def list_v2_contacts_directory(
             "suspected": 0,
         }
         items: list[dict] = []
+        hidden_silent_count = 0
 
         for r in rows:
             cid = r["contact_id"]
@@ -2116,8 +2136,10 @@ def list_v2_contacts_directory(
             prof = direct_profiles.get(cid)
             has_direct = prof is not None
 
-            if direct_only and not has_direct and role == "unknown" and not locked:
-                continue
+            if not has_direct and role == "unknown" and not locked:
+                hidden_silent_count += 1
+                if direct_only:
+                    continue
 
             eff_suggested = (
                 "merchant"
@@ -2132,8 +2154,8 @@ def list_v2_contacts_directory(
             is_suspected = bool(role == "merchant" and not locked and eff_suggested != "merchant")
 
             preview = ""
-            if prof and prof.interaction_snippets:
-                preview = prof.interaction_snippets[-1]
+            if prof and prof.preview_snippet:
+                preview = prof.preview_snippet
             elif r["goods_summary"] or r["mc_summary"]:
                 preview = (r["goods_summary"] or r["mc_summary"] or "").strip()
             elif r["role_reason"]:
@@ -2170,6 +2192,8 @@ def list_v2_contacts_directory(
                     "copy_name": copy_nm,
                     "primary_contact_id": primary_id,
                     "primary_display_name": name_by_cid.get(primary_id, "") if primary_id else "",
+                    "company_id": co_by_cid[cid][0] if cid in co_by_cid else None,
+                    "company_name": co_by_cid[cid][1] if cid in co_by_cid else "",
                     "role": role,
                     "role_version": r["role_version"],
                     "role_locked": locked,
@@ -2196,6 +2220,8 @@ def list_v2_contacts_directory(
 
         return {
             "counts": counts,
+            "hidden_silent_count": hidden_silent_count,
+            "companies": all_companies_opts,
             "total": len(items),
             "items": items,
         }

@@ -27,6 +27,7 @@ from .contacts import router as contacts_router
 from .operations import router as operations_router
 from .settings import router as settings_router
 from .v2_workspace import router as v2_workspace_router
+from .v2_companies import router as v2_companies_router
 
 
 def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
@@ -49,7 +50,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             if app.state.worker:
                 await app.state.worker.close()
 
-    app = FastAPI(title="EU Desk", version="1.0.1", lifespan=lifespan)
+    app = FastAPI(title="半托头程CRM", version="1.0.1", lifespan=lifespan)
     app.state.settings = settings
     app.state.services = services if services is not None else Services()
     app.state.database_path = database_path
@@ -81,6 +82,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
     app.include_router(settings_router)
     app.include_router(model_router)
     app.include_router(v2_workspace_router)
+    app.include_router(v2_companies_router)
 
     @app.exception_handler(AccountError)
     async def account_error(request, error):
@@ -122,6 +124,14 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             return JSONResponse(status_code=503, content={
                 "code": "database_schema_mismatch", "message": "数据库版本不匹配", "details": {}})
         return {"status": "ok", "schema_version": version}
+
+    @app.middleware("http")
+    async def no_cache_html_shell(request, call_next):
+        response = await call_next(request)
+        ctype = response.headers.get("content-type", "")
+        if ctype.startswith("text/html"):
+            response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
 
     if settings.frontend_dir and (settings.frontend_dir / "index.html").is_file():
         app.mount("/", StaticFiles(directory=settings.frontend_dir, html=True), name="desktop")

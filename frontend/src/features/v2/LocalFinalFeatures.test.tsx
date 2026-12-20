@@ -5,7 +5,6 @@ import { App } from "../../app/App";
 import { Dialog } from "../../components/Dialog";
 import { MessageTimeline } from "../messages/MessageTimeline";
 import { SettingsPage } from "../settings/SettingsPage";
-import { DemandTimelinePane } from "./DemandTimelinePane";
 import { evaluateAutoPipelineTransition, filterMerchants } from "./workspaceState";
 
 function jsonResp(body: unknown, status = 200): Response {
@@ -689,94 +688,6 @@ describe("Local Edition final features", () => {
       const recovered = screen.getAllByAltText("微信图片预览");
       expect(recovered.length).toBe(1);
       expect(recovered[0].getAttribute("src")).toContain("retry=1");
-    });
-  });
-
-  it("splits crowded DemandTimelinePane row buttons into primary 补录单号 + 更多操作 menu + drawer mode tabs", async () => {
-    const resolvedPayloads: unknown[] = [];
-    const deletedIds: string[] = [];
-    const jumpedIds: string[] = [];
-
-    const { container } = render(
-      <DemandTimelinePane
-        selected={makeCard()}
-        entries={[
-          {
-            entry_id: "dem-1",
-            contact_id: "wxid_merchant_1",
-            event_date: "2026-12-11",
-            category: "备货意向",
-            channel: "卡航",
-            order_status: "unverified_intent",
-            summary: "英国卡航29件/0.98CBM/571KGS，待确认舱位",
-            source: "ai",
-            evidence_msg_ids: ["m-101"],
-            evidence_snippets: [
-              {
-                message_id: "m-101",
-                sent_at: "2026-12-11T02:00:00Z",
-                sender_label: "深圳储能科技",
-                text: "29件英国卡航",
-              },
-            ],
-            created_at: "2026-12-11T02:00:00Z",
-          },
-        ]}
-        busy={false}
-        manualNote=""
-        savingNotes={false}
-        onChangeManualNote={() => {}}
-        onSaveNotes={() => {}}
-        onCreateEntry={async () => true}
-        onResolveEntry={async (entryId, payload) => {
-          resolvedPayloads.push({ entryId, ...payload });
-          return true;
-        }}
-        onCleanupLegacy={async () => {}}
-        onDeleteEntry={async (id) => {
-          deletedIds.push(id);
-        }}
-        onCopyOrderNo={() => {}}
-        onJumpToMessage={(snip) => jumpedIds.push(snip.message_id)}
-      />,
-    );
-
-    const rowActions = container.querySelector(".ag-demand-row .ag-demand-row-actions")!;
-    // Resting row must NOT render 走了外部 or 取消 inline on the row, nor put AI tag inside rowActions
-    expect(rowActions.textContent).toContain("补录单号");
-    expect(rowActions.textContent).toContain("看原文");
-    expect(rowActions.textContent).not.toContain("走了外部");
-    expect(rowActions.textContent).not.toContain("取消");
-    expect(rowActions.textContent).not.toContain("AI");
-
-    // Open 更多操作 menu -> reveals 走了外部渠道, 取消备货意向, 删除该条记录
-    const moreBtn = screen.getByRole("button", { name: /更多操作/ });
-    fireEvent.click(moreBtn);
-    const externalMenuItem = await screen.findByRole("menuitem", { name: /走了外部/ });
-    expect(screen.getByRole("menuitem", { name: /取消备货/ })).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: /删除/ })).toBeTruthy();
-
-    // Selecting 走了外部 opens the inline resolve drawer pre-selected on external mode
-    fireEvent.click(externalMenuItem);
-    const noteInput = screen.getByPlaceholderText(/记录流失原因/);
-    fireEvent.change(noteInput, { target: { value: "同行海运报价更低" } });
-
-    // Also verify user can switch mode tabs right inside the resolve drawer and back
-    const convertTab = screen.getByRole("tab", { name: "补录单号" });
-    fireEvent.click(convertTab);
-    expect(screen.getByPlaceholderText(/输入平台发货单号/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("tab", { name: "走了外部" }));
-
-    fireEvent.click(screen.getByRole("button", { name: "确认核销" }));
-    await waitFor(() => {
-      expect(resolvedPayloads).toEqual([
-        {
-          entryId: "dem-1",
-          action: "external",
-          order_no: "",
-          resolution_note: "同行海运报价更低",
-        },
-      ]);
     });
   });
 });

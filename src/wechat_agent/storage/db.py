@@ -6,7 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 41
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -80,6 +80,287 @@ def _reconcile_profile_agent_v23(conn: sqlite3.Connection) -> None:
     raise RuntimeError("database_schema_23_unrecognized: incomplete or mixed profile Agent schema")
 
 
+def _migrate_v41_structured_cargo_profile(conn: sqlite3.Connection) -> None:
+    """Schema 41: Add standardized 5-field cargo profile columns + field lock JSON on companies,
+    deterministically backfill from active shipments/shop routes/rolling_memory, and strip filler text.
+    """
+    from ..v2.companies_service import (
+        clean_rolling_memory_text,
+        extract_structured_cargo_from_text,
+    )
+
+    existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    for col_name, default_sql in (
+        ("target_markets", "''"),
+        ("preferred_channels", "''"),
+        ("cargo_category", "''"),
+        ("typical_volume", "''"),
+        ("latest_quote_summary", "''"),
+        ("cargo_locks_json", "'{}'"),
+    ):
+        if col_name not in existing_cols:
+            conn.execute(
+                f"ALTER TABLE companies ADD COLUMN {col_name} TEXT NOT NULL DEFAULT {default_sql}"
+            )
+
+    rows = conn.execute(
+        "SELECT account_id, company_id, rolling_memory FROM companies"
+    ).fetchall()
+    for r in rows:
+        acc_id = str(r["account_id"])
+        co_id = str(r["company_id"])
+        raw_mem = str(r["rolling_memory"] or "")
+        cleaned_mem = clean_rolling_memory_text(raw_mem, 400)
+
+        sh = conn.execute(
+            """
+            SELECT channel, cargo_summary, target_warehouse, quote_note
+            FROM company_shipments
+            WHERE account_id = ? AND company_id = ? AND status != 'cancelled'
+            ORDER BY event_date DESC, created_at DESC
+            LIMIT 1
+            """,
+            (acc_id, co_id),
+        ).fetchone()
+        routes = [
+            str(sr["route_note"] or "").strip()
+            for sr in conn.execute(
+                "SELECT route_note FROM company_shops WHERE account_id = ? AND company_id = ? ORDER BY created_at ASC",
+                (acc_id, co_id),
+            ).fetchall()
+            if str(sr["route_note"] or "").strip()
+        ]
+
+        extracted = extract_structured_cargo_from_text(
+            cleaned_mem,
+            ship_warehouse=str(sh["target_warehouse"] or "") if sh else "",
+            ship_channel=str(sh["channel"] or "") if sh else "",
+            ship_cargo=str(sh["cargo_summary"] or "") if sh else "",
+            ship_quote=str(sh["quote_note"] or "") if sh else "",
+            route_notes=routes,
+        )
+        conn.execute(
+            """
+            UPDATE companies
+            SET rolling_memory = ?,
+                target_markets = ?,
+                preferred_channels = ?,
+                cargo_category = ?,
+                typical_volume = ?,
+                latest_quote_summary = ?
+            WHERE account_id = ? AND company_id = ?
+            """,
+            (
+                cleaned_mem,
+                extracted["target_markets"],
+                extracted["preferred_channels"],
+                extracted["cargo_category"],
+                extracted["typical_volume"],
+                extracted["latest_quote_summary"],
+                acc_id,
+                co_id,
+            ),
+        )
+
+
+def _migrate_v40_effective_comm_and_company_cleanup(conn: sqlite3.Connection) -> None:
+    """Schema 40 reconciliation:
+    1) Unbind non-merchant or inactive contacts leaked into company_contacts (e.g. from 038 mc.contact_id backfill).
+    2) Scheme-A cleanup: downgrade unlocked role_source='rule' auto-admitted contacts who have zero substantive
+       messages (0 messages or only friend-verify/greeting/emoji noise) and zero shops/shipments/manual notes,
+       removing their empty shell bindings.
+    3) Delete all companies whose remaining bound merchant contact count is 0 (unless purely manual pre-created
+       with primary_contact_id IS NULL and manual shops/shipments), and reconcile primary_contact_id.
+    """
+    from ..v2.effective_comm import collect_effective_communications
+
+    # 1. Remove non-merchant / inactive bindings from company_contacts
+    conn.execute(
+        """
+        DELETE FROM company_contacts
+        WHERE NOT EXISTS (
+            SELECT 1 FROM contacts c
+            WHERE c.account_id = company_contacts.account_id
+              AND c.contact_id = company_contacts.contact_id
+              AND c.is_self = 0
+              AND c.identity_state = 'active'
+              AND c.role = 'merchant'
+        )
+        """
+    )
+
+    # 2. Scheme-A cleanup of historical unlocked role_source='rule' greeting/friend-verify shells
+    accounts = [str(r[0]) for r in conn.execute("SELECT account_id FROM accounts").fetchall()]
+    for acc_id in accounts:
+        eff_profiles = collect_effective_communications(conn, acc_id)
+        rule_merchants = conn.execute(
+            """
+            SELECT c.contact_id, COALESCE(trim(c.contact_note), '') AS contact_note
+            FROM contacts c
+            WHERE c.account_id = ?
+              AND c.is_self = 0
+              AND c.identity_state = 'active'
+              AND c.role = 'merchant'
+              AND COALESCE(c.role_locked, 0) = 0
+              AND COALESCE(c.role_source, '') = 'rule'
+            """,
+            (acc_id,),
+        ).fetchall()
+
+        for rm in rule_merchants:
+            cid = str(rm["contact_id"])
+            if cid in eff_profiles or rm["contact_note"]:
+                continue
+            bound = conn.execute(
+                "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                (acc_id, cid),
+            ).fetchone()
+            if bound is not None:
+                co_id = str(bound["company_id"])
+                co_row = conn.execute(
+                    """
+                    SELECT COALESCE(trim(manual_note), '') AS manual_note,
+                           COALESCE(name_confirmed, 0) AS name_confirmed,
+                           COALESCE(stage_locked, 0) AS stage_locked,
+                           COALESCE(trim(rolling_memory), '') AS rolling_memory
+                    FROM companies
+                    WHERE account_id = ? AND company_id = ?
+                    """,
+                    (acc_id, co_id),
+                ).fetchone()
+                co_contact_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                    (acc_id, co_id),
+                ).fetchone()[0]
+                has_protected_assets = (
+                    bool(
+                        co_row
+                        and (
+                            co_row["manual_note"]
+                            or co_row["name_confirmed"]
+                            or co_row["stage_locked"]
+                        )
+                    )
+                    or co_contact_cnt > 1
+                    or conn.execute(
+                        "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                    or conn.execute(
+                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                    or conn.execute(
+                        "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                    or conn.execute(
+                        "SELECT 1 FROM company_logs WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                )
+                if has_protected_assets:
+                    continue
+                conn.execute(
+                    "DELETE FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                    (acc_id, cid),
+                )
+
+            conn.execute(
+                """
+                UPDATE contacts
+                SET role = 'unknown',
+                    role_source = 'unknown',
+                    role_reason = '',
+                    role_classified_at = NULL,
+                    role_version = role_version + 1
+                WHERE account_id = ? AND contact_id = ?
+                """,
+                (acc_id, cid),
+            )
+            conn.execute(
+                "DELETE FROM merchant_todos WHERE account_id = ? AND contact_id = ? AND source = 'ai'",
+                (acc_id, cid),
+            )
+            conn.execute(
+                "DELETE FROM merchant_cards WHERE account_id = ? AND contact_id = ? AND COALESCE(trim(manual_note), '') = ''",
+                (acc_id, cid),
+            )
+
+    # 3. Delete 0-contact orphan ghost companies (where primary_contact_id IS NOT NULL, or empty unconfirmed shells with primary_contact_id IS NULL)
+    conn.execute(
+        """
+        DELETE FROM companies
+        WHERE NOT EXISTS (
+            SELECT 1 FROM company_contacts cc
+            WHERE cc.account_id = companies.account_id
+              AND cc.company_id = companies.company_id
+        )
+        AND (
+            companies.primary_contact_id IS NOT NULL
+            OR (
+                COALESCE(companies.name_confirmed, 0) = 0
+                AND trim(COALESCE(companies.manual_note, '')) = ''
+                AND NOT EXISTS (
+                    SELECT 1 FROM company_shops cs
+                    WHERE cs.account_id = companies.account_id
+                      AND cs.company_id = companies.company_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM company_shipments sh
+                    WHERE sh.account_id = companies.account_id
+                      AND sh.company_id = companies.company_id
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM company_todos td
+                    WHERE td.account_id = companies.account_id
+                      AND td.company_id = companies.company_id
+                      AND td.source = 'manual'
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM company_logs lg
+                    WHERE lg.account_id = companies.account_id
+                      AND lg.company_id = companies.company_id
+                )
+            )
+        )
+        """
+    )
+
+    # 4. Reconcile primary_contact_id on remaining companies so it always points to a valid bound contact
+    conn.execute(
+        """
+        UPDATE companies
+        SET primary_contact_id = (
+            SELECT cc.contact_id
+            FROM company_contacts cc
+            WHERE cc.account_id = companies.account_id
+              AND cc.company_id = companies.company_id
+            ORDER BY cc.created_at ASC, cc.contact_id ASC
+            LIMIT 1
+        )
+        WHERE EXISTS (
+            SELECT 1 FROM company_contacts cc
+            WHERE cc.account_id = companies.account_id
+              AND cc.company_id = companies.company_id
+        )
+        AND (
+            primary_contact_id IS NULL
+            OR NOT EXISTS (
+                SELECT 1 FROM company_contacts cc2
+                WHERE cc2.account_id = companies.account_id
+                  AND cc2.company_id = companies.company_id
+                  AND cc2.contact_id = companies.primary_contact_id
+            )
+        )
+        """
+    )
+
+
 _MIGRATIONS = (
     (1, "001_archive.sql"),
     (2, "002_source_sync.sql"),
@@ -119,6 +400,9 @@ _MIGRATIONS = (
     (36, "035_contact_notes_and_company_links.sql"),
     (37, "036_purged_contacts.sql"),
     (38, "037_five_stage_and_wave_model.sql"),
+    (39, "038_company_bento_workspace.sql"),
+    (40, _migrate_v40_effective_comm_and_company_cleanup),
+    (41, _migrate_v41_structured_cargo_profile),
 )
 
 

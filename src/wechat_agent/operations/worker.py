@@ -126,28 +126,30 @@ def _fail_analysis(conn,operation,owner,code):
 
 
 def _complete_source(conn, operation, owner, result, *, ready=False, error_code="capability_not_ready"):
+    if not _owned(conn, operation, owner):
+        return False
+    targets = []
+    if operation.action == "sync_and_organize":
+        targets = conn.execute("""SELECT c.contact_id,c.role_version FROM contacts c
+            WHERE c.account_id=? AND c.role='merchant' AND c.is_self=0 AND c.identity_state='active'
+            AND (? IS NULL OR c.contact_id=?) AND EXISTS (
+                SELECT 1 FROM messages m WHERE m.account_id=c.account_id AND (m.sender_id=c.contact_id OR EXISTS(
+                    SELECT 1 FROM members s WHERE s.account_id=c.account_id AND s.contact_id=c.contact_id
+                    AND s.conversation_id=m.conversation_id))) ORDER BY c.contact_id""",
+            (operation.scope.account_id, operation.scope.contact_id, operation.scope.contact_id)).fetchall()
+    from ..contacts.scope import decisions
+    included = decisions(conn, operation.scope.account_id)
+    targets = [target for target in targets if included[target['contact_id']].included]
+    from ..source.coverage import assess_sync, OperationIssue
+    from .reports import OperationReport, ContactOutcome, save_report, load_report
+    pending_identity = set()
+    if not ready and operation.action == 'sync_and_organize':
+        unknown = {r[0] for r in conn.execute("SELECT contact_id FROM contacts WHERE account_id=? AND role='unknown' AND is_self=0 AND identity_state='active'", (operation.scope.account_id,))}
+        pending_identity = {c for c, d in included.items() if c in unknown and d.included and d.provisional and operation.scope.contact_id in (None, c)}
+    assessment = assess_sync(conn, operation.scope.account_id, {t['contact_id'] for t in targets} | pending_identity, result)
     with transaction(conn):
         if not _owned(conn, operation, owner):
             return False
-        targets = []
-        if operation.action == "sync_and_organize":
-            targets = conn.execute("""SELECT c.contact_id,c.role_version FROM contacts c
-                WHERE c.account_id=? AND c.role='merchant' AND c.is_self=0 AND c.identity_state='active'
-                AND (? IS NULL OR c.contact_id=?) AND EXISTS (
-                    SELECT 1 FROM messages m WHERE m.account_id=c.account_id AND (m.sender_id=c.contact_id OR EXISTS(
-                        SELECT 1 FROM members s WHERE s.account_id=c.account_id AND s.contact_id=c.contact_id
-                        AND s.conversation_id=m.conversation_id))) ORDER BY c.contact_id""",
-                (operation.scope.account_id, operation.scope.contact_id, operation.scope.contact_id)).fetchall()
-        from ..contacts.scope import decisions
-        included=decisions(conn,operation.scope.account_id)
-        targets=[target for target in targets if included[target['contact_id']].included]
-        from ..source.coverage import assess_sync,OperationIssue
-        from .reports import OperationReport,ContactOutcome,save_report,load_report
-        pending_identity=set()
-        if not ready and operation.action=='sync_and_organize':
-            unknown={r[0] for r in conn.execute("SELECT contact_id FROM contacts WHERE account_id=? AND role='unknown' AND is_self=0 AND identity_state='active'",(operation.scope.account_id,))}
-            pending_identity={c for c,d in included.items() if c in unknown and d.included and d.provisional and operation.scope.contact_id in (None,c)}
-        assessment=assess_sync(conn,operation.scope.account_id,{t['contact_id'] for t in targets}|pending_identity,result)
         missing={room for c in assessment.contacts.values() for room in c.failed_conversation_ids} - set(result.failed_conversations) - set(result.incomplete_conversations) - set(result.missing_conversations) - set(result.successful_conversations)
         if missing:
             result.total_conversations+=len(missing)
@@ -237,8 +239,7 @@ async def run_next(conn, services, *, account_id=None, on_claim=None):
                     on_progress=lambda value, target: _save_progress(conn, operation, owner, value, target))
             result.elapsed_ms = round((monotonic() - source_started) * 1000)
             from ..contacts.activity import refresh_activity
-            with transaction(conn):
-                refresh_activity(conn,operation.scope.account_id)
+            refresh_activity(conn, operation.scope.account_id)
         _save_progress(conn, operation, owner, result, None)
         if reused_source:
             with transaction(conn):

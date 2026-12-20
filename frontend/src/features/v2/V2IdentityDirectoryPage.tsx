@@ -24,6 +24,7 @@ import type {
   V2RoleUpdateResponse,
 } from "../../api/types";
 import { MessageBrowser } from "../messages/MessageBrowser";
+import { CompanySearchCombobox } from "./CompanySearchCombobox";
 import { formatBeijingShortTime } from "./beijingTime";
 import { formatStageLabel } from "./workspaceState";
 
@@ -60,7 +61,7 @@ export function V2IdentityDirectoryPage({
 }) {
   const account = settings.account_id;
   const [roleFilter, setRoleFilter] = useState<V2DirectoryRoleFilter>("all");
-  const [directOnly, setDirectOnly] = useState(true);
+  const [includeSilent, setIncludeSilent] = useState(false);
   const [query, setQuery] = useState("");
   const [data, setData] = useState<V2ContactDirectoryResponse | null>(null);
   const [busy, setBusy] = useState(false);
@@ -102,7 +103,7 @@ export function V2IdentityDirectoryPage({
     setBusy(true);
     const params = new URLSearchParams({
       account_id: account,
-      direct_only: directOnly ? "true" : "false",
+      direct_only: includeSilent ? "false" : "true",
     });
     request<V2ContactDirectoryResponse>(`/api/v2/contacts/directory?${params}`, {
       signal: controller.signal,
@@ -123,7 +124,7 @@ export function V2IdentityDirectoryPage({
         }
       });
     return () => controller.abort();
-  }, [account, directOnly, revision, reload]);
+  }, [account, revision, reload, includeSilent]);
 
   const filteredItems = useMemo(() => {
     const all = data?.items || [];
@@ -139,7 +140,7 @@ export function V2IdentityDirectoryPage({
           (item.display_name || "").toLowerCase().includes(needle) ||
           (item.copy_name || "").toLowerCase().includes(needle) ||
           (item.contact_note || "").toLowerCase().includes(needle) ||
-          (item.primary_display_name || "").toLowerCase().includes(needle) ||
+          (item.company_name || item.primary_display_name || "").toLowerCase().includes(needle) ||
           (item.preview_snippet || "").toLowerCase().includes(needle) ||
           (item.role_reason || "").toLowerCase().includes(needle) ||
           (item.suggested_reason || "").toLowerCase().includes(needle)
@@ -156,7 +157,21 @@ export function V2IdentityDirectoryPage({
 
   useEffect(() => {
     setRenderLimit(120);
-  }, [roleFilter, query, directOnly]);
+  }, [roleFilter, query, includeSilent]);
+
+  useEffect(() => {
+    setCheckedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const allowed = new Set(filteredItems.map((it) => it.contact_id));
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (allowed.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [filteredItems]);
 
   useEffect(() => {
     setActiveId((prev) => {
@@ -458,15 +473,22 @@ export function V2IdentityDirectoryPage({
           </div>
 
           <div className="ag-command-right">
-            <button
-              type="button"
-              className={`ag-stage-chip${directOnly ? " active" : ""}`}
-              onClick={() => setDirectOnly((v) => !v)}
-              title="默认过滤大群中从未直接互动过的潜水成员；关闭后可查看微信通讯录全量成员"
-            >
-              {directOnly && <Check size={12} />}
-              <span>仅直接沟通</span>
-            </button>
+            {((data?.hidden_silent_count ?? 0) > 0 || includeSilent) && (
+              <button
+                type="button"
+                aria-pressed={includeSilent}
+                className={`bento-btn ghost sm${includeSilent ? " is-active" : ""}`}
+                title="展开查看零发言群潜水员与仅打招呼账号，方便搜索并永久移除私人号"
+                onClick={() => setIncludeSilent((v) => !v)}
+              >
+                <span>
+                  含潜水/仅打招呼
+                  {!includeSilent && (data?.hidden_silent_count ?? 0) > 0
+                    ? ` (${data!.hidden_silent_count})`
+                    : ""}
+                </span>
+              </button>
+            )}
             <label className="ag-search compact">
               <Search size={14} />
               <input
@@ -555,7 +577,7 @@ export function V2IdentityDirectoryPage({
             <div className="ag-empty">
               <Users size={22} />
               <strong>暂无符合筛选条件的联系人</strong>
-              <p>可切换顶部身份分类，或关闭右上角「仅直接沟通」检索全量群成员。</p>
+              <p>可切换顶部身份分类或调整搜索关键词。</p>
             </div>
           ) : (
             <div className="ag-queue-list" role="listbox" aria-label="联系人列表">
@@ -593,12 +615,12 @@ export function V2IdentityDirectoryPage({
                       {!item.role_locked && item.role_source === "rule" && (
                         <span className="ag-dir-source">规则初筛</span>
                       )}
-                      {item.primary_display_name && (
-                        <span className="ag-mini-stage" title="已归并到同公司主联系人名下">
-                          同公司：{item.primary_display_name}
+                      {(item.company_name || item.primary_display_name) && (
+                        <span className="ag-mini-stage" title="当前所属公司档案">
+                          公司：{item.company_name || item.primary_display_name}
                         </span>
                       )}
-                      {item.stage && !item.primary_display_name && (
+                      {item.stage && !(item.company_name || item.primary_display_name) && (
                         <span className="ag-mini-stage">{formatStageLabel(item.stage)}</span>
                       )}
                       {item.is_suspected && (
@@ -750,10 +772,10 @@ export function V2IdentityDirectoryPage({
                     <span className="ag-wechat-subname">微信: {selected.copy_name}</span>
                   )}
                   <span className="ag-mini-stage">{ROLE_LABELS[selected.role]}</span>
-                  {selected.primary_display_name ? (
+                  {(selected.company_name || selected.primary_display_name) ? (
                     <span className="ag-company-member-pill">
                       <Building2 size={11} />
-                      已归并至：{selected.primary_display_name}
+                      所属公司：{selected.company_name || selected.primary_display_name}
                     </span>
                   ) : (
                     selected.stage && <span className="ag-pill p2">{formatStageLabel(selected.stage)}</span>
@@ -781,9 +803,9 @@ export function V2IdentityDirectoryPage({
                     <button
                       type="button"
                       className="ag-btn solid"
-                      onClick={() => onOpenInWorkspace(selected.primary_contact_id || selected.contact_id)}
+                      onClick={() => onOpenInWorkspace(selected.company_id || selected.primary_contact_id || selected.contact_id)}
                     >
-                      在工作台跟进
+                      查看公司档案
                       <ArrowUpRight size={14} />
                     </button>
                   )}
@@ -827,6 +849,39 @@ export function V2IdentityDirectoryPage({
                 </div>
               )}
 
+              {selected.role === "merchant" && (data?.companies?.length ?? 0) > 0 && (
+                <div className="bento-quick-form" style={{ padding: "0 18px 10px" }}>
+                  <span className="bento-asset-sub">
+                    当前归属公司：<strong>{selected.company_name || "自动种子档案"}</strong>
+                  </span>
+                  <div style={{ flex: 1, minWidth: 220, maxWidth: 340 }}>
+                    <CompanySearchCombobox
+                      ariaLabel="将该商家联系人归入指定公司"
+                      placeholder="搜索公司名归并该联系人…"
+                      clearOnSelect
+                      options={(data?.companies || []).map((co) => ({
+                        id: co.company_id,
+                        label: co.company_name,
+                        badge: co.stage,
+                      }))}
+                      onSelect={(targetCoId) => {
+                        if (!targetCoId || !account) return;
+                        void request(`/api/v2/companies/${encodeURIComponent(targetCoId)}/contacts`, {
+                          method: "POST",
+                          body: JSON.stringify({ account_id: account, contact_id: selected.contact_id }),
+                        })
+                          .then(() => {
+                            setReload((v) => v + 1);
+                            onRoleChanged();
+                            notify("已将该联系人归入目标公司");
+                          })
+                          .catch((err) => notify(messageFor(err)));
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="ag-inspector-messages">
                 <MessageBrowser
                   key={`${account}:${selected.contact_id}`}
@@ -834,6 +889,7 @@ export function V2IdentityDirectoryPage({
                   revision={revision}
                   visible
                   jumpTarget={null}
+                  compact
                 />
               </div>
             </div>

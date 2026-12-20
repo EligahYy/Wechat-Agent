@@ -148,14 +148,46 @@ def derive_activity(conn, account):
 
 
 def refresh_activity(conn, account):
+    from ..source.repository import transaction
+
     people, activity, generation = derive_activity(conn, account)
-    conn.execute("DELETE FROM contact_activity WHERE account_id=?", (account,))
-    conn.executemany(
-        "INSERT INTO contact_activity(account_id,contact_id,generation,value_json) VALUES(?,?,?,?)",
-        [(account, key, generation, json.dumps(value)) for key, value in activity.items()],
-    )
-    conn.execute(
-        "INSERT INTO scope_activity_generation(account_id,generation) VALUES(?,?) "
-        "ON CONFLICT(account_id) DO UPDATE SET generation=excluded.generation",
-        (account, generation),
-    )
+    saved = conn.execute(
+        "SELECT generation FROM scope_activity_generation WHERE account_id=?",
+        (account,),
+    ).fetchone()
+    if saved and saved[0] == generation:
+        existing_cnt = conn.execute(
+            "SELECT COUNT(*) FROM contact_activity WHERE account_id=?",
+            (account,),
+        ).fetchone()[0]
+        if existing_cnt == len(activity):
+            return
+
+    rows_to_write = [(account, key, generation, json.dumps(value)) for key, value in activity.items()]
+
+    def _apply_writes() -> None:
+        live_cids = {
+            r[0]
+            for r in conn.execute(
+                "SELECT contact_id FROM contacts WHERE account_id=?",
+                (account,),
+            ).fetchall()
+        }
+        safe_rows = [row for row in rows_to_write if row[1] in live_cids]
+        conn.execute("DELETE FROM contact_activity WHERE account_id=?", (account,))
+        if safe_rows:
+            conn.executemany(
+                "INSERT INTO contact_activity(account_id,contact_id,generation,value_json) VALUES(?,?,?,?)",
+                safe_rows,
+            )
+        conn.execute(
+            "INSERT INTO scope_activity_generation(account_id,generation) VALUES(?,?) "
+            "ON CONFLICT(account_id) DO UPDATE SET generation=excluded.generation",
+            (account, generation),
+        )
+
+    if conn.in_transaction:
+        _apply_writes()
+    else:
+        with transaction(conn):
+            _apply_writes()

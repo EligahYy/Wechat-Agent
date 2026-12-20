@@ -217,7 +217,12 @@ def purge_contacts(
                     dynamic_conv_fks.append((tbl, from_col))
 
         for cid in cleaned:
-            # 1. Detach from any same-company link cluster so surviving merchant members promote cleanly
+            # 1. Detach from company_contacts (Schema 39) & legacy merchant_company_links so surviving members promote cleanly
+            if "companies" in tables and "company_contacts" in tables:
+                from .companies_service import handle_purged_contact_in_companies
+                promoted_co = handle_purged_contact_in_companies(conn, account_id, cid, now=ts)
+                if promoted_co and promoted_co not in cleaned and promoted_co not in promoted_primary_ids:
+                    promoted_primary_ids.append(promoted_co)
             if "merchant_company_links" in tables:
                 promoted = detach_contact_from_company_on_non_merchant(conn, account_id, cid, now=ts)
                 if promoted and promoted not in cleaned and promoted not in promoted_primary_ids:

@@ -14,21 +14,19 @@ from typing import Callable
 import uuid
 
 from ..accounts import AccountError, selected_account
-from ..contacts.classifier import classify_unknown_contacts_short_conn
 from ..contacts.scope import decisions as scope_decisions
-from ..model.contracts import ModelCallError
 from ..model.credentials import CredentialStore
 from ..model.settings import read_saved
 from ..operations.contracts import OperationScope
 from ..operations.service import OperationError, control_operation, create_operation, get_operation
 from ..source.adapter import SourceError
-from ..source.contracts import ContactKey
 from ..storage.db import open_existing_db
-from .auto_patrol import admit_private_contacts, run_preshipment_patrol, seed_new_merchant_icebreaks
+from .auto_patrol import admit_private_contacts, run_preshipment_patrol
 from .company_links import load_company_link_maps
 from .context_loader import batch_merchant_signals
 from .shipment_scanner import backfill_merchant_shipments
-from .summarizer import CURRENT_ANALYSIS_VERSION, refresh_merchant_card_short_conn
+from .rolling_engine import run_company_rolling_pipeline_short_conn, seed_offline_company_signals
+from .summarizer import CURRENT_ANALYSIS_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -501,103 +499,30 @@ class AutoPipelineCoordinator:
                 if not self._should_continue(account_id, manual=manual):
                     return self.status_snapshot(account_id)
 
-                # Step 2: 0-Token deterministic pass
+                # Step 2: 0-Token deterministic company-level EU-FH & substantive inquiry signal pass (no greeting-only admission)
                 self._phase = "patrol"
                 model_ready = False
                 with closing(open_existing_db(self.database_path)) as conn:
-                    adm = admit_private_contacts(conn, account_id)
-                    bf = backfill_merchant_shipments(conn, account_id)
-                    pt = run_preshipment_patrol(conn, account_id)
+                    seed_res = seed_offline_company_signals(conn, account_id)
                     saved_model, _ = read_saved(conn, account_id)
                     model_ready = bool(saved_model)
 
-                summary["private_admitted"] += adm["admitted"]
-                summary["orders_inserted"] += bf["orders_inserted"]
-                summary["patrol_todos"] += pt["intent_todos_created"] + pt["provider_timeout_todos_created"] + pt["icebreak_followups_created"] + pt["quote_followups_created"] + pt["paused_woken"]
+                summary["orders_inserted"] += seed_res["orders_captured"]
+                summary["patrol_todos"] += seed_res["todos_seeded"]
 
-                # Step 3: AI role classification (speakers only) + dirty merchant refresh
+                # Step 3: Schema 39 L1+L2 Company Rolling-Memory Engine (replaces legacy contact-level LLM loops)
                 if model_ready and self._should_continue(account_id, manual=manual):
-                    self._phase = "classify"
+                    self._phase = "refresh_cards"
                     creds = (
                         getattr(self.services, "credentials", None)
                         or getattr(self.services, "credential_store", None)
                         or CredentialStore()
                     )
-                    new_merchant_ids: list[str] = []
-                    for _ in range(10):
-                        if not self._should_continue(account_id, manual=manual):
-                            break
-                        c_res = await classify_unknown_contacts_short_conn(
-                            self.database_path,
-                            account_id,
-                            creds,
-                            limit=100,
-                            require_direct_communication=True,
-                        )
-                        added_roles = c_res["rule_updated"] + c_res["ai_updated"]
-                        summary["roles_updated"] += added_roles
-                        new_merchant_ids.extend(c_res.get("new_merchant_ids") or [])
-                        if c_res["remaining"] == 0 or c_res["scanned"] == 0 or c_res["failed_batches"] > 0:
-                            break
-
-                    if summary["roles_updated"] > 0 and self._should_continue(account_id, manual=manual):
-                        with closing(open_existing_db(self.database_path)) as conn:
-                            bf2 = backfill_merchant_shipments(conn, account_id)
-                            summary["orders_inserted"] += bf2["orders_inserted"]
-
-                    self._phase = "refresh_cards"
-                    with closing(open_existing_db(self.database_path, readonly=True)) as conn, conn:
-                        conn.execute("BEGIN")
-                        dirty_ids = find_dirty_merchants(conn, account_id)
-
-                    self._remaining_cards = len(dirty_ids)
-                    sem = asyncio.Semaphore(3)
-                    chunk_size = 20
-                    for i in range(0, len(dirty_ids), chunk_size):
-                        if not self._should_continue(account_id, manual=manual):
-                            break
-                        chunk = dirty_ids[i : i + chunk_size]
-                        chunk_ok = 0
-
-                        async def _refresh_one(cid: str) -> None:
-                            nonlocal chunk_ok
-                            if not self._should_continue(account_id, manual=manual):
-                                return
-                            async with sem:
-                                if not self._should_continue(account_id, manual=manual):
-                                    return
-                                try:
-                                    await refresh_merchant_card_short_conn(
-                                        self.database_path,
-                                        ContactKey(account_id=account_id, contact_id=cid),
-                                        creds,
-                                        force=False,
-                                    )
-                                    chunk_ok += 1
-                                except ModelCallError as exc:
-                                    logger.debug("auto-pipeline card refresh skipped (%s): %s", cid, exc)
-                                except Exception:
-                                    logger.debug("auto-pipeline card refresh error (%s)", cid, exc_info=True)
-                                finally:
-                                    self._remaining_cards = max(0, self._remaining_cards - 1)
-
-                        await asyncio.gather(*(_refresh_one(cid) for cid in chunk))
-                        summary["cards_refreshed"] += chunk_ok
-                        if chunk_ok > 0 and (i + chunk_size) < len(dirty_ids):
-                            self._completed_seq += 1
-
-                    if self._should_continue(account_id, manual=manual):
-                        with closing(open_existing_db(self.database_path)) as conn:
-                            seeded = seed_new_merchant_icebreaks(conn, account_id, new_merchant_ids)
-                            pt2 = run_preshipment_patrol(conn, account_id)
-                            summary["patrol_todos"] += (
-                                seeded["seeded"]
-                                + pt2["intent_todos_created"]
-                                + pt2["provider_timeout_todos_created"]
-                                + pt2["icebreak_followups_created"]
-                                + pt2["quote_followups_created"]
-                                + pt2["paused_woken"]
-                            )
+                    roll_res = await run_company_rolling_pipeline_short_conn(
+                        self.database_path, account_id, creds
+                    )
+                    summary["cards_refreshed"] += roll_res.get("companies_refreshed", 0)
+                    summary["roles_updated"] += roll_res.get("companies_seeded", 0)
 
                 self._last_summary = summary
                 self._last_completed_at = _utc_now_iso()

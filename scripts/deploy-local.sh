@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# EU Desk (macOS 本地版 v1.0.1) 一键部署安装入口脚本
+# 半托头程CRM (macOS 本地版 v1.0.1) 一键部署安装入口脚本
 # 用法示例:
 #   bash scripts/deploy-local.sh                           # 自动探测当前登录微信 wxid 并一键部署
 #   bash scripts/deploy-local.sh --pypi-mirror tuna        # 使用清华 PyPI 镜像（3.12 保留 SHA-256 哈希防篡改校验）

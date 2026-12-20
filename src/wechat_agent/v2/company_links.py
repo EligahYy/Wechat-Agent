@@ -19,7 +19,16 @@ from .follow_up_rules import clear_presales_ai_todos, normalize_stage
 def atomic_transaction(conn: sqlite3.Connection):
     """Run multi-table company mutations atomically (BEGIN IMMEDIATE at top level, SAVEPOINT if nested)."""
     if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
+        import time
+        for attempt in range(8):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" not in msg and "busy" not in msg) or attempt == 7:
+                    raise
+                time.sleep(min(0.4, 0.04 * (attempt + 1)))
         try:
             yield
             conn.commit()

@@ -137,8 +137,8 @@ def test_auto_pipeline_coordinator_runs_cycle_offline_tolerantly(tmp_path):
     snap = asyncio.run(coord.run_cycle("acc1"))
     assert snap["running"] is False
     assert snap["completed_seq"] == 1
-    assert snap["last_summary"]["private_admitted"] == 1
+    assert snap["last_summary"]["private_admitted"] == 0
 
     conn = open_db(db_path)
-    assert conn.execute("SELECT role FROM contacts WHERE contact_id='c_friend'").fetchone()[0] == "merchant"
+    assert conn.execute("SELECT role FROM contacts WHERE contact_id='c_friend'").fetchone()[0] == "unknown"
     conn.close()

@@ -1,7 +1,8 @@
 import { Toast } from "../components/Toast";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  LayoutDashboard,
+  Building2,
+  ListTodo,
   Settings as SettingsIcon,
   Sun,
   Moon,
@@ -9,6 +10,8 @@ import {
   Pause,
   Play,
   AlertTriangle,
+  PanelLeftClose,
+  PanelLeftOpen,
   Users,
 } from "lucide-react";
 import { MotionConfig, motion } from "motion/react";
@@ -19,18 +22,65 @@ import type {
   V2AutoPipelineStatus,
   V2SourceLiveStatus,
 } from "../api/types";
-import { V2WorkspacePage } from "../features/v2/V2WorkspacePage";
+import type { MessageJumpTarget } from "../features/messages/MessageBrowser";
+import {
+  CompanyArchivePage,
+  type CompanyArchiveViewState,
+} from "../features/v2/CompanyArchivePage";
+import { CompanyBentoRoom } from "../features/v2/CompanyBentoRoom";
+import { CompanyChatDrawer } from "../features/v2/CompanyChatDrawer";
+import {
+  WorkspaceOverviewPage,
+  type TodoOverviewViewState,
+} from "../features/v2/WorkspaceOverviewPage";
 import { V2IdentityDirectoryPage } from "../features/v2/V2IdentityDirectoryPage";
 import { evaluateAutoPipelineTransition } from "../features/v2/workspaceState";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { useOperations } from "./useOperations";
 
 export function App() {
-  const [focusContactId, setFocusContactId] = useState<string | null>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("eu-desk-sidebar-collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("eu-desk-sidebar-collapsed", next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
+  const [returnToPage, setReturnToPage] = useState<"todos" | "companies">("companies");
+  const [activeCompanyId, setActiveCompanyId] = useState<string | null>(null);
+  const [companyQueueIds, setCompanyQueueIds] = useState<string[]>([]);
+  const [todoViewState, setTodoViewState] = useState<TodoOverviewViewState>({
+    activeTab: "immediate",
+    userPickedTab: false,
+    query: "",
+    scrollY: 0,
+    anchorCompanyId: null,
+    steppedInDetail: false,
+    cachedFeed: null,
+  });
+  const [archiveViewState, setArchiveViewState] = useState<CompanyArchiveViewState>({
+    stageFilter: "all",
+    query: "",
+    scrollY: 0,
+    anchorCompanyId: null,
+    steppedInDetail: false,
+    cachedCompanies: null,
+  });
+  const lastAccountIdRef = useRef<string | null>(null);
+  const [chatDrawer, setChatDrawer] = useState<{ open: boolean; companyId: string | null; companyName: string; jumpTarget: MessageJumpTarget | null }>({ open: false, companyId: null, companyName: "", jumpTarget: null });
   const [settings, setSettings] = useState<AppSettings | null>(null),
     [loadError, setLoadError] = useState(""),
     [prefError, setPrefError] = useState(""),
-    [page, setPage] = useState<"workspace" | "contacts" | "settings">("workspace"),
+    [page, setPage] = useState<"todos" | "companies" | "contacts" | "settings">("todos"),
     [revision, setRevision] = useState(0),
     [syncCompletedSeq, setSyncCompletedSeq] = useState(0),
     [saving, setSaving] = useState(false),
@@ -60,6 +110,30 @@ export function App() {
 
   const [sourceLive, setSourceLive] = useState<V2SourceLiveStatus | null>(null);
   const [dismissedWarningMsg, setDismissedWarningMsg] = useState("");
+
+  useEffect(() => {
+    const accountId = settings?.account_id || null;
+    if (lastAccountIdRef.current !== null && lastAccountIdRef.current !== accountId) {
+      setTodoViewState({
+        activeTab: "immediate",
+        userPickedTab: false,
+        query: "",
+        scrollY: 0,
+        anchorCompanyId: null,
+        steppedInDetail: false,
+        cachedFeed: null,
+      });
+      setArchiveViewState({
+        stageFilter: "all",
+        query: "",
+        scrollY: 0,
+        anchorCompanyId: null,
+        steppedInDetail: false,
+        cachedCompanies: null,
+      });
+    }
+    lastAccountIdRef.current = accountId;
+  }, [settings?.account_id]);
 
   useEffect(() => {
     const accountId = settings?.account_id;
@@ -311,22 +385,31 @@ export function App() {
       reducedMotion={effectiveReduceMotion ? "always" : "user"}
       skipAnimations={effectiveReduceMotion}
     >
-      <div className="app-shell">
-        <aside className="sidebar">
+      <div className={`app-shell${sidebarCollapsed ? " is-sidebar-collapsed" : ""}`}>
+        <aside className={`sidebar${sidebarCollapsed ? " is-collapsed" : ""}`}>
           <div className="brand ag-brand">
-            <span className="ag-logo-mark" aria-hidden="true" data-brand-mark="EU">
-              <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
+            <span className="ag-logo-mark temu-mark" aria-hidden="true" data-brand-mark="TEMU">
+              <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+                <path d="M5.6 6.2h2.2l.8 2.1-.9.7.9 3.6H4.8l.9-3.6-.9-.7.8-2.1Z" fill="#FFFFFF" />
                 <path
-                  d="M13.2 9.6H5.2V22.4H13.2M5.2 16H11.8"
-                  stroke="currentColor"
-                  strokeWidth="2.9"
+                  d="M11.6 10.2c0-1.5 1.2-2.6 2.7-2.6h1.2l.9-1.4 1 .8-.6 1.5c.4.5.6 1.1.6 1.7v2.4h-1.4v-1.6h-3v1.6h-1.4v-2.4Zm-0.5 2.7c1.9.8 4.6.8 6.5 0"
+                  stroke="#FFFFFF"
+                  strokeWidth="1.15"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path d="M19.5 8.1l1.4 2.6h2.1c.7 0 1.2.5 1.2 1.1v.8h-3.6l-1.3-1.8v1.8h-1.1V8.1h1.3Z" fill="#FFFFFF" />
+                <path
+                  d="M25.4 8.2h3.4l.4 4.4h-4.2l.4-4.4Zm.8 0v-.7a.9.9 0 0 1 1.8 0v.7"
+                  stroke="#FFFFFF"
+                  strokeWidth="1.15"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
                 <path
-                  d="M18 9.6V18A4.4 4.4 0 0 0 26.8 18V9.6"
-                  stroke="currentColor"
-                  strokeWidth="2.9"
+                  d="M3.6 17.4h5.2M6.2 17.4v7.4M10.4 17.4h4.4M10.4 21.1h3.8M10.4 24.8h4.4M10.4 17.4v7.4M16.8 24.8v-7.4l2.5 4.4 2.5-4.4v7.4M24.2 17.4v4.7a2.3 2.3 0 0 0 4.6 0v-4.7"
+                  stroke="#FFFFFF"
+                  strokeWidth="2.05"
                   strokeLinecap="round"
                   strokeLinejoin="round"
                 />
@@ -334,15 +417,25 @@ export function App() {
             </span>
             <div className="ag-brand-copy">
               <div className="ag-brand-title">
-                <strong>EU Desk</strong>
+                <strong>半托头程CRM</strong>
               </div>
-              <small>头程促单工作台</small>
+              <small>欧区头程跟进工作台</small>
             </div>
+            <button
+              type="button"
+              className="ag-sidebar-collapse-btn"
+              aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+              title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+              onClick={toggleSidebarCollapsed}
+            >
+              {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+            </button>
           </div>
           <nav aria-label="主导航">
             {(
               [
-                { value: "workspace", label: "工作台", icon: LayoutDashboard },
+                { value: "todos", label: "跟进待办", icon: ListTodo },
+                { value: "companies", label: "公司档案", icon: Building2 },
                 { value: "contacts", label: "联系人身份", icon: Users },
                 { value: "settings", label: "设置", icon: SettingsIcon },
               ] as const
@@ -351,8 +444,17 @@ export function App() {
                 type="button"
                 className="nav-button"
                 key={item.value}
+                aria-label={item.label}
+                title={sidebarCollapsed ? item.label : undefined}
                 aria-current={page === item.value ? "page" : undefined}
-                onClick={() => setPage(item.value)}
+                onClick={() => {
+                  setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev));
+                  if (item.value === "companies") {
+                    setActiveCompanyId(null);
+                    setReturnToPage("companies");
+                  }
+                  setPage(item.value);
+                }}
               >
                 {page === item.value && (
                   <motion.span
@@ -363,7 +465,7 @@ export function App() {
                 )}
                 <span>
                   <item.icon size={19} />
-                  {item.label}
+                  <span className="ag-nav-label">{item.label}</span>
                 </span>
               </button>
             ))}
@@ -392,11 +494,11 @@ export function App() {
                 <button
                   type="button"
                   className="ag-sidebar-status ag-sidebar-status-btn"
-                  title={titleTip}
+                  title={`${statusText} · ${titleTip}`}
                   onClick={() => setPage("settings")}
                 >
                   <span className={`ag-status-dot${dotClass}`} />
-                  <span>{statusText}</span>
+                  <span className="ag-status-label">{statusText}</span>
                 </button>
               );
             })()}
@@ -524,21 +626,135 @@ export function App() {
             );
             return (
               <>
-                <div
-                  hidden={page !== "workspace"}
-                  className={page === "workspace" ? "page-enter" : undefined}
-                >
-                  <V2WorkspacePage
-                    settings={settings}
-                    revision={revision}
-                    syncCompletedSeq={syncCompletedSeq}
-                    focusContactId={focusContactId}
-                    onFocusConsumed={() => setFocusContactId(null)}
-                    onOpenDirectory={() => setPage("contacts")}
-                    autoSyncControl={autoSyncControls}
-                    notify={setToast}
-                  />
-                </div>
+                {page === "todos" && (
+                  <div className="page-enter">
+                    <WorkspaceOverviewPage
+                      settings={settings}
+                      revision={revision}
+                      viewState={todoViewState}
+                      onViewStateChange={(patch) =>
+                        setTodoViewState((prev) => ({ ...prev, ...patch }))
+                      }
+                      onOpenCompany={(coId, qIds = []) => {
+                        setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev));
+                        setCompanyQueueIds(qIds.length > 0 ? qIds : [coId]);
+                        setReturnToPage("todos");
+                        setActiveCompanyId(coId);
+                        setPage("companies");
+                        try {
+                          window.scrollTo(0, 0);
+                        } catch {}
+                      }}
+                      onPreviewEvidence={(coId, coName, target) =>
+                        setChatDrawer({
+                          open: true,
+                          companyId: coId,
+                          companyName: coName,
+                          jumpTarget: target,
+                        })
+                      }
+                      onCloseEvidence={() =>
+                        setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev))
+                      }
+                      autoSyncControl={autoSyncControls}
+                      notify={setToast}
+                    />
+                  </div>
+                )}
+                {page === "companies" && (
+                  <div className="page-enter">
+                    {activeCompanyId ? (
+                      <CompanyBentoRoom
+                        key={activeCompanyId}
+                        settings={settings}
+                        companyId={activeCompanyId}
+                        queueIds={companyQueueIds}
+                        revision={revision}
+                        backLabel={returnToPage === "todos" ? "返回跟进待办" : "返回公司档案"}
+                        onBack={() => {
+                          setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev));
+                          setActiveCompanyId(null);
+                          if (returnToPage === "todos") {
+                            setPage("todos");
+                          }
+                        }}
+                        onCloseChat={() =>
+                          setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev))
+                        }
+                        onNavigateCompany={(nextId) => {
+                          setActiveCompanyId(nextId);
+                          if (returnToPage === "todos") {
+                            setTodoViewState((prev) => ({
+                              ...prev,
+                              anchorCompanyId: nextId,
+                              steppedInDetail: true,
+                            }));
+                          } else {
+                            setArchiveViewState((prev) => ({
+                              ...prev,
+                              anchorCompanyId: nextId,
+                              steppedInDetail: true,
+                            }));
+                          }
+                          setChatDrawer((prev) =>
+                            prev.open
+                              ? { ...prev, companyId: nextId, jumpTarget: null }
+                              : prev,
+                          );
+                          try {
+                            window.scrollTo(0, 0);
+                          } catch {}
+                        }}
+                        onCompanyLoaded={(loadedName) => {
+                          setChatDrawer((prev) =>
+                            prev.open && prev.companyId === activeCompanyId && prev.companyName !== loadedName
+                              ? { ...prev, companyName: loadedName }
+                              : prev,
+                          );
+                        }}
+                        onCompanyDeleted={(delId) => {
+                          const remaining = companyQueueIds.filter((id) => id !== delId);
+                          setCompanyQueueIds(remaining);
+                          setActiveCompanyId(null);
+                          setChatDrawer((prev) => (prev.companyId === delId ? { ...prev, open: false } : prev));
+                          setRevision((v) => v + 1);
+                          if (returnToPage === "todos") {
+                            setPage("todos");
+                          }
+                        }}
+                        onOpenChat={(target = null, coName = "公司沟通原文") =>
+                          setChatDrawer({
+                            open: true,
+                            companyId: activeCompanyId,
+                            companyName: coName,
+                            jumpTarget: target,
+                          })
+                        }
+                        autoSyncControl={autoSyncControls}
+                        notify={setToast}
+                      />
+                    ) : (
+                      <CompanyArchivePage
+                        settings={settings}
+                        revision={revision}
+                        viewState={archiveViewState}
+                        onViewStateChange={(patch) =>
+                          setArchiveViewState((prev) => ({ ...prev, ...patch }))
+                        }
+                        onOpenCompany={(coId, qIds = []) => {
+                          setCompanyQueueIds(qIds.length > 0 ? qIds : [coId]);
+                          setReturnToPage("companies");
+                          setActiveCompanyId(coId);
+                          try {
+                            window.scrollTo(0, 0);
+                          } catch {}
+                        }}
+                        autoSyncControl={autoSyncControls}
+                        notify={setToast}
+                      />
+                    )}
+                  </div>
+                )}
                 {page === "contacts" && (
                   <div className="page-enter">
                     <V2IdentityDirectoryPage
@@ -547,15 +763,30 @@ export function App() {
                       onRoleChanged={() => {
                         setRevision((v) => v + 1);
                       }}
-                      onOpenInWorkspace={(cid) => {
-                        setFocusContactId(cid);
-                        setPage("workspace");
+                      onOpenInWorkspace={(targetCompanyId) => {
+                        setReturnToPage("companies");
+                        if (targetCompanyId && targetCompanyId.startsWith("cmp_")) {
+                          setCompanyQueueIds([targetCompanyId]);
+                          setActiveCompanyId(targetCompanyId);
+                        } else {
+                          setActiveCompanyId(null);
+                        }
+                        setPage("companies");
                       }}
                       autoSyncControl={autoSyncControls}
                       notify={setToast}
                     />
                   </div>
                 )}
+                <CompanyChatDrawer
+                  open={chatDrawer.open && (page === "todos" || page === "companies")}
+                  accountId={settings.account_id || ""}
+                  companyId={chatDrawer.companyId}
+                  companyName={chatDrawer.companyName}
+                  revision={revision}
+                  jumpTarget={chatDrawer.jumpTarget}
+                  onClose={() => setChatDrawer((prev) => ({ ...prev, open: false }))}
+                />
               </>
             );
           })()}
