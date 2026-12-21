@@ -25,13 +25,45 @@ BOT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+_COMMON_DOMAIN_TLDS = {
+    "com", "cn", "net", "org", "de", "uk", "fr", "it", "es", "eu", "co", "io",
+    "vip", "shop", "store", "ltd", "inc", "top", "cc", "hk", "tw", "jp", "us",
+    "pl", "nl", "be", "cz", "ru", "au", "ca", "biz", "info", "me", "xyz",
+    "online", "site", "tech", "club", "work", "app", "ai", "gov", "edu",
+}
+
+_EXPLICIT_SELLER_GUARD_RE = re.compile(
+    r"(?:^(?:商家|卖家|客户|工厂)[\s\-_—:：·|｜]|店铺|旗舰店|专营店|专卖店)",
+    re.IGNORECASE,
+)
+
+_SELLER_PRODUCT_GUARD_RE = re.compile(
+    r"(?:电气|电器|灯具|灯饰|家具|家居|厨具|服饰|服装|玩具|五金|工具|电子|数码|百货|箱包|汽配|卫浴|美妆|宠物|户外|运动)"
+)
+
+_PLATFORM_ROLE_TAG_RE = re.compile(
+    r"(?:"
+    r"(?:^|[^A-Za-z])temu[\s\-_—·|｜:：]*[\u4e00-\u9fffA-Za-z]"
+    r"|(?:半模式|全模式|半托管|全托管)?\s*\+?\s*站点咨询"
+    r"|邀请码\s*[:：]\s*[A-Za-z0-9]{4,}"
+    r"|招商经理|招商运营|招商小二|类目小二|类目运营|核价小二|品控小二|买手小二|平台买手|官方买手|欧区买手|英区买手|美区买手"
+    r"|(?:^|[\s\-_—·|｜/（(])买手(?:$|[\s\-_—·|｜/)）])"
+    r")",
+    re.IGNORECASE,
+)
+
+_PROVIDER_ROLE_TAG_RE = re.compile(
+    r"(?:国际物流|货运代理|国际货运|跨境物流|报关行|清关行)",
+    re.IGNORECASE,
+)
+
 CLASSIFY_PROMPT = """你是跨境电商“欧区半托管头程备货”业务助手，负责根据微信联系人的备注、昵称、所在群聊、近期发言及直接互动上下文（direct_context），识别其真实业务身份。
 
 身份定义（role 只能选其一）：
 - merchant：跨境电商卖家/商家/工厂/贸易商（有发货、头程备货、海外仓入仓、询价需求，或由平台同事/买手拉群介绍来对接欧区头程的卖家，即便卖家本人暂未发言仅被 @ 介绍）
 - provider：物流货代、报关行、海外仓服务商、同行物流销售、发面单/客服人员
-- platform：平台官方运营、买手、招商经理、类目小二（如负责拉群介绍商家的平台同事、TEMU/TikTok/Amazon 官方人员）
-- unknown：生活好友、非头程相关的内部闲聊、广告号、信息不足无法判断
+- platform：平台官方运营、买手、招商经理、类目小二（如负责拉群介绍商家的平台同事、TEMU/TikTok/Amazon 官方人员；常见特征包括花名工号 `xxx.yyy` 或 `姓名(xxx.yy)`、昵称带 `半模式+站点咨询` / `邀请码：xxx` / `XX日出差 信息稍晚回`、或在买手拉的大群里审批加站/核价/拉头程同事对接）
+- unknown：生活好友、非头程相关的内部闲聊、广告号、大群零线索旁观者、信息不足无法判断
 
 置信度定义（confidence）：
 - high：备注/群名/发言/拉群介绍上下文中有明确证据可确认身份
@@ -39,8 +71,8 @@ CLASSIFY_PROMPT = """你是跨境电商“欧区半托管头程备货”业务�
 - low：几乎无有效线索
 
 规则：
-1. 结合 direct_context 区分拉群角色：在三方对接群中，发起拉群介绍“@某总 对接欧区头程”的通常是 platform（买手/平台同事），报物流价格/自称物流服务商的是 provider，被介绍有备货发货需求的客户是 merchant。
-2. 严禁臆测；证据不足时必须给 role="unknown" 或 confidence="low"。
+1. 结合 direct_context 区分拉群角色：在三方或买手拉的多人大群中，发起拉群介绍“@某总 对接欧区头程”、解答开站/半模式/核价的均是 platform（买手/平台同事），**绝不能**因为群名叫“工业-某公司xxx”就把群内所有成员都标成 merchant！报物流价格/自称物流服务商的是 provider，只有真正作为买方货主的卖家才是 merchant。
+2. 严禁臆测；在多人的买手群里若某人未表达自家货盘发货需求且无商家备注证据，必须给 role="unknown" 或 confidence="low"。
 3. 若对方明显是发面单机器人、自动通知号、广告号或与跨境头程业务完全无关的生活好友，可设 exclude_scope=true。
 4. reason 用 15 字以内简述判断依据（例如：“买手拉群对接德国头程卖家”）。
 
@@ -62,16 +94,57 @@ def is_bot_name(name: str | None) -> bool:
     return bool(BOT_NAME_RE.search(cleaned))
 
 
+def is_platform_staff_name(name: str | None) -> bool:
+    cleaned = (name or "").strip()
+    if not cleaned or is_bot_name(cleaned) or _EXPLICIT_SELLER_GUARD_RE.search(cleaned):
+        return False
+    # 1) PDD / Temu internal lowercase dot-handle: `aoe.yu` or `胡曜阳 (hry.hu)` (excluding web domains `.com`, `.de`, etc.)
+    lead_dot = re.match(r"^([a-z]{2,12})\.([a-z]{2,15})(?:$|[\s\-_—·|｜(（])", cleaned)
+    if lead_dot and lead_dot.group(2).lower() not in _COMMON_DOMAIN_TLDS:
+        return True
+    for paren_dot in re.finditer(r"[（(]\s*([a-z]{2,12})\.([a-z]{2,15})\s*[)）]", cleaned):
+        if paren_dot.group(2).lower() not in _COMMON_DOMAIN_TLDS:
+            return True
+    # 2) Explicit Temu / buyer / station-consult / invitation-code role signatures
+    if _PLATFORM_ROLE_TAG_RE.search(cleaned):
+        return True
+    return False
+
+
+def is_logistics_provider_name(name: str | None) -> bool:
+    cleaned = (name or "").strip()
+    if (
+        not cleaned
+        or is_bot_name(cleaned)
+        or _EXPLICIT_SELLER_GUARD_RE.search(cleaned)
+        or _SELLER_PRODUCT_GUARD_RE.search(cleaned)
+    ):
+        return False
+    return bool(_PROVIDER_ROLE_TAG_RE.search(cleaned))
+
+
 def classify_by_rules(
     display_name: str,
     recent_texts: list[str] | None = None,
 ) -> RuleDecision | None:
-    """0-Token 硬规则预筛：命中明显机器人/自动发面单客服账号直接归类。"""
+    """0-Token 硬规则预筛：命中明显机器人、平台买手/运营工号或明确货代标识直接归类。"""
     if is_bot_name(display_name):
         return RuleDecision(
             role="provider",
             reason="规则识别：机器人/自动客服",
             exclude_scope=True,
+        )
+    if is_platform_staff_name(display_name):
+        return RuleDecision(
+            role="platform",
+            reason="规则识别：平台买手/运营同事",
+            exclude_scope=False,
+        )
+    if is_logistics_provider_name(display_name):
+        return RuleDecision(
+            role="provider",
+            reason="规则识别：头程物流服务商",
+            exclude_scope=False,
         )
     return None
 

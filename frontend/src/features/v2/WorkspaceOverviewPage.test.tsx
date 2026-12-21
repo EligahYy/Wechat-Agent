@@ -201,16 +201,16 @@ describe("Dedicated Follow-up Todo Page (WorkspaceOverviewPage), CompanySearchCo
     });
   });
 
-  it("splits Todo Stream into 4 scenario tabs (待回复 / 紧急, 报价与核单, 新客破冰, 全部) and executes batch dismiss", async () => {
+  it("splits Todo Stream into 5 tabs (待响应, 报价攻坚, 核单与老客, 破冰与触达, 全部), removes 已排期 toggle, and executes batch dismiss", async () => {
     const user = userEvent.setup();
     let batchBody: Record<string, unknown> | null = null;
 
     requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.startsWith("/api/v2/todos/feed?")) {
         return {
-          today: "2026-12-17",
-          total: 3,
-          counts: { immediate: 1, quoting: 1, verify: 0, planned: 1 },
+          today: "2026-12-20",
+          total: 4,
+          counts: { immediate: 1, quoting: 1, verify: 1, planned: 1 },
           items: [
             {
               todo_id: "td_imm",
@@ -223,7 +223,7 @@ describe("Dedicated Follow-up Todo Page (WorkspaceOverviewPage), CompanySearchCo
               kind: "reply_inquiry",
               title: "回复英国仓换单时效",
               reason: "客户群内刚提问",
-              due_date: "2026-12-17",
+              due_date: "2026-12-20",
               status: "open",
               source: "ai",
               evidence_msg_id: null,
@@ -231,8 +231,8 @@ describe("Dedicated Follow-up Todo Page (WorkspaceOverviewPage), CompanySearchCo
               completion_note: "",
               bucket: "immediate",
               is_overdue: false,
-              created_at: "2026-12-17T01:00:00Z",
-              updated_at: "2026-12-17T01:00:00Z",
+              created_at: "2026-12-20T01:00:00Z",
+              updated_at: "2026-12-20T01:00:00Z",
               completed_at: null,
             },
             {
@@ -246,7 +246,7 @@ describe("Dedicated Follow-up Todo Page (WorkspaceOverviewPage), CompanySearchCo
               kind: "follow_quote",
               title: "跟进德国海运6.3+1报价出单",
               reason: "已发报价单",
-              due_date: "2026-12-16",
+              due_date: "2026-12-19",
               status: "open",
               source: "ai",
               evidence_msg_id: null,
@@ -254,8 +254,32 @@ describe("Dedicated Follow-up Todo Page (WorkspaceOverviewPage), CompanySearchCo
               completion_note: "",
               bucket: "quoting",
               is_overdue: true,
-              created_at: "2026-12-16T01:00:00Z",
-              updated_at: "2026-12-16T01:00:00Z",
+              created_at: "2026-12-19T01:00:00Z",
+              updated_at: "2026-12-19T01:00:00Z",
+              completed_at: null,
+            },
+            {
+              todo_id: "td_ver",
+              company_id: "cmp_4",
+              company_name: "复购老客王总",
+              company_stage: "已下单",
+              primary_contact_name: "王总",
+              contact_id: "c4",
+              contact_name: "王总",
+              kind: "verify_intent",
+              title: "核收周五50箱灯具EU-FH平台单号",
+              reason: "客户已确认打托",
+              due_date: "2026-12-27",
+              status: "open",
+              source: "ai",
+              evidence_msg_id: null,
+              evidence_snippet: null,
+              completion_note: "",
+              bucket: "verify",
+              is_overdue: false,
+              is_scheduled: true,
+              created_at: "2026-12-20T01:00:00Z",
+              updated_at: "2026-12-20T01:00:00Z",
               completed_at: null,
             },
             {
@@ -301,24 +325,373 @@ describe("Dedicated Follow-up Todo Page (WorkspaceOverviewPage), CompanySearchCo
       />,
     );
 
-    // Default tab is 待回复 / 紧急 -> ONLY renders td_imm, NOT td_quo or td_ice!
+    // Default tab is 待响应 -> ONLY renders td_imm; NO 已排期 toggle button exists!
     expect(await screen.findByText("回复英国仓换单时效")).toBeTruthy();
+    const allTabs = screen.getAllByRole("tab").map((el) => el.textContent || "");
+    expect(allTabs[0]).toContain("待响应");
+    expect(allTabs[1]).toContain("破冰与触达");
+    expect(allTabs[2]).toContain("报价攻坚");
+    expect(allTabs[3]).toContain("核单与老客");
+    expect(allTabs[4]).toContain("全部");
+    expect(screen.queryByRole("button", { name: /已排期/ })).toBeNull();
     expect(screen.queryByText("跟进德国海运6.3+1报价出单")).toBeNull();
-    expect(screen.queryByText("回访Calm.摸底欧区货品")).toBeNull();
+    expect(screen.queryByText("核收周五50箱灯具EU-FH平台单号")).toBeNull();
 
-    // Switch to 报价与核单 tab
-    await user.click(screen.getByRole("tab", { name: /报价与核单/ }));
+    // Switch to 报价攻坚 tab -> renders td_quo ONLY (NOT td_ver!)
+    await user.click(screen.getByRole("tab", { name: /报价攻坚/ }));
     expect(screen.getByText("跟进德国海运6.3+1报价出单")).toBeTruthy();
-    expect(screen.queryByText("回复英国仓换单时效")).toBeNull();
+    expect(screen.queryByText("核收周五50箱灯具EU-FH平台单号")).toBeNull();
 
-    // Switch to 新客破冰 tab and batch-dismiss current tab
-    await user.click(screen.getByRole("tab", { name: /新客破冰/ }));
+    // Switch to 核单与老客 tab -> renders future-dated td_ver inline without needing any scheduled toggle!
+    await user.click(screen.getByRole("tab", { name: /核单与老客/ }));
+    expect(screen.getByText("核收周五50箱灯具EU-FH平台单号")).toBeTruthy();
+    expect(screen.getByText("2026-12-27")).toBeTruthy();
+    expect(screen.queryByText("已排期")).toBeNull();
+
+    // Switch to 破冰与触达 tab and batch-dismiss current tab
+    await user.click(screen.getByRole("tab", { name: /破冰与触达/ }));
     expect(screen.getByText("回访Calm.摸底欧区货品")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /批量管理/ }));
     await user.click(screen.getByRole("button", { name: /全选当前/ }));
     await user.click(screen.getByRole("button", { name: /批量忽略/ }));
     await waitFor(() => {
       expect(batchBody).toMatchObject({ action: "dismiss", todo_ids: ["td_ice"] });
+    });
+  });
+
+  it("renders blocker pills, shows future todos inline below today items, executes 1-click 等价卡, and runs 价卡更新推进 preview+push modal", async () => {
+    const user = userEvent.setup();
+    const notify = vi.fn();
+    let parkedPatchBody: Record<string, unknown> | null = null;
+    let pushPostBody: Record<string, unknown> | null = null;
+
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/v2/todos/feed?")) {
+        const baseItem = {
+          todo_id: "td_price_blk",
+          company_id: "cmp_de01",
+          company_name: "深圳德航厨具",
+          company_stage: "报价促单",
+          primary_contact_name: "王总",
+          contact_id: "c_de",
+          contact_name: "王总",
+          kind: "follow_quote",
+          title: "跟进35箱锅具德国卡航报价",
+          reason: "已报16.5/kg待确认",
+          due_date: "2026-12-20",
+          status: "open",
+          source: "ai",
+          blocker_type: "price",
+          blocker_label: "价格不满意",
+          blocker_note: "嫌德国卡航16.5/kg偏高，期望15以内",
+          followup_mode: "active",
+          evidence_msg_id: null,
+          evidence_snippet: null,
+          completion_note: "",
+          bucket: "quoting",
+          is_overdue: false,
+          is_scheduled: false,
+          created_at: "2026-12-20T01:00:00Z",
+          updated_at: "2026-12-20T01:00:00Z",
+          completed_at: null,
+        };
+        const schedItem = {
+          ...baseItem,
+          todo_id: "td_future_1",
+          company_id: "cmp_sched02",
+          company_name: "宁波排期灯饰",
+          title: "下周核对50箱灯具报价",
+          blocker_type: "waiting_cargo",
+          blocker_label: "等货好/箱单",
+          blocker_note: "下周三出箱单",
+          due_date: "2026-12-27",
+          is_scheduled: true,
+        };
+        return {
+          today: "2026-12-20",
+          total: 2,
+          scheduled_count: 1,
+          price_card_pool_count: 12,
+          counts: { immediate: 0, quoting: 2, verify: 0, planned: 0 },
+          items: [baseItem, schedItem],
+        };
+      }
+      if (url === "/api/v2/company-todos/td_price_blk" && init?.method === "PATCH") {
+        parkedPatchBody = JSON.parse(String(init.body));
+        return { todo_id: "td_price_blk", status: "done" };
+      }
+      if (url.startsWith("/api/v2/campaigns/price-card-preview?")) {
+        return {
+          unconverted_total: 18,
+          eligible_count: 14,
+          refresh_existing_count: 2,
+          skipped_active_count: 4,
+          price_card_pool_count: 12,
+        };
+      }
+      if (url === "/api/v2/campaigns/price-card-push" && init?.method === "POST") {
+        pushPostBody = JSON.parse(String(init.body));
+        return {
+          pushed_count: 14,
+          created_count: 12,
+          refreshed_count: 2,
+          skipped_active_count: 4,
+          unconverted_total: 18,
+        };
+      }
+      return {};
+    });
+
+    render(
+      <WorkspaceOverviewPage
+        settings={baseSettings}
+        revision={1}
+        onOpenCompany={() => {}}
+        onPreviewEvidence={() => {}}
+        notify={notify}
+      />,
+    );
+
+    // 1. Auto-selects 报价攻坚 and renders both today + future items inline with structured blocker pill
+    expect(await screen.findByText("跟进35箱锅具德国卡航报价")).toBeTruthy();
+    expect(screen.getByText("下周核对50箱灯具报价")).toBeTruthy();
+    expect(screen.getByText(/价格不满意/)).toBeTruthy();
+    expect(screen.getByText(/嫌德国卡航16.5\/kg偏高/)).toBeTruthy();
+
+    // 2. One-click 等价卡 sends park_price_card: true
+    await user.click(screen.getAllByRole("button", { name: "等价卡" })[0]);
+    await waitFor(() => {
+      expect(parkedPatchBody).toEqual({ account_id: "acc1", park_price_card: true });
+    });
+
+    // Verify Todo card right-side action buttons are split into primary execution row and secondary snooze/dismiss row
+    expect(document.querySelector(".crm-todo-actions-primary")).not.toBeNull();
+    expect(document.querySelector(".crm-todo-actions-secondary")).not.toBeNull();
+
+    // 3. Open 价卡更新推进 modal, inspect preview stats, fill price-card note, and execute batch push
+    await user.click(screen.getByRole("button", { name: /价卡更新推进/ }));
+    const dialog = await screen.findByRole("dialog", { name: /价卡更新推进/ });
+    expect(dialog.textContent).toContain("14");
+    expect(dialog.textContent).toContain("4");
+    await user.type(
+      screen.getByPlaceholderText(/如：12月下旬德国卡航特价/),
+      "12月下旬德国卡航14.2/kg包税",
+    );
+    await user.click(screen.getByRole("button", { name: /确认生成价卡待办/ }));
+    await waitFor(() => {
+      expect(pushPostBody).toEqual({
+        account_id: "acc1",
+        note: "12月下旬德国卡航14.2/kg包税",
+        refresh_existing: false,
+      });
+    });
+  });
+
+  it("normalizes legacy viewState activeTab ('deal' -> 'quoting') cleanly", async () => {
+    requestMock.mockResolvedValue({
+      today: "2026-12-20",
+      total: 1,
+      counts: { immediate: 0, quoting: 1, verify: 0, planned: 0 },
+      items: [
+        {
+          todo_id: "td_legacy_deal",
+          company_id: "cmp_s1",
+          company_name: "报价跟进公司",
+          company_stage: "报价促单",
+          primary_contact_name: "赵总",
+          contact_id: "c_s1",
+          contact_name: "赵总",
+          kind: "follow_quote",
+          title: "兼容旧会话状态恢复到报价攻坚",
+          reason: "",
+          due_date: "2026-12-20",
+          status: "open",
+          source: "ai",
+          evidence_msg_id: null,
+          evidence_snippet: null,
+          completion_note: "",
+          bucket: "quoting",
+          is_overdue: false,
+          is_scheduled: false,
+          created_at: "2026-12-20T01:00:00Z",
+          updated_at: "2026-12-20T01:00:00Z",
+          completed_at: null,
+        },
+      ],
+    });
+
+    render(
+      <WorkspaceOverviewPage
+        settings={baseSettings}
+        revision={1}
+        viewState={{
+          activeTab: "deal" as never,
+          userPickedTab: true,
+          query: "",
+          scrollY: 0,
+          anchorCompanyId: null,
+          steppedInDetail: false,
+          cachedFeed: null,
+        }}
+        onOpenCompany={() => {}}
+        onPreviewEvidence={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    expect(await screen.findByText("兼容旧会话状态恢复到报价攻坚")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /报价攻坚/ }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("copies primary contact WeChat search name in 1 click directly from Todo card without opening company detail", async () => {
+    const user = userEvent.setup();
+    const onOpenCompany = vi.fn();
+    const notify = vi.fn();
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    });
+
+    requestMock.mockResolvedValue({
+      today: "2026-12-20",
+      total: 1,
+      scheduled_count: 0,
+      price_card_pool_count: 0,
+      counts: { immediate: 1, quoting: 0, verify: 0, planned: 0 },
+      items: [
+        {
+          todo_id: "td_copy_1",
+          company_id: "cmp_ysxf",
+          company_name: "壹生幸福",
+          company_stage: "新建联",
+          primary_contact_name: "壹生幸福（胡总）",
+          primary_contact_copy: "壹生幸福",
+          contact_id: "wxid_ysxf01",
+          contact_name: "壹生幸福（胡总）",
+          kind: "reply_inquiry",
+          title: "跟进回访",
+          reason: "",
+          due_date: "2026-12-20",
+          status: "open",
+          source: "ai",
+          evidence_msg_id: null,
+          evidence_snippet: null,
+          completion_note: "",
+          bucket: "immediate",
+          is_overdue: false,
+          is_scheduled: false,
+          created_at: "2026-12-20T01:00:00Z",
+          updated_at: "2026-12-20T01:00:00Z",
+          completed_at: null,
+        },
+      ],
+    });
+
+    render(
+      <WorkspaceOverviewPage
+        settings={baseSettings}
+        revision={1}
+        onOpenCompany={onOpenCompany}
+        onPreviewEvidence={() => {}}
+        notify={notify}
+      />,
+    );
+
+    expect(await screen.findByText("跟进回访")).toBeTruthy();
+    const copyBtn = screen.getByRole("button", { name: "复制主联系人微信" });
+    await user.click(copyBtn);
+
+    expect(writeTextMock).toHaveBeenCalledWith("壹生幸福");
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("壹生幸福"));
+    expect(onOpenCompany).not.toHaveBeenCalled();
+  });
+
+  it("disables duplicate price-card push when all eligible leads are already pushed (eligible_count=0, already_pushed_count=113) unless overwrite checkbox is checked", async () => {
+    const user = userEvent.setup();
+    let pushBody: Record<string, unknown> | null = null;
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/v2/todos/feed?")) {
+        return {
+          today: "2026-12-20",
+          total: 1,
+          price_card_pool_count: 0,
+          counts: { immediate: 0, quoting: 0, verify: 0, planned: 1 },
+          items: [
+            {
+              todo_id: "td_camp_1",
+              company_id: "cmp_c1",
+              company_name: "已触达商家",
+              company_stage: "报价促单",
+              primary_contact_name: "刘总",
+              contact_id: "c1",
+              contact_name: "刘总",
+              kind: "campaign",
+              title: "新价卡触达推进",
+              reason: "",
+              due_date: "2026-12-20",
+              status: "open",
+              source: "ai",
+              followup_mode: "price_card_pool",
+              evidence_msg_id: null,
+              evidence_snippet: null,
+              completion_note: "",
+              bucket: "planned",
+              is_overdue: false,
+              created_at: "2026-12-20T01:00:00Z",
+              updated_at: "2026-12-20T01:00:00Z",
+              completed_at: null,
+            },
+          ],
+        };
+      }
+      if (url.startsWith("/api/v2/campaigns/price-card-preview?")) {
+        return {
+          unconverted_total: 158,
+          eligible_count: 0,
+          already_pushed_count: 113,
+          refresh_existing_count: 0,
+          skipped_active_count: 45,
+          price_card_pool_count: 0,
+        };
+      }
+      if (url === "/api/v2/campaigns/price-card-push" && init?.method === "POST") {
+        pushBody = JSON.parse(String(init.body));
+        return { pushed_count: 113, created_count: 0, refreshed_count: 113, skipped_active_count: 45, unconverted_total: 158 };
+      }
+      return {};
+    });
+
+    render(
+      <WorkspaceOverviewPage
+        settings={baseSettings}
+        revision={1}
+        onOpenCompany={() => {}}
+        onPreviewEvidence={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    expect(await screen.findByText("新价卡触达推进")).toBeTruthy();
+    expect(document.querySelector(".crm-todo-actions-primary")).not.toBeNull();
+    expect(document.querySelector(".crm-todo-actions-secondary")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "等价卡" })).toBeNull();
+    const triggerBtn = screen.getByRole("button", { name: /价卡更新推进/ });
+    // Badge count 113 is NOT shown on top trigger button once already pushed!
+    expect(triggerBtn.textContent).not.toContain("113");
+
+    await user.click(triggerBtn);
+    await screen.findByRole("dialog", { name: /价卡更新推进/ });
+    const disabledSubmit = await screen.findByRole("button", { name: /当前均已在触达或跟进中/ });
+    expect((disabledSubmit as HTMLButtonElement).disabled).toBe(true);
+
+    // Explicitly checking overwrite unlocks push for a newer price-card cycle
+    await user.click(screen.getByRole("checkbox"));
+    const enabledSubmit = screen.getByRole("button", { name: /确认生成价卡待办 \(113\)/ });
+    expect((enabledSubmit as HTMLButtonElement).disabled).toBe(false);
+    await user.click(enabledSubmit);
+    await waitFor(() => {
+      expect(pushBody).toMatchObject({ account_id: "acc1", refresh_existing: true });
     });
   });
 });

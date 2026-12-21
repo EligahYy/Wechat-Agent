@@ -1,6 +1,7 @@
 import { motion } from "motion/react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  AlertCircle,
   Building2,
   CheckSquare,
   ChevronRight,
@@ -142,7 +143,7 @@ export function CompanyArchivePage({
     return list.filter((c) => {
       if (stageFilter !== "all" && c.stage !== stageFilter) return false;
       if (!needle) return true;
-      return `${c.company_name} ${c.ai_suggested_name} ${c.primary_contact_name} ${c.cargo_profile_summary || ""} ${c.search_text || ""} ${c.rolling_memory}`
+      return `${c.company_name} ${c.ai_suggested_name} ${c.primary_contact_name} ${c.blocker_label || ""} ${c.blocker_note || ""} ${c.cargo_profile_summary || ""} ${c.search_text || ""} ${c.rolling_memory}`
         .toLowerCase()
         .includes(needle);
     });
@@ -423,7 +424,7 @@ export function CompanyArchivePage({
                   "";
                 const fallbackCargo = rawFallbackCargo.includes("无头程相关有效沟通")
                   ? ""
-                  : rawFallbackCargo;
+                  : rawFallbackCargo.replace(/\r?\n+/g, " · ");
                 const activeTime = co.last_message_at || co.updated_at;
                 const handleActivateRow = () => {
                   if (batchMode) {
@@ -494,7 +495,12 @@ export function CompanyArchivePage({
                       </div>
                     </td>
                     <td className="col-stage">
-                      <span className={`bento-stage-pill stage-${co.stage}`}>{co.stage}</span>
+                      <div className="crm-stage-cell-stack">
+                        <span className={`bento-stage-pill stage-${co.stage}`}>{co.stage}</span>
+                        {co.followup_mode === "price_card_pool" && co.open_todo_count === 0 && (
+                          <span className="crm-followup-chip is-pool">待价卡推进</span>
+                        )}
+                      </div>
                     </td>
                     <td className="col-contact">
                       {co.primary_contact_name ? (
@@ -554,8 +560,17 @@ export function CompanyArchivePage({
                         <span className="crm-cargo-summary" title={fallbackCargo}>
                           {fallbackCargo}
                         </span>
-                      ) : (
+                      ) : !(co.blocker_label || co.blocker_note) ? (
                         <span className="crm-muted">—</span>
+                      ) : null}
+                      {(co.blocker_label || co.blocker_note) && (
+                        <div className={`crm-blocker-pill is-compact type-${co.blocker_type || "other"}`}>
+                          <AlertCircle size={11} />
+                          <span>
+                            卡点：
+                            {[co.blocker_label, co.blocker_note].filter(Boolean).join(" · ")}
+                          </span>
+                        </div>
                       )}
                     </td>
                     <td className="col-activity">

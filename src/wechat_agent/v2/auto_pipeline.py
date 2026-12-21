@@ -25,7 +25,18 @@ from .auto_patrol import admit_private_contacts, run_preshipment_patrol
 from .company_links import load_company_link_maps
 from .context_loader import batch_merchant_signals
 from .shipment_scanner import backfill_merchant_shipments
-from .rolling_engine import run_company_rolling_pipeline_short_conn, seed_offline_company_signals
+from .business_agent import run_company_business_agent
+from .rolling_engine import (
+    MAX_AGENT_CONCURRENCY,
+    _make_default_llm_caller,
+    clear_company_agent_failure,
+    is_company_in_failure_cooldown,
+    record_company_agent_failure,
+    run_company_rolling_pipeline_short_conn,
+    seed_offline_company_signals,
+    select_prioritized_agent_queue,
+)
+from .summarizer import _load_model_request_config
 from .summarizer import CURRENT_ANALYSIS_VERSION
 
 logger = logging.getLogger(__name__)
@@ -117,6 +128,7 @@ class AutoPipelineCoordinator:
         self._cancel_requested = False
         self._loop_task: asyncio.Task | None = None
         self._active_cycle_task: asyncio.Task | None = None
+        self._queued_manual_account: str | None = None
 
         self._enabled_cache: dict[str, bool] = {}
         self._interval_cache: dict[str, int] = {}
@@ -290,6 +302,7 @@ class AutoPipelineCoordinator:
 
         if enabled is False:
             self._cancel_requested = True
+            self._queued_manual_account = None
             if self._active_cycle_task is not None and not self._active_cycle_task.done():
                 self._active_cycle_task.cancel()
                 try:
@@ -316,6 +329,7 @@ class AutoPipelineCoordinator:
     async def close(self) -> None:
         self._closed = True
         self._cancel_requested = True
+        self._queued_manual_account = None
         self._loop_wake.set()
         if self._active_cycle_task is not None and not self._active_cycle_task.done():
             self._active_cycle_task.cancel()
@@ -331,7 +345,15 @@ class AutoPipelineCoordinator:
                 pass
 
     def trigger_tick(self, account_id: str, *, force: bool = False, manual: bool = False) -> dict:
-        if self._closed or self._running or self._lock.locked():
+        if self._closed:
+            return self.status_snapshot(account_id)
+        if self._running or self._lock.locked():
+            if manual:
+                self._queued_manual_account = account_id
+                snap = self.status_snapshot(account_id)
+                snap["running"] = True
+                snap["throttled"] = False
+                return snap
             return self.status_snapshot(account_id)
         if manual:
             rem = self.manual_cooldown_remaining()
@@ -476,6 +498,98 @@ class AutoPipelineCoordinator:
 
         return f"sync_{last_terminal_state}"
 
+    def notify_pending_agent(self, account_id: str) -> None:
+        """Schedule a non-sync serialized Business Agent pass for pending operator notes/completions."""
+        if self._closed or not self.is_enabled(account_id):
+            return
+        if self._running or self._lock.locked():
+            self._loop_wake.set()
+            return
+        try:
+            loop = asyncio.get_running_loop()
+            self._cancel_requested = False
+            self._active_cycle_task = loop.create_task(self.run_pending_agent_only(account_id))
+        except RuntimeError:
+            pass
+
+    async def run_pending_agent_only(self, account_id: str) -> dict:
+        if self._closed or not self.is_enabled(account_id):
+            return self.status_snapshot(account_id)
+        async with self._lock:
+            if self._closed or not self.is_enabled(account_id):
+                return self.status_snapshot(account_id)
+            creds = (
+                getattr(self.services, "credentials", None)
+                or getattr(self.services, "credential_store", None)
+                or CredentialStore()
+            )
+            caller = None
+            pending_items: list[tuple[str, str]] = []
+            with closing(open_existing_db(self.database_path, readonly=True)) as conn, conn:
+                conn.execute("BEGIN")
+                try:
+                    cfg = _load_model_request_config(conn, account_id, creds)
+                    caller = _make_default_llm_caller(cfg)
+                except Exception:
+                    caller = None
+                if caller is not None:
+                    rows = conn.execute(
+                        """
+                        SELECT company_id, pending_agent_trigger
+                        FROM companies
+                        WHERE account_id = ?
+                          AND COALESCE(pending_agent_trigger, '') != ''
+                          AND NOT (stage = '暂缓' AND stage_locked = 1)
+                        ORDER BY COALESCE(last_operator_event_at, updated_at) ASC
+                        LIMIT 10
+                        """,
+                        (account_id,),
+                    ).fetchall()
+                    pending_items = [
+                        (str(r["company_id"]), str(r["pending_agent_trigger"]))
+                        for r in rows
+                        if not is_company_in_failure_cooldown(account_id, str(r["company_id"]))
+                    ]
+            if caller is not None and pending_items:
+                self._running = True
+                self._phase = "refresh_cards"
+                self._remaining_cards = len(pending_items)
+                try:
+                    sem = asyncio.Semaphore(MAX_AGENT_CONCURRENCY)
+
+                    async def _run_pending_one(co_id: str, trig: str) -> None:
+                        async with sem:
+                            if not self._should_continue(account_id, manual=False):
+                                return
+                            try:
+                                res_ag = await run_company_business_agent(
+                                    self.database_path, account_id, co_id, llm_caller=caller, trigger=trig
+                                )
+                                if res_ag.get("reason") != "agent_no_commit":
+                                    clear_company_agent_failure(account_id, co_id)
+                            except Exception:
+                                logger.warning("pending agent company failed (%s)", co_id, exc_info=True)
+                                record_company_agent_failure(self.database_path, account_id, co_id)
+                            finally:
+                                self._remaining_cards = max(0, self._remaining_cards - 1)
+
+                    await asyncio.gather(*(_run_pending_one(cid, tr) for cid, tr in pending_items))
+                    self._completed_seq += 1
+                    self._last_completed_at = _utc_now_iso()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("pending agent pass skipped", exc_info=True)
+                finally:
+                    self._running = False
+                    self._phase = "idle"
+                    self._remaining_cards = 0
+        queued_acc = self._queued_manual_account
+        if queued_acc and not self._closed and not self._cancel_requested:
+            self._queued_manual_account = None
+            return await self.run_cycle(queued_acc, manual=True)
+        return self.status_snapshot(account_id)
+
     async def run_cycle(self, account_id: str, *, manual: bool = False) -> dict:
         if not self._should_continue(account_id, manual=manual):
             return self.status_snapshot(account_id)
@@ -518,8 +632,16 @@ class AutoPipelineCoordinator:
                         or getattr(self.services, "credential_store", None)
                         or CredentialStore()
                     )
+                    def _on_progress(phase: str, remaining: int) -> None:
+                        self._phase = phase
+                        self._remaining_cards = max(0, int(remaining))
+
                     roll_res = await run_company_rolling_pipeline_short_conn(
-                        self.database_path, account_id, creds
+                        self.database_path,
+                        account_id,
+                        creds,
+                        on_progress=_on_progress,
+                        should_continue=lambda: self._should_continue(account_id, manual=manual),
                     )
                     summary["cards_refreshed"] += roll_res.get("companies_refreshed", 0)
                     summary["roles_updated"] += roll_res.get("companies_seeded", 0)
@@ -539,4 +661,8 @@ class AutoPipelineCoordinator:
                 self._phase = "idle"
                 self._remaining_cards = 0
 
-            return self.status_snapshot(account_id)
+        queued_acc = self._queued_manual_account
+        if queued_acc and not self._closed and not self._cancel_requested:
+            self._queued_manual_account = None
+            return await self.run_cycle(queued_acc, manual=True)
+        return self.status_snapshot(account_id)

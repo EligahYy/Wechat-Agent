@@ -6,7 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -78,6 +78,69 @@ def _reconcile_profile_agent_v23(conn: sqlite3.Connection) -> None:
         _run_sql_migration(conn, "023_profile_agent.sql")
         return
     raise RuntimeError("database_schema_23_unrecognized: incomplete or mixed profile Agent schema")
+
+
+def _migrate_v42_business_agent_and_lifecycle(conn: sqlite3.Connection) -> None:
+    """Schema 42: Add structured deal blocker, followup_mode, next_review_at, silence_chase_count,
+    pending_agent_trigger, and last_operator_event_at on companies, plus due_snoozed_by_user on company_todos.
+    Backfill existing companies cleanly without firing LLM storms on historical idle accounts.
+    """
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    for col_name, col_def in (
+        ("blocker_type", "TEXT NOT NULL DEFAULT ''"),
+        ("blocker_note", "TEXT NOT NULL DEFAULT ''"),
+        ("followup_mode", "TEXT NOT NULL DEFAULT 'active'"),
+        ("next_review_at", "TEXT DEFAULT NULL"),
+        ("silence_chase_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("pending_agent_trigger", "TEXT NOT NULL DEFAULT ''"),
+        ("last_operator_event_at", "TEXT DEFAULT NULL"),
+    ):
+        if col_name not in co_cols:
+            conn.execute(f"ALTER TABLE companies ADD COLUMN {col_name} {col_def}")
+
+    td_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_todos)").fetchall()}
+    if "due_snoozed_by_user" not in td_cols:
+        conn.execute(
+            "ALTER TABLE company_todos ADD COLUMN due_snoozed_by_user INTEGER NOT NULL DEFAULT 0"
+        )
+
+    # Backfill followup_mode deterministically:
+    # 1) Paused ('暂缓') -> 'dormant'
+    conn.execute("UPDATE companies SET followup_mode = 'dormant' WHERE stage = '暂缓'")
+    # 2) Ordered ('已下单') without open business todos -> 'dormant'; with open business todos -> 'active'
+    conn.execute(
+        """
+        UPDATE companies
+        SET followup_mode = CASE
+            WHEN EXISTS (
+                SELECT 1 FROM company_todos t
+                WHERE t.account_id = companies.account_id
+                  AND t.company_id = companies.company_id
+                  AND t.status = 'open'
+                  AND t.kind != 'campaign'
+            ) THEN 'active'
+            ELSE 'dormant'
+        END
+        WHERE stage = '已下单'
+        """
+    )
+    # 3) Unconverted ('新建联', '需求沟通', '报价促单'): active iff open non-campaign business todo exists, else 'price_card_pool'
+    conn.execute(
+        """
+        UPDATE companies
+        SET followup_mode = CASE
+            WHEN EXISTS (
+                SELECT 1 FROM company_todos t
+                WHERE t.account_id = companies.account_id
+                  AND t.company_id = companies.company_id
+                  AND t.status = 'open'
+                  AND t.kind NOT IN ('campaign', 'icebreak')
+            ) THEN 'active'
+            ELSE 'price_card_pool'
+        END
+        WHERE stage IN ('新建联', '需求沟通', '报价促单')
+        """
+    )
 
 
 def _migrate_v41_structured_cargo_profile(conn: sqlite3.Connection) -> None:
@@ -403,6 +466,7 @@ _MIGRATIONS = (
     (39, "038_company_bento_workspace.sql"),
     (40, _migrate_v40_effective_comm_and_company_cleanup),
     (41, _migrate_v41_structured_cargo_profile),
+    (42, _migrate_v42_business_agent_and_lifecycle),
 )
 
 

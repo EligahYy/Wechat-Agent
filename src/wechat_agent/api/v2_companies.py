@@ -30,18 +30,27 @@ from ..v2.companies_service import (
     delete_companies,
     delete_company_shipment,
     delete_company_shop,
+    dismiss_all_merge_suggestions,
     get_company_detail,
     list_companies,
     list_contact_candidates,
     list_todos_feed,
     merge_companies,
+    preview_price_card_push,
+    push_price_card_to_unconverted,
     resolve_merge_suggestion,
     unbind_company_contact,
     update_company,
     update_company_todo,
     upsert_company_shop,
 )
-from ..v2.rolling_engine import _make_default_llm_caller, refresh_company_rolling_state, seed_offline_company_signals
+from ..v2.business_agent import heal_bound_company_group_watermarks, run_company_business_agent
+from ..v2.rolling_engine import (
+    _make_default_llm_caller,
+    clear_company_agent_failure,
+    seed_offline_company_signals,
+)
+from .v2_workspace import _try_sync_merchant_cluster_messages
 from ..v2.summarizer import _load_model_request_config
 
 router = APIRouter(prefix="/api/v2", tags=["v2-companies"])
@@ -85,6 +94,10 @@ class PatchCompanyBody(BaseModel):
     cargo_category: str | None = None
     typical_volume: str | None = None
     latest_quote_summary: str | None = None
+    blocker_type: str | None = None
+    blocker_note: str | None = None
+    followup_mode: str | None = None
+    unlock_blocker: bool = False
 
 
 class MergeCompanyBody(BaseModel):
@@ -111,7 +124,12 @@ class BindContactBody(BaseModel):
 class ResolveMergeSuggestionBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
-    action: Literal["accept", "split", "dismiss"]
+    action: Literal["accept", "split", "dismiss", "mark_platform", "mark_provider", "mark_unknown"]
+
+
+class DismissAllMergeSuggestionsBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
 
 
 class UpsertShopBody(BaseModel):
@@ -177,6 +195,14 @@ class PatchTodoBody(BaseModel):
     clear_due_date: bool = False
     status: str | None = None
     completion_note: str | None = None
+    park_price_card: bool = False
+
+
+class PriceCardPushBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    note: str = Field(default="", max_length=120)
+    refresh_existing: bool = False
 
 
 class CreateLogBody(BaseModel):
@@ -192,11 +218,33 @@ class RefreshCompanyBody(BaseModel):
 
 
 @router.get("/todos/feed")
-def get_todos_feed(request: Request, account_id: str = Query(min_length=1, max_length=512)):
+def get_todos_feed(
+    request: Request,
+    account_id: str = Query(min_length=1, max_length=512),
+    include_scheduled: bool = Query(default=True),
+):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         _auth(conn, request, account_id)
-        return list_todos_feed(conn, account_id)
+        return list_todos_feed(conn, account_id, include_scheduled=include_scheduled)
+
+
+@router.get("/campaigns/price-card-preview")
+def get_price_card_preview(request: Request, account_id: str = Query(min_length=1, max_length=512)):
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        _auth(conn, request, account_id)
+        return preview_price_card_push(conn, account_id)
+
+
+@router.post("/campaigns/price-card-push")
+def post_price_card_push(request: Request, body: PriceCardPushBody):
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        _auth(conn, request, body.account_id)
+        try:
+            return push_price_card_to_unconverted(conn, body.account_id, note=body.note, refresh_in_progress=body.refresh_existing)
+        except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
+            raise _translate_err(exc) from None
 
 
 @router.get("/companies")
@@ -279,6 +327,10 @@ def patch_company(request: Request, company_id: str, body: PatchCompanyBody):
                 cargo_category=body.cargo_category,
                 typical_volume=body.typical_volume,
                 latest_quote_summary=body.latest_quote_summary,
+                blocker_type=body.blocker_type,
+                blocker_note=body.blocker_note,
+                followup_mode=body.followup_mode,
+                unlock_blocker=body.unlock_blocker,
             )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
@@ -302,9 +354,19 @@ def post_merge_company(request: Request, company_id: str, body: MergeCompanyBody
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _auth(conn, request, body.account_id)
         try:
-            return merge_companies(conn, body.account_id, company_id, body.source_company_id)
+            res = merge_companies(conn, body.account_id, company_id, body.source_company_id)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
+    _notify_agent_if_active(request, body.account_id)
+    return res
+
+
+def _notify_agent_if_active(request: Request, account_id: str) -> None:
+    if not getattr(request.app.state.services, "auto_run", False):
+        return
+    coord = getattr(request.app.state, "auto_pipeline", None)
+    if coord is not None and hasattr(coord, "notify_pending_agent"):
+        coord.notify_pending_agent(account_id)
 
 
 @router.post("/companies/{company_id}/refresh")
@@ -314,21 +376,51 @@ async def post_refresh_company(request: Request, company_id: str, body: RefreshC
         or getattr(request.app.state.services, "credential_store", None)
         or CredentialStore()
     )
-    with closing(open_existing_db(request.app.state.database_path)) as conn:
+    db_path = request.app.state.database_path
+    clear_company_agent_failure(body.account_id, company_id)
+    primary_cid = ""
+    bound_cids: list[str] = []
+    with closing(open_existing_db(db_path)) as conn:
         _auth(conn, request, body.account_id)
+        co_row = conn.execute(
+            "SELECT primary_contact_id FROM companies WHERE account_id = ? AND company_id = ?",
+            (body.account_id, company_id),
+        ).fetchone()
+        if co_row is None:
+            raise OperationError("company_not_found", 404)
+        bound_cids = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                (body.account_id, company_id),
+            ).fetchall()
+        ]
+        primary_cid = str(co_row["primary_contact_id"] or (bound_cids[0] if bound_cids else ""))
+
+    if primary_cid and bound_cids:
+        await _try_sync_merchant_cluster_messages(request.app, body.account_id, primary_cid, bound_cids)
+
+    with closing(open_existing_db(db_path)) as conn:
+        heal_bound_company_group_watermarks(conn, body.account_id, company_id=company_id)
         seed_offline_company_signals(conn, body.account_id)
         try:
             cfg = _load_model_request_config(conn, body.account_id, creds)
         except ModelCallError as exc:
             raise OperationError(exc.code, 422) from None
-        caller = _make_default_llm_caller(cfg)
-        try:
-            await refresh_company_rolling_state(conn, body.account_id, company_id, llm_caller=caller)
-            return get_company_detail(conn, body.account_id, company_id)
-        except ModelCallError as exc:
-            raise OperationError(exc.code, 502) from None
-        except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
-            raise _translate_err(exc) from None
+    caller = _make_default_llm_caller(cfg)
+    try:
+        res = await run_company_business_agent(
+            db_path, body.account_id, company_id, llm_caller=caller, trigger="manual_refresh"
+        )
+        if not res.get("updated") and res.get("reason") == "agent_no_commit":
+            raise OperationError("output_invalid", 502)
+        with closing(open_existing_db(db_path, readonly=True)) as ro_conn, ro_conn:
+            ro_conn.execute("BEGIN")
+            return get_company_detail(ro_conn, body.account_id, company_id)
+    except ModelCallError as exc:
+        raise OperationError(exc.code, 502) from None
+    except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
+        raise _translate_err(exc) from None
 
 
 @router.get("/companies/{company_id}/contact-candidates")
@@ -337,12 +429,13 @@ def get_company_contact_candidates(
     company_id: str,
     account_id: str = Query(min_length=1, max_length=512),
     q: str = Query(default="", max_length=120),
+    scope: Literal["candidates", "shared_groups"] = Query(default="candidates"),
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         _auth(conn, request, account_id)
         try:
-            return {"items": list_contact_candidates(conn, account_id, company_id, q=q)}
+            return {"items": list_contact_candidates(conn, account_id, company_id, q=q, scope=scope)}
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
 
@@ -352,11 +445,13 @@ def post_bind_contact(request: Request, company_id: str, body: BindContactBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _auth(conn, request, body.account_id)
         try:
-            return bind_company_contact(
+            res = bind_company_contact(
                 conn, body.account_id, company_id, body.contact_id, set_primary=body.set_primary
             )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
+    _notify_agent_if_active(request, body.account_id)
+    return res
 
 
 @router.delete("/companies/{company_id}/contacts/{contact_id}")
@@ -374,6 +469,20 @@ def delete_unbind_contact(
             raise _translate_err(exc) from None
 
 
+@router.post("/companies/{company_id}/merge-suggestions/dismiss-all")
+def post_dismiss_all_merge_suggestions(
+    request: Request,
+    company_id: str,
+    body: DismissAllMergeSuggestionsBody,
+):
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        _auth(conn, request, body.account_id)
+        try:
+            return dismiss_all_merge_suggestions(conn, body.account_id, company_id)
+        except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
+            raise _translate_err(exc) from None
+
+
 @router.post("/companies/{company_id}/merge-suggestions/{contact_id}/resolve")
 def post_resolve_merge_suggestion(
     request: Request,
@@ -384,9 +493,12 @@ def post_resolve_merge_suggestion(
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _auth(conn, request, body.account_id)
         try:
-            return resolve_merge_suggestion(conn, body.account_id, company_id, contact_id, body.action)
+            res = resolve_merge_suggestion(conn, body.account_id, company_id, contact_id, body.action)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
+    if body.action == "accept":
+        _notify_agent_if_active(request, body.account_id)
+    return res
 
 
 @router.post("/companies/{company_id}/shops")
@@ -530,7 +642,7 @@ class BatchCompanyTodosBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
     todo_ids: list[str] = Field(min_length=1, max_length=500)
-    action: Literal["dismiss", "done", "snooze"]
+    action: Literal["dismiss", "done", "snooze", "park_price_card"]
     due_date: str | None = None
 
 
@@ -539,7 +651,7 @@ def post_batch_company_todos(request: Request, body: BatchCompanyTodosBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _auth(conn, request, body.account_id)
         try:
-            return batch_update_company_todos(
+            res = batch_update_company_todos(
                 conn,
                 body.account_id,
                 body.todo_ids,
@@ -548,6 +660,9 @@ def post_batch_company_todos(request: Request, body: BatchCompanyTodosBody):
             )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
+    if body.action == "done":
+        _notify_agent_if_active(request, body.account_id)
+    return res
 
 
 @router.patch("/company-todos/{todo_id}")
@@ -556,7 +671,7 @@ def patch_company_todo_route(request: Request, todo_id: str, body: PatchTodoBody
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _auth(conn, request, body.account_id)
         try:
-            return update_company_todo(
+            res = update_company_todo(
                 conn,
                 body.account_id,
                 todo_id,
@@ -564,9 +679,13 @@ def patch_company_todo_route(request: Request, todo_id: str, body: PatchTodoBody
                 due_date=due_arg,
                 status=body.status,
                 completion_note=body.completion_note,
+                park_price_card=body.park_price_card,
             )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
+    if body.status == "done" and not body.park_price_card:
+        _notify_agent_if_active(request, body.account_id)
+    return res
 
 
 @router.post("/companies/{company_id}/logs")
@@ -574,6 +693,8 @@ def post_create_log(request: Request, company_id: str, body: CreateLogBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _auth(conn, request, body.account_id)
         try:
-            return add_company_log(conn, body.account_id, company_id, note=body.note, action_type=body.action_type)
+            res = add_company_log(conn, body.account_id, company_id, note=body.note, action_type=body.action_type)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
+    _notify_agent_if_active(request, body.account_id)
+    return res

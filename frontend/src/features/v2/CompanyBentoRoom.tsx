@@ -1,6 +1,7 @@
 import { motion } from "motion/react";
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
+  AlertCircle,
   ArrowLeft,
   Building2,
   Check,
@@ -29,12 +30,16 @@ import {
 import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
+  Role,
+  V2BlockerType,
   V2CompanyBentoDetail,
   V2CompanyListResponse,
   V2CompanyShipment,
   V2CompanyTodo,
   V2CompanyTodoKind,
   V2ContactCandidateItem,
+  V2MergeSuggestionAction,
+  V2RoleUpdateResponse,
   V2ShipmentChannel,
   V2ShipmentStatus,
   V2Stage,
@@ -44,6 +49,17 @@ import { beijingTodayIso, formatBeijingShortTime } from "./beijingTime";
 import { CompanySearchCombobox, type CompanySearchOption } from "./CompanySearchCombobox";
 
 const FUNNEL_STAGES: V2Stage[] = ["新建联", "需求沟通", "报价促单", "已下单"];
+const BLOCKER_OPTIONS: { key: V2BlockerType; label: string }[] = [
+  { key: "", label: "无卡点" },
+  { key: "price", label: "价格不满意" },
+  { key: "timeliness", label: "时效/船期不匹配" },
+  { key: "waiting_cargo", label: "等货好/等箱单" },
+  { key: "qualification", label: "税号/VAT/资质办理中" },
+  { key: "platform_issue", label: "平台政策/建单受阻" },
+  { key: "awaiting_quote", label: "等服务商/内部核价" },
+  { key: "polite_hold", label: "客套回复/暂无出货计划" },
+  { key: "other", label: "其他原因" },
+];
 const SHIPMENT_STATUS_LABELS: Record<V2ShipmentStatus, string> = {
   intent: "待核实意向",
   ordered: "已下平台单",
@@ -66,6 +82,120 @@ const LOG_ACTION_LABELS: Record<string, string> = {
   merge: "档案归并",
 };
 
+export interface RollingMemoryHighlight {
+  tag?: string;
+  text: string;
+}
+
+const MEMORY_FILLER_RE =
+  /(?:当前处于备货中，?平台侧无需介入[。；;.]*|平台侧无需介入[。；;.]*|近期无头程相关有效沟通[。；;.]*|具体报价未在近期信息中更新，?)/g;
+
+function truncateHighlight(s: string, maxLen = 88): string {
+  const clean = s.replace(/^[，,。；;、\s]+|[，,。；;、\s]+$/g, "").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trim()}…`;
+}
+
+export function parseRollingMemoryHighlights(
+  raw: string | null | undefined,
+  hasStructuredCargo = false,
+): RollingMemoryHighlight[] {
+  const stripped = (raw || "").replace(MEMORY_FILLER_RE, " ").trim();
+  if (!stripped) return [];
+
+  // 1) New explicit tagged lines: 【最新动态】... / [报价基准] ... / - 跟进重点：...
+  const rawLines = stripped
+    .split(/\r?\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const taggedItems: RollingMemoryHighlight[] = [];
+  for (const line of rawLines) {
+    const bracketMatch = line.match(/^[-•·*\d.)\s]*[【\[]([\u4e00-\u9fa5A-Za-z0-9]{2,8})[】\]][：:\s]*(.+)$/);
+    if (bracketMatch) {
+      const txt = truncateHighlight(bracketMatch[2], 96);
+      if (txt) taggedItems.push({ tag: bracketMatch[1], text: txt });
+      continue;
+    }
+    const colonBulletMatch = line.match(/^[-•·*]\s*([\u4e00-\u9fa5]{2,6})[：:]\s*(.+)$/);
+    if (colonBulletMatch) {
+      const txt = truncateHighlight(colonBulletMatch[2], 96);
+      if (txt) taggedItems.push({ tag: colonBulletMatch[1], text: txt });
+    }
+  }
+  if (taggedItems.length > 0) {
+    return taggedItems.slice(0, 3);
+  }
+
+  // 2) Short single-sentence summary without legacy multi-section labels -> render cleanly as 1 item
+  const hasLegacyLabels = /(?:货盘|航线报价|下一步)[:：]?/.test(stripped);
+  if (rawLines.length === 1 && stripped.length <= 78 && !hasLegacyLabels) {
+    return [{ text: stripped }];
+  }
+
+  // 3) Legacy merged paragraphs / walls-of-text -> distill into <= 3 deduplicated high-signal bullets
+  const normalized = stripped
+    .replace(/\s+(?=(?:货盘|航线报价|最新动态|最新进展|下一步)[:：]?)/g, "\n")
+    .replace(/(?<=[。！？])\s*/g, "\n");
+  const segments = normalized
+    .split(/\r?\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4);
+
+  const progressList: string[] = [];
+  const quoteList: string[] = [];
+  const actionList: string[] = [];
+  const cargoList: string[] = [];
+
+  for (const seg of segments) {
+    if (/^货盘[:：]/.test(seg)) {
+      const body = seg.replace(/^货盘[:：]\s*/, "").trim();
+      if (body && !cargoList.includes(body)) cargoList.push(body);
+      continue;
+    }
+    if (/^航线报价[:：]/.test(seg)) {
+      const body = seg.replace(/^航线报价[:：]\s*/, "").trim();
+      if (body && !quoteList.includes(body)) quoteList.push(body);
+      continue;
+    }
+    if (/^(?:下一步(?:平台侧重点)?|待跟进|重点跟进|需进一步)/.test(seg)) {
+      const body = seg
+        .replace(/^(?:下一步(?:平台侧重点)?|待跟进)[:：\s]*/, "")
+        .trim();
+      if (body && !actionList.includes(body)) actionList.push(body);
+      continue;
+    }
+    if (/\d+(?:\.\d+)?(?:\+\d+(?:\.\d+)?)?\s*元?\/(?:kg|cbm|方)/i.test(seg) && quoteList.length === 0 && !/商家\d+月/.test(seg)) {
+      quoteList.push(seg);
+      continue;
+    }
+    if (!progressList.includes(seg)) {
+      progressList.push(seg);
+    }
+  }
+
+  const out: RollingMemoryHighlight[] = [];
+  if (progressList.length > 0) {
+    out.push({ tag: "最新动态", text: truncateHighlight(progressList[0], 88) });
+  }
+  if (quoteList.length > 0) {
+    out.push({ tag: "报价基准", text: truncateHighlight(quoteList[0], 88) });
+  }
+  if (actionList.length > 0) {
+    out.push({ tag: "跟进重点", text: truncateHighlight(actionList[0], 84) });
+  }
+  if (out.length < 3 && progressList.length > 1) {
+    out.push({ tag: "补充进展", text: truncateHighlight(progressList[1], 84) });
+  }
+  if (out.length < 2 && !hasStructuredCargo && cargoList.length > 0) {
+    out.unshift({ tag: "货盘概况", text: truncateHighlight(cargoList[0], 84) });
+  }
+
+  if (out.length === 0) {
+    return [{ text: truncateHighlight(stripped, 120) }];
+  }
+  return out.slice(0, 3);
+}
+
 function addDaysIso(baseIso: string, days: number): string {
   const [y, m, d] = baseIso.split("-").map(Number);
   const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + days));
@@ -80,6 +210,7 @@ export function CompanyBentoRoom({
   backLabel = "返回公司档案",
   onBack,
   onNavigateCompany,
+  onCompanyMergedInto,
   onCompanyDeleted,
   onOpenChat,
   onCloseChat,
@@ -94,6 +225,7 @@ export function CompanyBentoRoom({
   backLabel?: string;
   onBack: () => void;
   onNavigateCompany: (nextCompanyId: string) => void;
+  onCompanyMergedInto?: (absorbedCompanyId: string, targetCompanyId: string) => void;
   onCompanyDeleted: (deletedCompanyId: string) => void;
   onOpenChat: (target?: MessageJumpTarget | null, companyName?: string) => void;
   onCloseChat?: () => void;
@@ -124,6 +256,8 @@ export function CompanyBentoRoom({
   const [cargoCategoryDraft, setCargoCategoryDraft] = useState("");
   const [cargoVolumeDraft, setCargoVolumeDraft] = useState("");
   const [cargoQuoteDraft, setCargoQuoteDraft] = useState("");
+  const [blockerTypeDraft, setBlockerTypeDraft] = useState<V2BlockerType>("");
+  const [blockerNoteDraft, setBlockerNoteDraft] = useState("");
 
   // Decoupled Todo modal, Complete-with-note modal & Follow-up Log modal
   const [todoModalOpen, setTodoModalOpen] = useState(false);
@@ -160,13 +294,22 @@ export function CompanyBentoRoom({
   const [editStatus, setEditStatus] = useState<V2ShipmentStatus>("ordered");
   const [editQuote, setEditQuote] = useState("");
 
-  // Contacts candidate search modal
+  // Contacts candidate search modal, shared-group roster mode & suggestion collapse state
   const [addContactOpen, setAddContactOpen] = useState(false);
+  const [candScope, setCandScope] = useState<"candidates" | "shared_groups">("candidates");
   const [candQuery, setCandQuery] = useState("");
   const [candidates, setCandidates] = useState<V2ContactCandidateItem[]>([]);
+  const [mergeSugsExpanded, setMergeSugsExpanded] = useState(false);
+  const [editingContactRemark, setEditingContactRemark] = useState<{
+    contact_id: string;
+    display_name: string;
+    copy_name: string;
+  } | null>(null);
+  const [contactRemarkDraft, setContactRemarkDraft] = useState("");
 
   // Merge & Delete modals
   const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergeDirection, setMergeDirection] = useState<"into_target" | "absorb_source">("into_target");
   const [allCompanies, setAllCompanies] = useState<CompanySearchOption[]>([]);
   const [mergeSourceId, setMergeSourceId] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -196,6 +339,7 @@ export function CompanyBentoRoom({
     shipmentModalOpen ||
     shopModalOpen ||
     addContactOpen ||
+    Boolean(editingContactRemark) ||
     mergeOpen ||
     deleteOpen;
 
@@ -214,6 +358,7 @@ export function CompanyBentoRoom({
       ev.stopPropagation();
       if (deleteOpen) setDeleteOpen(false);
       else if (mergeOpen) setMergeOpen(false);
+      else if (editingContactRemark) setEditingContactRemark(null);
       else if (addContactOpen) setAddContactOpen(false);
       else if (shopModalOpen) setShopModalOpen(false);
       else if (shipmentModalOpen) setShipmentModalOpen(false);
@@ -230,6 +375,7 @@ export function CompanyBentoRoom({
     deleteOpen,
     mergeOpen,
     addContactOpen,
+    editingContactRemark,
     shopModalOpen,
     shipmentModalOpen,
     completingTodo,
@@ -241,6 +387,7 @@ export function CompanyBentoRoom({
 
   useEffect(() => {
     setCargoModalOpen(false);
+    setMergeSugsExpanded(false);
   }, [companyId]);
 
   useEffect(() => {
@@ -297,7 +444,11 @@ export function CompanyBentoRoom({
   useEffect(() => {
     if (!addContactOpen || !account) return;
     const controller = new AbortController();
-    const params = new URLSearchParams({ account_id: account, q: candQuery.trim() });
+    const params = new URLSearchParams({
+      account_id: account,
+      q: candQuery.trim(),
+      scope: candScope,
+    });
     request<{ items: V2ContactCandidateItem[] }>(
       `/api/v2/companies/${encodeURIComponent(companyId)}/contact-candidates?${params}`,
       { signal: controller.signal },
@@ -309,7 +460,7 @@ export function CompanyBentoRoom({
         if (!controller.signal.aborted) setCandidates([]);
       });
     return () => controller.abort();
-  }, [addContactOpen, candQuery, account, companyId, detail?.contacts?.length]);
+  }, [addContactOpen, candQuery, candScope, account, companyId, detail?.contacts?.length, reload]);
 
   useEffect(() => {
     if (!mergeOpen || !account) return;
@@ -320,21 +471,26 @@ export function CompanyBentoRoom({
     })
       .then((res) => {
         if (controller.signal.aborted) return;
+        const peers = (res.items || []).filter((c) => c.company_id !== companyId);
+        peers.sort((a, b) => {
+          const scoreA = (a.name_confirmed ? 2 : 0) + (a.contact_count > 1 ? 2 : 0) + (a.shop_count > 0 ? 1 : 0);
+          const scoreB = (b.name_confirmed ? 2 : 0) + (b.contact_count > 1 ? 2 : 0) + (b.shop_count > 0 ? 1 : 0);
+          return scoreB - scoreA;
+        });
         setAllCompanies(
-          (res.items || [])
-            .filter((c) => c.company_id !== companyId)
-            .map((c) => ({
-              id: c.company_id,
-              label: c.company_name,
-              sublabel: [
-                c.primary_contact_name ? `主沟通人: ${c.primary_contact_name}` : "",
-                c.shop_count > 0 ? `${c.shop_count}店` : "",
-              ]
-                .filter(Boolean)
-                .join(" · "),
-              badge: c.stage,
-              searchText: c.search_text || "",
-            })),
+          peers.map((c) => ({
+            id: c.company_id,
+            label: c.company_name,
+            sublabel: [
+              c.primary_contact_name ? `主沟通人: ${c.primary_contact_name}` : "",
+              c.contact_count > 1 ? `${c.contact_count}位沟通人` : "",
+              c.shop_count > 0 ? `${c.shop_count}店` : "",
+            ]
+              .filter(Boolean)
+              .join(" · "),
+            badge: c.stage,
+            searchText: c.search_text || "",
+          })),
         );
       })
       .catch(() => {});
@@ -641,10 +797,9 @@ export function CompanyBentoRoom({
           method: "POST",
           body: JSON.stringify({ account_id: account, contact_id: cid }),
         });
-        setAddContactOpen(false);
-        setCandQuery("");
+        setCandidates((prev) => prev.filter((c) => c.contact_id !== cid));
         setReload((v) => v + 1);
-        notify("已关联微信沟通人");
+        notify("已关联微信沟通人（可继续勾选关联其他同群同事）");
       } catch (err) {
         notify(messageFor(err));
       }
@@ -665,26 +820,113 @@ export function CompanyBentoRoom({
           return;
         }
         setReload((v) => v + 1);
-        notify("已解绑该联系人");
+        notify("已解绑并恢复为独立客户档案与待办");
       } catch (err) {
         notify(messageFor(err));
       }
     });
   };
 
-  const handleResolveMergeSug = async (cid: string, action: "accept" | "split" | "dismiss") => {
+  const handleResolveMergeSug = async (cid: string, action: V2MergeSuggestionAction) => {
     if (!account) return;
+    const toastByAction: Record<V2MergeSuggestionAction, string> = {
+      accept: "已并入本公司沟通人",
+      split: "已独立建档",
+      dismiss: "已忽略该同群建议",
+      mark_platform: "已标为「平台同事」并锁定（自动清理误建档案与待办）",
+      mark_provider: "已标为「服务商」并锁定（自动清理误建档案与待办）",
+      mark_unknown: "已标为「非业务」并锁定（自动清理误建档案与待办）",
+    };
     await runMutation(async () => {
       try {
-        await request(
+        const updated = await request<V2CompanyBentoDetail & { company_deleted?: boolean }>(
           `/api/v2/companies/${encodeURIComponent(companyId)}/merge-suggestions/${encodeURIComponent(cid)}/resolve`,
           {
             method: "POST",
             body: JSON.stringify({ account_id: account, action }),
           },
         );
+        if (updated?.company_deleted) {
+          notify(toastByAction[action]);
+          onCompanyDeleted(companyId);
+          return;
+        }
+        if (updated && updated.company) {
+          setDetail(updated);
+        }
         setReload((v) => v + 1);
-        notify(action === "accept" ? "已并入本公司沟通人" : "已处理同群建议");
+        notify(toastByAction[action]);
+      } catch (err) {
+        notify(messageFor(err));
+      }
+    });
+  };
+
+  const handleDismissAllMergeSugs = async () => {
+    if (!account) return;
+    await runMutation(async () => {
+      try {
+        const updated = await request<V2CompanyBentoDetail>(
+          `/api/v2/companies/${encodeURIComponent(companyId)}/merge-suggestions/dismiss-all`,
+          {
+            method: "POST",
+            body: JSON.stringify({ account_id: account }),
+          },
+        );
+        if (updated && updated.company) {
+          setDetail(updated);
+        }
+        setMergeSugsExpanded(false);
+        setReload((v) => v + 1);
+        notify("已全部忽略当前同群待确认提示");
+      } catch (err) {
+        notify(messageFor(err));
+      }
+    });
+  };
+
+  const handleMarkContactNonMerchantRole = async (
+    cid: string,
+    targetRole: Exclude<Role, "merchant">,
+    opts?: { fromBoundTable?: boolean },
+  ) => {
+    if (!account) return;
+    const roleLabelMap: Record<Exclude<Role, "merchant">, string> = {
+      platform: "平台同事",
+      provider: "服务商",
+      unknown: "非业务",
+    };
+    const isSoleBound = Boolean(opts?.fromBoundTable && (detail?.contacts?.length ?? 0) <= 1);
+    await runMutation(async () => {
+      try {
+        await request<V2RoleUpdateResponse>("/api/v2/contacts/roles", {
+          method: "POST",
+          body: JSON.stringify({
+            account_id: account,
+            contact_ids: [cid],
+            role: targetRole,
+          }),
+        });
+        setCandidates((prev) =>
+          prev.map((c) =>
+            c.contact_id === cid
+              ? {
+                  ...c,
+                  role: targetRole,
+                  role_locked: true,
+                  current_company_name: "",
+                  is_same_group_recommend: false,
+                }
+              : c,
+          ),
+        );
+        if (isSoleBound) {
+          notify(`已将该联系人改标为「${roleLabelMap[targetRole]}」，原单人公司档案已自动清理`);
+          onCompanyDeleted(companyId);
+          return;
+        }
+        setReload((v) => v + 1);
+        notify(`已标为「${roleLabelMap[targetRole]}」并锁定身份`);
       } catch (err) {
         notify(messageFor(err));
       }
@@ -693,8 +935,25 @@ export function CompanyBentoRoom({
 
   const handleConfirmMerge = async () => {
     if (!account || !mergeSourceId) return;
+    const pickedLabel = allCompanies.find((x) => x.id === mergeSourceId)?.label || "目标公司";
     await runMutation(async () => {
       try {
+        if (mergeDirection === "into_target") {
+          const targetId = mergeSourceId;
+          await request(`/api/v2/companies/${encodeURIComponent(targetId)}/merge`, {
+            method: "POST",
+            body: JSON.stringify({ account_id: account, source_company_id: companyId }),
+          });
+          setMergeOpen(false);
+          setMergeSourceId("");
+          notify(`已将「${co?.company_name || "当前档案"}」并入「${pickedLabel}」`);
+          if (onCompanyMergedInto) {
+            onCompanyMergedInto(companyId, targetId);
+          } else {
+            onNavigateCompany(targetId);
+          }
+          return;
+        }
         await request(`/api/v2/companies/${encodeURIComponent(companyId)}/merge`, {
           method: "POST",
           body: JSON.stringify({ account_id: account, source_company_id: mergeSourceId }),
@@ -702,7 +961,7 @@ export function CompanyBentoRoom({
         setMergeOpen(false);
         setMergeSourceId("");
         setReload((v) => v + 1);
-        notify("已合并客户档案及名下联系人、店铺与备货记录");
+        notify(`已将「${pickedLabel}」并入当前公司档案`);
       } catch (err) {
         notify(messageFor(err));
       }
@@ -802,7 +1061,11 @@ export function CompanyBentoRoom({
           <button
             type="button"
             className="bento-btn ghost sm"
-            onClick={() => setMergeOpen(true)}
+            onClick={() => {
+              setMergeDirection("into_target");
+              setMergeSourceId("");
+              setMergeOpen(true);
+            }}
           >
             <GitMerge size={13} />
             <span>合并公司</span>
@@ -1074,13 +1337,72 @@ export function CompanyBentoRoom({
                         )}
                       </div>
                     )}
-                  <div className="crm-digest-memory">
-                    <Sparkles size={13} />
-                    <span>
-                      {co.rolling_memory ||
-                        "可点击右侧「备货画像」手工维护标准字段，或点顶栏「AI 刷新记忆」从聊天自动提炼"}
-                    </span>
-                  </div>
+                  {(co.blocker_label || co.blocker_note || co.followup_mode === "price_card_pool" || co.next_review_at) && (
+                    <div className="crm-digest-blocker-row">
+                      {(co.blocker_label || co.blocker_note) && (
+                        <span className={`crm-blocker-pill type-${co.blocker_type || "other"}`}>
+                          <AlertCircle size={12} />
+                          <span>
+                            卡点：
+                            {[co.blocker_label, co.blocker_note].filter(Boolean).join(" · ")}
+                          </span>
+                        </span>
+                      )}
+                      {co.followup_mode === "price_card_pool" && (
+                        <span className="crm-followup-chip is-pool">待价卡更新推进池</span>
+                      )}
+                      {co.followup_mode === "active" && co.next_review_at && openTodos.length === 0 && (
+                        <span className="crm-followup-chip is-scheduled">
+                          下次复盘：{co.next_review_at}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  {(() => {
+                    const hasCargoPills = Boolean(
+                      co.cargo_profile &&
+                        (co.cargo_profile.target_markets ||
+                          co.cargo_profile.preferred_channels ||
+                          co.cargo_profile.cargo_category ||
+                          co.cargo_profile.typical_volume ||
+                          co.cargo_profile.latest_quote_summary),
+                    );
+                    const highlights = parseRollingMemoryHighlights(
+                      co.rolling_memory,
+                      hasCargoPills,
+                    );
+                    if (highlights.length === 0) {
+                      return (
+                        <div className="crm-digest-memory is-empty">
+                          <Sparkles size={13} className="crm-memory-sparkle" />
+                          <span>
+                            可点击右侧「备货画像」手工维护标准字段与未下单卡点，或点顶栏「AI 刷新记忆」自动提炼
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (highlights.length === 1 && !highlights[0].tag) {
+                      return (
+                        <div className="crm-digest-memory">
+                          <Sparkles size={13} className="crm-memory-sparkle" />
+                          <span>{highlights[0].text}</span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="crm-digest-memory is-structured">
+                        <Sparkles size={13} className="crm-memory-sparkle" />
+                        <ul className="crm-memory-list">
+                          {highlights.map((item, idx) => (
+                            <li key={`${item.tag || "m"}-${idx}`} className="crm-memory-item">
+                              {item.tag && <span className="crm-memory-tag">{item.tag}</span>}
+                              <span className="crm-memory-text">{item.text}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div className="bento-asset-actions">
                   <button
@@ -1094,6 +1416,8 @@ export function CompanyBentoRoom({
                       setCargoCategoryDraft(cp?.cargo_category || "");
                       setCargoVolumeDraft(cp?.typical_volume || "");
                       setCargoQuoteDraft(cp?.latest_quote_summary || "");
+                      setBlockerTypeDraft((co.blocker_type as V2BlockerType) || "");
+                      setBlockerNoteDraft(co.blocker_note || "");
                       setCargoModalOpen(true);
                     }}
                   >
@@ -1117,46 +1441,118 @@ export function CompanyBentoRoom({
             </div>
           </div>
 
-          {/* Same-Group Colleague Suggestions Banner */}
-          {(detail?.merge_suggestions?.length ?? 0) > 0 && (
-            <div className="crm-merge-banner-stack">
-              {detail!.merge_suggestions.map((ms) => (
-                <div key={ms.contact_id} className="bento-merge-hint-card">
-                  <span>
-                    发现同群对接人 <strong>{ms.display_name}</strong>
-                    {ms.shared_group_title ? `（${ms.shared_group_title}）` : ""}
-                  </span>
-                  <div className="bento-asset-actions">
-                    <button
-                      type="button"
-                      className="bento-btn primary xs"
-                      disabled={submitting}
-                      onClick={() => void handleResolveMergeSug(ms.contact_id, "accept")}
-                    >
-                      并入本公司
-                    </button>
-                    <button
-                      type="button"
-                      className="bento-btn ghost xs"
-                      disabled={submitting}
-                      onClick={() => void handleResolveMergeSug(ms.contact_id, "split")}
-                    >
-                      独立建档
-                    </button>
-                    <button
-                      type="button"
-                      className="bento-icon-btn"
-                      aria-label={`忽略同群建议 ${ms.display_name}`}
-                      disabled={submitting}
-                      onClick={() => void handleResolveMergeSug(ms.contact_id, "dismiss")}
-                    >
-                      <X size={12} />
-                    </button>
+          {/* Compact Same-Group Colleague Suggestions Panel with 1-Click Role Triage */}
+          {(detail?.merge_suggestions?.length ?? 0) > 0 && (() => {
+            const allSugs = detail!.merge_suggestions;
+            const collapsedLimit = 2;
+            const hasOverflow = allSugs.length > collapsedLimit;
+            const shownSugs = hasOverflow && !mergeSugsExpanded ? allSugs.slice(0, collapsedLimit) : allSugs;
+            return (
+              <div className="crm-merge-banner-panel" role="region" aria-label="同群待确认联系人">
+                {allSugs.length > 1 && (
+                  <div className="crm-merge-banner-head">
+                    <span className="crm-merge-banner-summary">
+                      发现 <strong>{allSugs.length}</strong> 位同群待确认联系人（买手/同事/货代可直接一键定性排除）
+                    </span>
+                    <div className="bento-asset-actions">
+                      {hasOverflow && (
+                        <button
+                          type="button"
+                          className="bento-btn ghost xs"
+                          onClick={() => setMergeSugsExpanded((v) => !v)}
+                        >
+                          {mergeSugsExpanded ? "收起" : `展开全部 (${allSugs.length})`}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="bento-btn ghost xs"
+                        onClick={() => {
+                          setCandScope("shared_groups");
+                          setCandQuery("");
+                          setAddContactOpen(true);
+                        }}
+                      >
+                        同群成员管理
+                      </button>
+                      <button
+                        type="button"
+                        className="bento-btn subtle xs"
+                        disabled={submitting}
+                        onClick={() => void handleDismissAllMergeSugs()}
+                      >
+                        全部忽略
+                      </button>
+                    </div>
                   </div>
+                )}
+                <div className="crm-merge-banner-stack">
+                  {shownSugs.map((ms) => (
+                    <div key={ms.contact_id} className="bento-merge-hint-card">
+                      <span>
+                        发现同群对接人 <strong>{ms.display_name}</strong>
+                        {ms.shared_group_title ? `（${ms.shared_group_title}）` : ""}
+                      </span>
+                      <div className="bento-asset-actions">
+                        <button
+                          type="button"
+                          className="bento-btn primary xs"
+                          disabled={submitting}
+                          onClick={() => void handleResolveMergeSug(ms.contact_id, "accept")}
+                        >
+                          并入本公司
+                        </button>
+                        <button
+                          type="button"
+                          className="bento-btn ghost xs"
+                          title="标记为平台买手/运营同事并锁定（自动清理误建单人档案与待办）"
+                          disabled={submitting}
+                          onClick={() => void handleResolveMergeSug(ms.contact_id, "mark_platform")}
+                        >
+                          平台
+                        </button>
+                        <button
+                          type="button"
+                          className="bento-btn ghost xs"
+                          title="标记为物流服务商/货代并锁定（自动清理误建单人档案与待办）"
+                          disabled={submitting}
+                          onClick={() => void handleResolveMergeSug(ms.contact_id, "mark_provider")}
+                        >
+                          服务商
+                        </button>
+                        <button
+                          type="button"
+                          className="bento-btn ghost xs"
+                          title="标记为非业务人员并锁定（自动清理误建单人档案与待办）"
+                          disabled={submitting}
+                          onClick={() => void handleResolveMergeSug(ms.contact_id, "mark_unknown")}
+                        >
+                          非业务
+                        </button>
+                        <button
+                          type="button"
+                          className="bento-btn subtle xs"
+                          disabled={submitting}
+                          onClick={() => void handleResolveMergeSug(ms.contact_id, "split")}
+                        >
+                          独立建档
+                        </button>
+                        <button
+                          type="button"
+                          className="bento-icon-btn"
+                          aria-label={`忽略同群建议 ${ms.display_name}`}
+                          disabled={submitting}
+                          onClick={() => void handleResolveMergeSug(ms.contact_id, "dismiss")}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+              </div>
+            );
+          })()}
 
           {/* Unified Clean Detail Surface with 2 Focused Section Tabs */}
           <div className="crm-detail-surface">
@@ -1683,14 +2079,31 @@ export function CompanyBentoRoom({
                       <h2>微信沟通人</h2>
                       <span className="bento-count-pill">{detail?.contacts?.length ?? 0}</span>
                     </div>
-                    <button
-                      type="button"
-                      className="bento-btn ghost sm"
-                      onClick={() => setAddContactOpen(true)}
-                    >
-                      <UserPlus size={14} />
-                      <span>关联微信</span>
-                    </button>
+                    <div className="bento-asset-actions">
+                      <button
+                        type="button"
+                        className="bento-btn ghost sm"
+                        onClick={() => {
+                          setCandScope("shared_groups");
+                          setCandQuery("");
+                          setAddContactOpen(true);
+                        }}
+                      >
+                        <Users size={14} />
+                        <span>同群身份核对</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="bento-btn ghost sm"
+                        onClick={() => {
+                          setCandScope("candidates");
+                          setAddContactOpen(true);
+                        }}
+                      >
+                        <UserPlus size={14} />
+                        <span>关联微信</span>
+                      </button>
+                    </div>
                   </header>
 
                   {(detail?.contacts?.length ?? 0) === 0 ? (
@@ -1726,6 +2139,25 @@ export function CompanyBentoRoom({
                                 <div className="bento-asset-actions">
                                   <button
                                     type="button"
+                                    className="bento-btn ghost xs"
+                                    title="为特殊表情/频繁改名的微信联系人设置固定 CRM 备注名"
+                                    aria-label={`编辑沟通人备注 ${ct.display_name}`}
+                                    onClick={() => {
+                                      setEditingContactRemark({
+                                        contact_id: ct.contact_id,
+                                        display_name: ct.display_name,
+                                        copy_name: ct.copy_name,
+                                      });
+                                      setContactRemarkDraft(
+                                        ct.display_name !== ct.copy_name ? ct.display_name : "",
+                                      );
+                                    }}
+                                  >
+                                    <Pencil size={12} />
+                                    <span>备注</span>
+                                  </button>
+                                  <button
+                                    type="button"
                                     className="bento-icon-btn"
                                     title="复制微信号/备注"
                                     aria-label={`复制 ${ct.display_name}`}
@@ -1752,6 +2184,32 @@ export function CompanyBentoRoom({
                                       设为主沟通人
                                     </button>
                                   )}
+                                  <button
+                                    type="button"
+                                    className="bento-btn subtle xs"
+                                    title="误绑了买手或平台同事？一键移出并锁定为平台同事（不生成独立商家卡）"
+                                    disabled={submitting}
+                                    onClick={() =>
+                                      void handleMarkContactNonMerchantRole(ct.contact_id, "platform", {
+                                        fromBoundTable: true,
+                                      })
+                                    }
+                                  >
+                                    改标平台
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="bento-btn subtle xs"
+                                    title="误绑了物流货代？一键移出并锁定为服务商（不生成独立商家卡）"
+                                    disabled={submitting}
+                                    onClick={() =>
+                                      void handleMarkContactNonMerchantRole(ct.contact_id, "provider", {
+                                        fromBoundTable: true,
+                                      })
+                                    }
+                                  >
+                                    改标服务商
+                                  </button>
                                   <button
                                     type="button"
                                     className="bento-btn subtle xs"
@@ -2248,39 +2706,197 @@ export function CompanyBentoRoom({
               </button>
             </header>
             <div className="bento-modal-body">
+              <div className="bento-stage-pills" role="group" aria-label="联系人筛选范围">
+                <button
+                  type="button"
+                  className={`bento-filter-pill${candScope === "candidates" ? " is-active" : ""}`}
+                  onClick={() => setCandScope("candidates")}
+                >
+                  全部可关联
+                </button>
+                <button
+                  type="button"
+                  className={`bento-filter-pill${candScope === "shared_groups" ? " is-active" : ""}`}
+                  onClick={() => setCandScope("shared_groups")}
+                >
+                  同群成员身份管理
+                </button>
+              </div>
               <input
                 type="search"
                 className="crm-modal-search"
                 value={candQuery}
                 onChange={(e) => setCandQuery(e.target.value)}
-                placeholder="搜索微信昵称或备注添加…"
+                placeholder="搜索昵称、备注、群名片、曾用名或所在群名…"
                 autoFocus
               />
               <div className="crm-candidate-scroll">
                 {candidates.length === 0 ? (
-                  <div className="bento-asset-sub">未找到匹配的未关联联系人。</div>
+                  <div className="bento-asset-sub">
+                    {candScope === "shared_groups"
+                      ? "当前公司沟通人暂无共享微信群其他成员，可切换到「全部可关联」按姓名搜索。"
+                      : "未找到匹配的未关联联系人（可输入对方所在对接群名称或群名片查找表情昵称联系人）。"}
+                  </div>
                 ) : (
-                  candidates.slice(0, 12).map((cand) => (
-                    <div key={cand.contact_id} className="crm-flat-row">
-                      <div className="bento-asset-main">
-                        <span className="bento-asset-title">{cand.display_name}</span>
-                        {cand.current_company_name && (
-                          <span className="bento-asset-sub">当前归属：{cand.current_company_name}</span>
-                        )}
+                  candidates.slice(0, candScope === "shared_groups" ? 50 : 20).map((cand) => {
+                    const roleBadgeText =
+                      cand.role === "merchant"
+                        ? "商家"
+                        : cand.role === "platform"
+                          ? "平台同事"
+                          : cand.role === "provider"
+                            ? "服务商"
+                            : "非业务/未定";
+                    return (
+                      <div key={cand.contact_id} className="crm-flat-row">
+                        <div className="bento-asset-main">
+                          <span className="bento-asset-title">
+                            {cand.display_name}
+                            {cand.is_same_group_recommend && (
+                              <span className="bento-badge green" style={{ marginLeft: 6 }}>同群推荐</span>
+                            )}
+                            <span className="bento-badge muted" style={{ marginLeft: 6 }}>
+                              {roleBadgeText}
+                              {cand.role_locked ? " · 已锁定" : ""}
+                            </span>
+                          </span>
+                          {cand.shared_group_title && (
+                            <span className="bento-asset-sub">同群：{cand.shared_group_title}</span>
+                          )}
+                          {cand.alias_hint && (
+                            <span className="bento-asset-sub">{cand.alias_hint}</span>
+                          )}
+                          {cand.current_company_name && (
+                            <span className="bento-asset-sub">当前归属：{cand.current_company_name}</span>
+                          )}
+                        </div>
+                        <div className="bento-asset-actions">
+                          <button
+                            type="button"
+                            className="bento-btn primary xs"
+                            disabled={submitting}
+                            onClick={() => void handleBindCandidate(cand.contact_id)}
+                          >
+                            关联
+                          </button>
+                          <button
+                            type="button"
+                            className={`bento-btn xs ${cand.role === "platform" && cand.role_locked ? "subtle" : "ghost"}`}
+                            disabled={submitting}
+                            onClick={() => void handleMarkContactNonMerchantRole(cand.contact_id, "platform")}
+                          >
+                            平台
+                          </button>
+                          <button
+                            type="button"
+                            className={`bento-btn xs ${cand.role === "provider" && cand.role_locked ? "subtle" : "ghost"}`}
+                            disabled={submitting}
+                            onClick={() => void handleMarkContactNonMerchantRole(cand.contact_id, "provider")}
+                          >
+                            服务商
+                          </button>
+                          <button
+                            type="button"
+                            className={`bento-btn xs ${cand.role === "unknown" && cand.role_locked ? "subtle" : "ghost"}`}
+                            disabled={submitting}
+                            onClick={() => void handleMarkContactNonMerchantRole(cand.contact_id, "unknown")}
+                          >
+                            非业务
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        className="bento-btn primary xs"
-                        disabled={submitting}
-                        onClick={() => void handleBindCandidate(cand.contact_id)}
-                      >
-                        关联
-                      </button>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
+            <footer className="bento-modal-foot" style={{ justifyContent: "space-between" }}>
+              <span className="bento-asset-sub">
+                当前已关联 {detail?.contacts?.length ?? 1} 位沟通人，可连续点击「关联」批量添加
+              </span>
+              <button
+                type="button"
+                className="bento-btn primary"
+                onClick={() => setAddContactOpen(false)}
+              >
+                完成
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Edit Bound Contact CRM Remark (for emoji/special-char or renamed nicknames) */}
+      {editingContactRemark && (
+        <div
+          className="bento-modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setEditingContactRemark(null);
+          }}
+        >
+          <div
+            className="bento-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="修改沟通人备注名"
+          >
+            <header className="bento-modal-head">
+              <h3>修改沟通人备注名</h3>
+              <button
+                type="button"
+                className="bento-icon-btn"
+                aria-label="关闭沟通人备注弹窗"
+                onClick={() => setEditingContactRemark(null)}
+              >
+                <X size={16} />
+              </button>
+            </header>
+            <div className="bento-modal-body">
+              <div className="bento-asset-sub">
+                微信原名：<strong>{editingContactRemark.copy_name}</strong>（设置 CRM 备注后，即使对方微信改名或用特殊表情，系统内也始终固定显示你的备注名，且不影响一键复制微信原名）
+              </div>
+              <label className="bento-field">
+                <span>沟通人备注名</span>
+                <input
+                  type="text"
+                  aria-label="沟通人备注名"
+                  autoFocus
+                  value={contactRemarkDraft}
+                  onChange={(e) => setContactRemarkDraft(e.target.value)}
+                  placeholder={`如：${co?.company_name || "商家"}-物流对接人（留空恢复显示微信原名）`}
+                />
+              </label>
+            </div>
+            <footer className="bento-modal-foot">
+              <button type="button" className="bento-btn ghost" onClick={() => setEditingContactRemark(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="bento-btn primary"
+                disabled={submitting}
+                onClick={() =>
+                  void runMutation(async () => {
+                    try {
+                      await request(`/api/v2/contacts/${encodeURIComponent(editingContactRemark.contact_id)}/remark`, {
+                        method: "PATCH",
+                        body: JSON.stringify({
+                          account_id: account,
+                          custom_remark: contactRemarkDraft.trim(),
+                        }),
+                      });
+                      setEditingContactRemark(null);
+                      setReload((v) => v + 1);
+                      notify("已保存沟通人备注名");
+                    } catch (err) {
+                      notify(messageFor(err));
+                    }
+                  })
+                }
+              >
+                保存备注
+              </button>
+            </footer>
           </div>
         </div>
       )}
@@ -2297,10 +2913,14 @@ export function CompanyBentoRoom({
             className="bento-modal-card"
             role="dialog"
             aria-modal="true"
-            aria-label="合并其他公司档案"
+            aria-label="合并公司档案"
           >
             <header className="bento-modal-head">
-              <h3>将其他公司档案合并入「{co.company_name}」</h3>
+              <h3>
+                {mergeDirection === "into_target"
+                  ? `将「${co.company_name}」并入已有公司`
+                  : `将其他公司档案合并入「${co.company_name}」`}
+              </h3>
               <button
                 type="button"
                 className="bento-icon-btn"
@@ -2311,15 +2931,41 @@ export function CompanyBentoRoom({
               </button>
             </header>
             <div className="bento-modal-body">
+              <div className="crm-scope-segmented" role="group" aria-label="合并方向" style={{ alignSelf: "flex-start" }}>
+                <button
+                  type="button"
+                  aria-pressed={mergeDirection === "into_target"}
+                  className={`crm-scope-seg-btn${mergeDirection === "into_target" ? " is-active" : ""}`}
+                  onClick={() => setMergeDirection("into_target")}
+                >
+                  并入所选已有公司（推荐）
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={mergeDirection === "absorb_source"}
+                  className={`crm-scope-seg-btn${mergeDirection === "absorb_source" ? " is-active" : ""}`}
+                  onClick={() => setMergeDirection("absorb_source")}
+                >
+                  吸纳其他档案入本公司
+                </button>
+              </div>
               <p className="bento-asset-sub" style={{ margin: 0 }}>
-                选择要被合并的重复客户档案，其名下微信沟通人、店铺、备货记录与待办将全部自动归入当前公司：
+                {mergeDirection === "into_target" ? (
+                  <>
+                    保留下方选中的<strong>目标公司</strong>主档案，将当前「<strong>{co.company_name}</strong>」的联系人、店铺、备货与跟进记录全部归入目标公司，并自动跳转至该公司：
+                  </>
+                ) : (
+                  <>
+                    保留当前主档案「<strong>{co.company_name}</strong>」，将下方选中的重复档案并入当前公司并移除原重复卡：
+                  </>
+                )}
               </p>
               <CompanySearchCombobox
-                ariaLabel="搜索要并入的公司"
+                ariaLabel={mergeDirection === "into_target" ? "搜索目标已有公司" : "搜索要并入的公司"}
                 options={allCompanies}
                 value={mergeSourceId}
                 onSelect={setMergeSourceId}
-                placeholder="输入公司名、微信名、店铺ID搜索…"
+                placeholder="输入目标公司名、微信名、店铺ID搜索…"
               />
             </div>
             <footer className="bento-modal-foot">
@@ -2332,7 +2978,7 @@ export function CompanyBentoRoom({
                 disabled={!mergeSourceId || submitting}
                 onClick={() => void handleConfirmMerge()}
               >
-                确认合并
+                {mergeDirection === "into_target" ? "确认并入" : "确认合并"}
               </button>
             </footer>
           </div>
@@ -2410,6 +3056,34 @@ export function CompanyBentoRoom({
                   placeholder="如：海运 6.3+1/kg"
                 />
               </label>
+
+              <div className="bento-field">
+                <span>未下单卡点分类（手工选择后自动防覆盖锁定）</span>
+                <div className="crm-blocker-type-pills" role="group" aria-label="未下单卡点分类">
+                  {BLOCKER_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.key || "none"}
+                      type="button"
+                      aria-pressed={blockerTypeDraft === opt.key}
+                      className={`bento-filter-pill xs${blockerTypeDraft === opt.key ? " is-active" : ""}`}
+                      onClick={() => setBlockerTypeDraft(opt.key)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="bento-field">
+                <span>未下单具体症结（选填，160字内）</span>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={blockerNoteDraft}
+                  onChange={(e) => setBlockerNoteDraft(e.target.value)}
+                  placeholder="写明具体未下单症结，如：嫌德国卡航16.5/kg偏高，期望15以内"
+                />
+              </label>
             </div>
             <footer className="bento-modal-foot">
               <button
@@ -2438,6 +3112,12 @@ export function CompanyBentoRoom({
                       diffPatch[k] = drafts[k];
                     }
                   });
+                  if (blockerTypeDraft !== ((co.blocker_type as V2BlockerType) || "")) {
+                    diffPatch.blocker_type = blockerTypeDraft;
+                  }
+                  if (blockerNoteDraft.trim() !== (co.blocker_note || "").trim()) {
+                    diffPatch.blocker_note = blockerNoteDraft.trim();
+                  }
                   if (Object.keys(diffPatch).length > 0) {
                     void patchCompany(diffPatch, "已保存常用备货画像");
                   }

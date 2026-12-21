@@ -354,6 +354,8 @@ export type V2ContactDirectoryItem = {
   has_direct_comm: boolean;
   last_activity_at: string | null;
   preview_snippet: string;
+  alias_hint?: string;
+  search_aliases?: string;
 };
 
 export type V2DirectoryCompanyOption = { company_id: string; company_name: string; stage: V2Stage };
@@ -379,6 +381,7 @@ export type V2RoleUpdateResponse = {
   role: Role;
   card: V2MerchantCard | null;
   promoted_primary_card?: V2MerchantCard | null;
+  company_by_contact?: Record<string, { company_id: string; company_name: string }>;
 };
 
 
@@ -407,10 +410,19 @@ export type V2CompanyContact = {
   created_at?: string;
 };
 
+export type V2MergeSuggestionAction =
+  | "accept"
+  | "split"
+  | "dismiss"
+  | "mark_platform"
+  | "mark_provider"
+  | "mark_unknown";
+
 export type V2CompanyMergeSuggestion = {
   contact_id: string;
   display_name: string;
   copy_name: string;
+  role?: Role;
   shared_group_title: string;
 };
 
@@ -463,17 +475,57 @@ export type V2CompanyTodo = {
   completed_at: string | null;
 };
 
+export type V2BlockerType =
+  | ""
+  | "price"
+  | "timeliness"
+  | "waiting_cargo"
+  | "qualification"
+  | "platform_issue"
+  | "awaiting_quote"
+  | "polite_hold"
+  | "other";
+
+export type V2FollowupMode = "active" | "price_card_pool" | "dormant";
+
+export type V2PriceCardPreviewResponse = {
+  unconverted_total: number;
+  eligible_count: number;
+  already_pushed_count?: number;
+  refresh_existing_count: number;
+  skipped_active_count: number;
+  price_card_pool_count: number;
+};
+
+export type V2PriceCardPushResponse = {
+  pushed_count: number;
+  created_count: number;
+  refreshed_count: number;
+  refresh_existing_count?: number;
+  skipped_active_count: number;
+  unconverted_total: number;
+  today?: string;
+};
+
 export type V2TodoFeedItem = V2CompanyTodo & {
   company_name: string;
   company_stage: V2Stage;
   primary_contact_name: string;
+  primary_contact_copy?: string;
+  blocker_type?: V2BlockerType;
+  blocker_label?: string;
+  blocker_note?: string;
+  followup_mode?: V2FollowupMode;
   bucket: "immediate" | "quoting" | "verify" | "planned";
   is_overdue: boolean;
+  is_scheduled?: boolean;
 };
 
 export type V2TodosFeedResponse = {
   today: string;
   total: number;
+  scheduled_count?: number;
+  price_card_pool_count?: number;
   counts: { immediate: number; quoting: number; verify: number; planned: number };
   items: V2TodoFeedItem[];
 };
@@ -509,6 +561,14 @@ export type V2CompanySummary = {
   latest_shipment_summary: string;
   cargo_profile?: V2CargoProfile;
   cargo_profile_summary?: string;
+  blocker_type?: V2BlockerType;
+  blocker_label?: string;
+  blocker_note?: string;
+  blocker_locked?: boolean;
+  followup_mode?: V2FollowupMode;
+  next_review_at?: string | null;
+  silence_chase_count?: number;
+  pending_agent_trigger?: string;
   open_todo_count: number;
   top_todo_title: string;
   top_todo_due_date: string | null;
@@ -550,5 +610,9 @@ export type V2ContactCandidateItem = {
   display_name: string;
   copy_name: string;
   role: Role;
+  role_locked?: boolean;
   current_company_name: string;
+  shared_group_title?: string;
+  alias_hint?: string;
+  is_same_group_recommend?: boolean;
 };

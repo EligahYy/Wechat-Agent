@@ -1,15 +1,11 @@
-# 文档导航
+# 半托头程CRM 文档总览（本地版 `v1.0.1`）
 
-| 文档 | 内容 |
-| --- | --- |
-| [功能说明文档（白皮书）](FEATURES.md) | 半托头程CRM 本地版 v1.0.1（Schema 41）全部功能模块、独立公司 ID 与种子渐进合并、全量微信 L1/L2 滚动记忆、规整数据表公司档案、双分区公司详情与隐私永久隔离详解 |
-| [日常操作手册（实战 SOP）](USER_GUIDE.md) | 面向一线业务运营：私人聊天隔离、左侧四项导航（`跟进待办 / 公司档案 / 联系人身份 / 设置`）、每日待办流清零、公司档案表检索与双页签详情实操及提示速查 |
-| [Mac 安装、环境初始化与运维指南](MAC_SETUP.md) | 面向装机、升级与运维：环境依赖、`scripts/deploy-local.sh` 一键初始化、`scripts/start-local.sh` 联启与前端自动重编、手动分步调试及 SQLite 备份迁移 |
-| [产品设计](PRODUCT_DESIGN.md) | 独立 `company_id` 领域模型、标准 5 阶段转化漏斗、L1 全量分流与 L2 滚动记忆引擎、主要物流沟通人与 Schema 41 数据表设计 |
-| [交互设计](INTERACTION_DESIGN.md) | 半托头程CRM 界面规范：Temu 品牌标识、左侧四项一级导航、规整 CRM 数据表公司档案、紧凑抬头 + 双分区公司详情与右侧单栏聊天抽屉 |
-| [项目状态](STATUS.md) | 本地版 v1.0.1（Schema 41）已交付模块矩阵、自动化测试基线与推送发布验收清单 |
-| [开发工作流](DEVELOPMENT_WORKFLOW.md) | `main` 分支约定与 Superpowers 项目级技能恢复命令 |
-| [前端开发指南](../frontend/README.md) | React / TypeScript / Vite 开发代理、单元测试与构建说明 |
-| [wx-cli 补丁说明](../patches/wx-cli/README.md) | 本地 `wx-cli 0.7.4+wechat-agent.2` 来源服务定制补丁与鉴权配置 |
+本目录汇总 **半托头程CRM**（欧区半托管头程备货跟进工作台 · 本地版 `v1.0.1`，SQLite `Schema 42`）的部署指南、日常运营手册与产品技术说明：
 
-> 历史迭代的专题设计稿与执行计划归档于 `docs/superpowers/specs/` 与 `docs/superpowers/plans/`。
+- **[功能说明 (`FEATURES.md`)](FEATURES.md)**：系统在微信只读采集、联系人身份与买手大群降噪、公司档案多店铺与 `EU-FH` 备货管理、L1+L2 四步业务跟进 Agent、待价卡更新推进池及后台自动同步上的完整能力清单。
+- **[运营使用手册 (`USER_GUIDE.md`)](USER_GUIDE.md)**：面向一线头程运营的日常跟进 SOP，涵盖 `跟进待办` 五大场景页签处理、`价卡更新推进`、`公司档案` 备货画像与同群对接人身份治理、`联系人身份` 筛查及永久移除。
+- **[Mac 一键部署与启动手册 (`MAC_SETUP.md`)](MAC_SETUP.md)**：新 Mac 环境前置要求（macOS 14+、Python 3.11~3.13、Node.js 24.14.1+、Rust）、`deploy-local.sh` 一键初始化、`start-local.sh` 日常启动、Keychain 密钥配置及常见故障排查。
+- **[产品设计说明 (`PRODUCT_DESIGN.md`)](PRODUCT_DESIGN.md)**：Schema 42 公司中心化领域模型、五阶段转化漏斗与推进门槛、有效沟通准入与买手工作豁免规则、四步业务跟进 Agent 状态机与防骚扰机制。
+- **[交互与视觉设计 (`INTERACTION_DESIGN.md`)](INTERACTION_DESIGN.md)**：四栏侧边导航、五场景待办流、6 列企业 CRM 表格、紧凑公司档案详情（`CompanyBentoRoom`）、右侧聊天原文抽屉与锚定日历浮层规范。
+- **[当前状态 (`STATUS.md`)](STATUS.md)**：本地版 `v1.0.1`（`Schema 42`）模块就绪状态与自动化验收基线。
+- **[开发工作流 (`DEVELOPMENT_WORKFLOW.md`)](DEVELOPMENT_WORKFLOW.md)**：仓库分支协作、测试驱动开发与合并前验证流程。

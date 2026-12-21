@@ -27,8 +27,9 @@ class ModelSettingsUpdate(BaseModel):
         if not self.model_id.strip() or any(not c.isprintable() for c in self.model_id):raise ValueError('model_id_invalid')
         if self.max_output_tokens>self.context_tokens:raise ValueError('output_exceeds_context')
         if self.api_key is not None:
-            key=self.api_key.get_secret_value()
+            key=self.api_key.get_secret_value().strip()
             if not 1<=len(key)<=16384 or any(not 33<=ord(c)<=126 for c in key):raise ValueError('credential_invalid')
+            self.api_key=SecretStr(key)
         return self
 
 def read_saved(conn,account):

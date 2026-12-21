@@ -91,7 +91,7 @@ def test_is_trivial_noise_and_effective_comm_removes_15_member_and_mention_limit
 
 
 def test_schema40_migration_cleans_non_merchant_ghosts_and_rule_greeting_shells_preserving_real_merchants(tmp_path):
-    assert SCHEMA_VERSION == 41
+    assert SCHEMA_VERSION >= 41
     db_path = tmp_path / "upgrade_39_to_40.sqlite3"
     conn = open_db(db_path)
     conn.create_function("wechat_person_id_valid", 1, lambda v: int(is_person_identifier(v)), deterministic=True)
@@ -163,7 +163,7 @@ def test_schema40_migration_cleans_non_merchant_ghosts_and_rule_greeting_shells_
 
     migrate(conn)
 
-    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == 41
+    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
     remaining_companies = {
         r[0] for r in conn.execute("SELECT company_id FROM companies WHERE account_id='acc1'").fetchall()
     }

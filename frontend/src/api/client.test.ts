@@ -32,3 +32,30 @@ it("preserves successful selections in a partial 409 response", async () => {
     expect((error as ApiError).details.updated).toHaveLength(1);
   }
 });
+
+it("translates v2 company, shipment, shop, purge, and model error codes into specific Chinese hints", () => {
+  return import("./client").then(({ ApiError, messageFor }) => {
+    const genericServerMsg = "操作未完成，请核对当前状态";
+    expect(
+      messageFor(new ApiError("duplicate_shipment_order_no", 409, {}, genericServerMsg)),
+    ).toContain("单号已存在");
+    expect(
+      messageFor(new ApiError("shop_already_bound_to_other_company", 409, {}, genericServerMsg)),
+    ).toContain("其他公司");
+    expect(
+      messageFor(new ApiError("cannot_merge_same_company", 422, {}, genericServerMsg)),
+    ).toContain("自身");
+    expect(
+      messageFor(new ApiError("company_not_found", 404, {}, genericServerMsg)),
+    ).toContain("公司档案");
+    expect(
+      messageFor(new ApiError("confirm_phrase_mismatch", 422, {}, genericServerMsg)),
+    ).toContain("确认永久移除");
+    expect(
+      messageFor(new ApiError("model_config_missing", 404, {}, genericServerMsg)),
+    ).toContain("密钥");
+    expect(
+      messageFor(new ApiError("https_endpoint_required", 422, {}, genericServerMsg)),
+    ).toContain("HTTPS");
+  });
+});

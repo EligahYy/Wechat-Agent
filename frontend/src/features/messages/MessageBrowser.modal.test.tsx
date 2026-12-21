@@ -191,21 +191,29 @@ describe("Anchored Calendar Popover in Chat Drawer & Silent-Contact Toggle in Id
     });
     expect(screen.queryByText("仅直接沟通")).toBeNull();
 
-    const silentToggle = screen.getByRole("button", { name: /含潜水\/仅打招呼/ });
-    expect(silentToggle.textContent).toContain("1980");
-    await user.click(silentToggle);
+    // Unambiguous 2-segment scope switch: '仅有效沟通' is active by default, '全部含潜水' shows hidden count 1980
+    const effectiveOnlyBtn = screen.getByRole("button", { name: "仅有效沟通" });
+    const allWithSilentBtn = screen.getByRole("button", { name: /全部含潜水/ });
+    expect(effectiveOnlyBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(allWithSilentBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(allWithSilentBtn.textContent).toContain("1980");
+
+    await user.click(allWithSilentBtn);
     await waitFor(() => {
       expect(seenUrls.some((u) => u.includes("direct_only=false"))).toBe(true);
       expect(screen.getByText("潜水号A")).toBeTruthy();
+      expect(allWithSilentBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(effectiveOnlyBtn.getAttribute("aria-pressed")).toBe("false");
     });
 
-    // Select the silent contact, then toggle 含潜水/仅打招呼 back OFF -> hidden selection MUST be pruned!
+    // Select the silent contact, then click '仅有效沟通' back ON -> hidden selection MUST be pruned!
     await user.click(screen.getByLabelText("选择 潜水号A"));
     expect(screen.getByRole("region", { name: "批量修改身份" })).toBeTruthy();
-    await user.click(silentToggle);
+    await user.click(effectiveOnlyBtn);
     await waitFor(() => {
       expect(screen.queryByText("潜水号A")).toBeNull();
       expect(screen.queryByRole("region", { name: "批量修改身份" })).toBeNull();
+      expect(effectiveOnlyBtn.getAttribute("aria-pressed")).toBe("true");
     });
   });
 

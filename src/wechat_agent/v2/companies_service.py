@@ -12,10 +12,11 @@ import sqlite3
 from typing import Any, Literal
 import uuid
 
-from ..contacts.classifier import is_bot_name
+from ..contacts.classifier import classify_by_rules, is_bot_name
 from ..time_utils import beijing_day_str, beijing_today
 from .company_links import atomic_transaction
 from .follow_up_rules import VALID_STAGES, normalize_stage
+from .effective_comm import has_explicit_merchant_remark
 from .privacy_purge import load_purged_contact_ids
 
 VALID_SHIPMENT_STATUSES = {"intent", "ordered", "external", "cancelled"}
@@ -30,7 +31,36 @@ VALID_TODO_KINDS = {
     "manual",
 }
 VALID_TODO_STATUSES = {"open", "done", "dismissed"}
+VALID_BLOCKER_TYPES = {
+    "",
+    "price",
+    "timeliness",
+    "waiting_cargo",
+    "qualification",
+    "platform_issue",
+    "awaiting_quote",
+    "polite_hold",
+    "other",
+}
+BLOCKER_TYPE_LABELS: dict[str, str] = {
+    "price": "价格不满意",
+    "timeliness": "时效船期不合",
+    "waiting_cargo": "等货好/箱单",
+    "qualification": "税号资质办理中",
+    "platform_issue": "平台政策/建单受阻",
+    "awaiting_quote": "等服务商核价",
+    "polite_hold": "客套暂无货",
+    "other": "其他卡点",
+}
+VALID_FOLLOWUP_MODES = {"active", "price_card_pool", "dormant"}
 UNSET = object()
+
+
+def clean_blocker_note(val: str | None, max_len: int = 160) -> str:
+    s = re.sub(r"\s+", " ", (val or "").strip())
+    if not s or EMPTY_CARGO_FILLER_RE.fullmatch(s):
+        return ""
+    return s[:max_len]
 
 CARGO_PROFILE_KEYS = (
     "target_markets",
@@ -49,6 +79,8 @@ EMPTY_CARGO_FILLER_RE = re.compile(
 def clean_cargo_value(val: str | None, max_len: int = 80) -> str:
     s = re.sub(r"\s+", " ", (val or "").strip())
     if not s:
+        return ""
+    if (s.startswith("<") and s.endswith(">")) or "或留空" in s:
         return ""
     if EMPTY_CARGO_FILLER_RE.fullmatch(s) or ("无头程相关有效沟通" in s and len(s) <= 32):
         return ""
@@ -77,7 +109,7 @@ _VOLUME_EXTRACT_RE = re.compile(
     re.IGNORECASE,
 )
 _QUOTE_EXTRACT_RE = re.compile(
-    r"(?:(?:海运|卡航|班列|空派|包税|自税)[^\n，。；;|｜]{0,8}?)?\d+(?:\.\d+)?(?:\+\d+(?:\.\d+)?)?\s*元?/(?:kg|公斤|方|cbm)(?:\s*(?:\+\s*[^\n，。；;|｜]{1,12}|包税|含税|自税))?",
+    r"(?:(?:海运|卡航|班列|铁路|空派|包税|自税)[^\n，。；;|｜]{0,8}?)?\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?(?:\+\d+(?:\.\d+)?)?\s*元?/(?:kg|公斤|方|cbm)(?:\s*(?:\+\s*[^\n，。；;|｜]{1,12}|包税|含税|自税))?",
     re.IGNORECASE,
 )
 _GOODS_LABEL_RE = re.compile(r"货盘[:：]\s*([^；;。\n|｜]+)")
@@ -149,9 +181,24 @@ def extract_structured_cargo_from_text(
 
     quote_sum = clean_cargo_value(ship_quote, 56)
     if not quote_sum:
-        qm = _QUOTE_EXTRACT_RE.search(blob)
-        if qm:
-            quote_sum = clean_cargo_value(qm.group(0), 56)
+        fallback_q = ""
+        for qm in _QUOTE_EXTRACT_RE.finditer(blob):
+            cand_q = clean_cargo_value(qm.group(0), 56)
+            if not cand_q:
+                continue
+            if not fallback_q:
+                fallback_q = cand_q
+            ctx_after = blob[qm.end() : qm.end() + 8]
+            num_m = re.search(r"\d+(?:\.\d+)?", cand_q)
+            first_num = float(num_m.group(0)) if num_m else 0.0
+            is_surcharge = first_num < 3.0 and "提货" in (cand_q + ctx_after)
+            if not is_surcharge and first_num >= 3.0:
+                quote_sum = cand_q
+                break
+        if not quote_sum and fallback_q:
+            num_fb = re.search(r"\d+(?:\.\d+)?", fallback_q)
+            if not (num_fb and float(num_fb.group(0)) < 3.0 and "提货" in blob):
+                quote_sum = fallback_q
 
     return {
         "target_markets": clean_cargo_value(target_markets, 60),
@@ -160,6 +207,130 @@ def extract_structured_cargo_from_text(
         "typical_volume": clean_cargo_value(typical_volume, 40),
         "latest_quote_summary": clean_cargo_value(quote_sum, 60),
     }
+
+_ORDER_AND_TRACKING_TOKEN_RE = re.compile(
+    r"(?:EU-FH[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*|\b[A-Z]{3,6}\d{7,16}\b|\b\d{3}[A-Z0-9]{8,16}\b)",
+    re.IGNORECASE,
+)
+_ORDER_LABEL_PREFIX_RE = re.compile(
+    r"(?:平台|物流|头程|发货)?(?:订单号|运单号|提单号|账单号|单号)\s*[:：#\-—~～]*",
+    re.IGNORECASE,
+)
+_SHIP_NOTICE_CLAUSE_RE = re.compile(
+    r"(?:船名\s*[A-Za-z0-9][A-Za-z0-9\s/\-_.]*(?:转[A-Za-z0-9\s/\-_.]+)?"
+    r"|绕行好望角"
+    r"|[^，。,;；\n]*(?:全段账单|账单请查收|船东通知|请注意如下|开船通知|到港通知|已经提交了|已提交)[^，。,;；\n]*"
+    r"|(?:盐田|蛇口|南沙|上海|宁波|青岛|厦门|天津)\s*起运"
+    r"|\b\d{1,2}\s*号\s*(?:盐田|蛇口|南沙|上海|宁波|青岛|厦门|天津)的?)",
+    re.IGNORECASE,
+)
+_BARE_PORT_LABEL_RE = re.compile(
+    r"(?:^|[\s，。,;；/|+\-—]+)(?:上海|天津|盐田|蛇口|南沙|宁波|青岛|厦门|深圳|广州)\s*(?:[:：]|[-—]{2,})?\s*(?=$|[\s，。,;；/|+\-—])"
+)
+_REAL_CARGO_OR_VOLUME_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:箱|件|托|托盘|方|立方|cbm|kg|公斤|吨|柜|gp|hq|票)"
+    r"|整柜|拼柜|拼箱|高柜|小柜|大柜|40hq|40gp|20gp"
+    r"|带电|内置电|纯电|带磁|液体|粉末|敏感货|普货"
+    r"|厨具|刀具|锅具|家具|家居|灯具|灯饰|玩具|服装|女装|男装|鞋|包|箱包|家电|小家电|电器|插座|电子|数码|汽配|五金|工具|宠物|美妆|护肤|日用|百货|户外|运动|自行车|滑板车|器械|绿植|饰品|文具|母婴)",
+    re.IGNORECASE,
+)
+
+
+def shipment_cargo_has_order_noise(raw_text: str | None) -> bool:
+    s = (raw_text or "").strip()
+    if not s:
+        return False
+    return bool(
+        _ORDER_AND_TRACKING_TOKEN_RE.search(s)
+        or _ORDER_LABEL_PREFIX_RE.search(s)
+        or _SHIP_NOTICE_CLAUSE_RE.search(s)
+    )
+
+
+def clean_shipment_cargo_summary(raw_text: str | None, *, from_raw_order_msg: bool = False) -> str:
+    """Sanitize `company_shipments.cargo_summary` ('货量与品名') so EU-FH order numbers, B/L codes,
+    port-to-order lists, vessel schedules, and billing notices NEVER pollute the cargo column.
+    """
+    s = (raw_text or "").strip()
+    if not s:
+        return ""
+    had_noise = shipment_cargo_has_order_noise(s)
+    s = _SHIP_NOTICE_CLAUSE_RE.sub(" ", s)
+    s = _ORDER_AND_TRACKING_TOKEN_RE.sub(" ", s)
+    s = _ORDER_LABEL_PREFIX_RE.sub(" ", s)
+    # Remove leftover port labels like '上海：  天津：  盐田：' or '---盐田 ---天津'
+    for _ in range(2):
+        s = _BARE_PORT_LABEL_RE.sub(" ", s)
+    # Collapse repeated separators and trim punctuation
+    s = re.sub(r"[\s\-—~～:：|+/]+(?=[，。,;；]|$)", "", s)
+    s = re.sub(r"(?:^|[，。,;；])\s*[\-—~～:：|+/]+", " ", s)
+    parts = [
+        seg.strip(" ，。,;；:：-—~～/|+!！?？")
+        for seg in re.split(r"[，。,;；\n]+", s)
+    ]
+    parts = [seg for seg in parts if seg]
+    if from_raw_order_msg or had_noise:
+        parts = [seg for seg in parts if _REAL_CARGO_OR_VOLUME_RE.search(seg)]
+    cleaned = "，".join(parts)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ，。,;；:：-—~～/|+!！?？")
+    return cleaned[:80]
+
+
+def contact_has_recorded_messages(conn: sqlite3.Connection, account_id: str, contact_id: str) -> bool:
+    """Return True iff `contact_id` has >= 1 real recorded message (non-system/revoke, non-friend-verify,
+    non-bare-sticker): either authored by `contact_id` in ANY conversation, OR inside a 1:1 private
+    conversation belonging to `contact_id`.
+    """
+    from .effective_comm import is_bare_visual_noise, is_friend_verify_only
+
+    cid = (contact_id or "").strip()
+    if not cid:
+        return False
+
+    # 1) Authored by cid in any non-excluded room
+    authored_rows = conn.execute(
+        """
+        SELECT kind, body FROM messages
+        WHERE account_id = ? AND sender_id = ? AND kind NOT IN ('system', 'revoke')
+        ORDER BY sent_at DESC LIMIT 15
+        """,
+        (account_id, cid),
+    ).fetchall()
+    for r in authored_rows:
+        b = str(r["body"] or "")
+        k = str(r["kind"] or "text")
+        if not is_bare_visual_noise(b, k) and not is_friend_verify_only(b):
+            return True
+
+    # 2) Any real message (including outbound self icebreak) in cid's 1:1 private room
+    priv_rows = conn.execute(
+        """
+        SELECT m.kind, m.body
+        FROM messages m
+        JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
+        WHERE m.account_id = ?
+          AND v.kind = 'private'
+          AND (
+              v.conversation_id = ?
+              OR EXISTS (
+                  SELECT 1 FROM members peer
+                  WHERE peer.account_id = v.account_id
+                    AND peer.conversation_id = v.conversation_id
+                    AND peer.contact_id = ?
+              )
+          )
+          AND m.kind NOT IN ('system', 'revoke')
+        ORDER BY m.sent_at DESC LIMIT 15
+        """,
+        (account_id, cid, cid),
+    ).fetchall()
+    for r in priv_rows:
+        b = str(r["body"] or "")
+        k = str(r["kind"] or "text")
+        if not is_bare_visual_noise(b, k) and not is_friend_verify_only(b):
+            return True
+
+    return False
 
 
 
@@ -290,6 +461,7 @@ def create_company(
     name_confirmed: bool = True,
     primary_contact_id: str | None = None,
     manual_note: str = "",
+    lock_contact_role: bool = True,
 ) -> dict[str, Any]:
     name = (company_name or "").strip()
     if not name:
@@ -323,7 +495,7 @@ def create_company(
             ),
         )
         if primary_contact_id:
-            bind_company_contact(conn, account_id, company_id, primary_contact_id, set_primary=True)
+            bind_company_contact(conn, account_id, company_id, primary_contact_id, set_primary=True, lock_contact_role=lock_contact_role)
     return get_company_summary(conn, account_id, company_id)
 
 
@@ -331,6 +503,8 @@ def ensure_seed_company_for_contact(
     conn: sqlite3.Connection,
     account_id: str,
     contact_id: str,
+    *,
+    require_messages: bool = False,
 ) -> str | None:
     """Ensure a demand-side merchant contact belongs to a Company; return company_id or None if blocked."""
     cid = (contact_id or "").strip()
@@ -355,6 +529,12 @@ def ensure_seed_company_for_contact(
     display_name, _ = _contact_display_and_copy(c_row)
     if is_bot_name(display_name):
         return None
+    if not bool(c_row["role_locked"]):
+        r_dec = classify_by_rules(display_name)
+        if r_dec is not None and r_dec.role in ("platform", "provider"):
+            return None
+    if require_messages and not contact_has_recorded_messages(conn, account_id, cid):
+        return None
 
     now = _utc_now()
     name_confirmed = bool(str(c_row["custom_remark"] or "").strip())
@@ -371,6 +551,7 @@ def ensure_seed_company_for_contact(
             display_name,
             name_confirmed=name_confirmed,
             primary_contact_id=cid,
+            lock_contact_role=bool(c_row["role_locked"]),
         )
         conn.execute(
             "UPDATE companies SET updated_at = ? WHERE account_id = ? AND company_id = ?",
@@ -386,6 +567,7 @@ def bind_company_contact(
     contact_id: str,
     *,
     set_primary: bool = False,
+    lock_contact_role: bool = True,
 ) -> dict[str, Any]:
     cid = (contact_id or "").strip()
     if not cid:
@@ -405,6 +587,10 @@ def bind_company_contact(
             (account_id, cid),
         ).fetchone()
         prev_company_id = str(prev_binding["company_id"]) if prev_binding else None
+        pre_other_members = conn.execute(
+            "SELECT COUNT(*) FROM company_contacts WHERE account_id = ? AND company_id = ? AND contact_id != ?",
+            (account_id, company_id, cid),
+        ).fetchone()[0]
 
         if prev_company_id and prev_company_id != company_id:
             prev_count = conn.execute(
@@ -414,6 +600,18 @@ def bind_company_contact(
             if prev_count == 1:
                 # Single-contact company moving into target company -> full merge so zero shops/shipments/todos/logs are lost
                 return merge_companies(conn, account_id, company_id, prev_company_id, new_primary_contact_id=cid if set_primary else None)
+            _move_todos_to_company_collision_safe(
+                conn,
+                account_id,
+                target_company_id=company_id,
+                source_company_id=prev_company_id,
+                contact_id_filter=cid,
+                default_contact_id=cid,
+            )
+            conn.execute(
+                "UPDATE company_logs SET company_id = ? WHERE account_id = ? AND company_id = ? AND contact_id = ?",
+                (company_id, account_id, prev_company_id, cid),
+            )
             conn.execute(
                 "DELETE FROM company_contacts WHERE account_id = ? AND contact_id = ?",
                 (account_id, cid),
@@ -432,23 +630,33 @@ def bind_company_contact(
             """,
             (account_id, cid, company_id, now),
         )
-        conn.execute(
-            "UPDATE contacts SET role = 'merchant', role_locked = 1, role_source = 'manual', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
-            (account_id, cid),
-        )
+        if lock_contact_role:
+            conn.execute(
+                "UPDATE contacts SET role = 'merchant', role_locked = 1, role_source = 'manual', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
+                (account_id, cid),
+            )
         conn.execute(
             "DELETE FROM company_merge_suggestions WHERE account_id = ? AND candidate_contact_id = ?",
             (account_id, cid),
         )
+        is_multi_contact_merge = bool(pre_other_members >= 1 or (prev_company_id and prev_company_id != company_id))
+        if is_multi_contact_merge:
+            _reconcile_company_todos_on_merge(conn, account_id, company_id, now=now)
+        trig_sql = (
+            ", pending_agent_trigger = 'company_merge', last_operator_event_at = ?"
+            if (is_multi_contact_merge and "pending_agent_trigger" in set(co.keys()) and co["stage"] != "暂缓")
+            else ""
+        )
+        trig_vals = [now] if trig_sql else []
         if set_primary or not co["primary_contact_id"]:
             conn.execute(
-                "UPDATE companies SET primary_contact_id = ?, last_analyzed_at = NULL, updated_at = ? WHERE account_id = ? AND company_id = ?",
-                (cid, now, account_id, company_id),
+                f"UPDATE companies SET primary_contact_id = ?, last_analyzed_at = NULL, updated_at = ?{trig_sql} WHERE account_id = ? AND company_id = ?",
+                (cid, now, *trig_vals, account_id, company_id),
             )
         else:
             conn.execute(
-                "UPDATE companies SET last_analyzed_at = NULL, updated_at = ? WHERE account_id = ? AND company_id = ?",
-                (now, account_id, company_id),
+                f"UPDATE companies SET last_analyzed_at = NULL, updated_at = ?{trig_sql} WHERE account_id = ? AND company_id = ?",
+                (now, *trig_vals, account_id, company_id),
             )
             _reconcile_primary_contact(conn, account_id, company_id)
     return get_company_detail(conn, account_id, company_id)
@@ -461,32 +669,153 @@ def unbind_company_contact(
     contact_id: str,
 ) -> dict[str, Any]:
     deleted_company = False
+    restored_company_id: str | None = None
+    now = _utc_now()
     with atomic_transaction(conn):
-        _ensure_company_exists(conn, account_id, company_id)
+        host_co = _ensure_company_exists(conn, account_id, company_id)
         cur = conn.execute(
             "DELETE FROM company_contacts WHERE account_id = ? AND company_id = ? AND contact_id = ?",
             (account_id, company_id, contact_id),
         )
-        if cur.rowcount:
-            conn.execute(
-                "UPDATE contacts SET role = 'unknown', role_locked = 1, role_source = 'manual', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ? AND is_self = 0",
-                (account_id, contact_id),
-            )
         next_primary = _reconcile_primary_contact(conn, account_id, company_id)
         if next_primary is None:
+            if cur.rowcount:
+                conn.execute(
+                    "UPDATE contacts SET role = 'unknown', role_locked = 1, role_source = 'manual', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ? AND is_self = 0",
+                    (account_id, contact_id),
+                )
             conn.execute(
                 "DELETE FROM companies WHERE account_id = ? AND company_id = ?",
                 (account_id, company_id),
             )
             deleted_company = True
         else:
+            # Unbinding one contact out of a multi-contact company: restore their standalone 1-person company & original todos!
+            if cur.rowcount:
+                c_row = conn.execute(
+                    "SELECT role FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0",
+                    (account_id, contact_id),
+                ).fetchone()
+                if c_row is not None and c_row["role"] not in ("provider", "platform"):
+                    conn.execute(
+                        "UPDATE contacts SET role = 'merchant', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ? AND role != 'merchant'",
+                        (account_id, contact_id),
+                    )
+                    restored_company_id = ensure_seed_company_for_contact(
+                        conn, account_id, contact_id, require_messages=False
+                    )
+                if restored_company_id:
+                    _move_todos_to_company_collision_safe(
+                        conn,
+                        account_id,
+                        target_company_id=restored_company_id,
+                        source_company_id=company_id,
+                        contact_id_filter=contact_id,
+                        default_contact_id=contact_id,
+                    )
+                    conn.execute(
+                        "UPDATE company_logs SET company_id = ? WHERE account_id = ? AND company_id = ? AND contact_id = ?",
+                        (restored_company_id, account_id, company_id, contact_id),
+                    )
+                    # Re-open this contact's todo if it was auto-closed ONLY by merge reconciliation
+                    solo_open_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open'",
+                            (account_id, restored_company_id),
+                        ).fetchone()[0]
+                    )
+                    if solo_open_cnt == 0:
+                        suppressed_solo = conn.execute(
+                            """
+                            SELECT todo_id, kind, source FROM company_todos
+                            WHERE account_id = ? AND company_id = ?
+                              AND status = 'done' AND completion_note LIKE '合并公司档案%'
+                            ORDER BY updated_at DESC LIMIT 1
+                            """,
+                            (account_id, restored_company_id),
+                        ).fetchone()
+                        if suppressed_solo is not None:
+                            restored_dk = f"ai:{suppressed_solo['kind']}" if suppressed_solo["source"] == "ai" else None
+                            conn.execute(
+                                """
+                                UPDATE company_todos
+                                SET status = 'open', completion_note = '', completed_at = NULL,
+                                    dedupe_key = ?, updated_at = ?
+                                WHERE todo_id = ?
+                                """,
+                                (restored_dk, now, suppressed_solo["todo_id"]),
+                            )
+                            solo_open_cnt = 1
+                    if solo_open_cnt == 0 and contact_has_recorded_messages(conn, account_id, contact_id):
+                        host_keys = set(host_co.keys())
+                        host_fmode = str(host_co["followup_mode"] or "active") if "followup_mode" in host_keys else "active"
+                        if host_fmode == "price_card_pool":
+                            conn.execute(
+                                "UPDATE companies SET followup_mode = 'price_card_pool' WHERE account_id = ? AND company_id = ?",
+                                (account_id, restored_company_id),
+                            )
+                        upsert_single_ai_todo(
+                            conn,
+                            account_id,
+                            restored_company_id,
+                            title="破冰了解欧区头程备货计划与常走渠道",
+                            kind="icebreak",
+                            reason="解绑恢复独立客户档案，待跟进触达",
+                            due_date=beijing_today().isoformat(),
+                            contact_id=contact_id,
+                        )
+                    else:
+                        _reconcile_company_todos_on_merge(conn, account_id, restored_company_id, now=now)
+
+                    # Symmetrically: if host company lost its active winner todo to the unbound contact, re-open host's merge-suppressed todo!
+                    host_open_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open'",
+                            (account_id, company_id),
+                        ).fetchone()[0]
+                    )
+                    if host_open_cnt == 0:
+                        suppressed_host = conn.execute(
+                            """
+                            SELECT todo_id, kind, source FROM company_todos
+                            WHERE account_id = ? AND company_id = ?
+                              AND status = 'done' AND completion_note LIKE '合并公司档案%'
+                            ORDER BY updated_at DESC LIMIT 1
+                            """,
+                            (account_id, company_id),
+                        ).fetchone()
+                        if suppressed_host is not None:
+                            host_dk = f"ai:{suppressed_host['kind']}" if suppressed_host["source"] == "ai" else None
+                            conn.execute(
+                                """
+                                UPDATE company_todos
+                                SET status = 'open', completion_note = '', completed_at = NULL,
+                                    dedupe_key = ?, updated_at = ?
+                                WHERE todo_id = ?
+                                """,
+                                (host_dk, now, suppressed_host["todo_id"]),
+                            )
+
             conn.execute(
                 "UPDATE companies SET updated_at = ? WHERE account_id = ? AND company_id = ?",
-                (_utc_now(), account_id, company_id),
+                (now, account_id, company_id),
             )
     if deleted_company:
         return {"company_deleted": True, "company_id": company_id}
-    return get_company_detail(conn, account_id, company_id)
+    det = get_company_detail(conn, account_id, company_id)
+    if restored_company_id:
+        det["restored_company_id"] = restored_company_id
+    return det
+
+
+MergeSuggestionAction = Literal[
+    "accept",
+    "split",
+    "dismiss",
+    "mark_platform",
+    "mark_provider",
+    "mark_unknown",
+]
 
 
 def resolve_merge_suggestion(
@@ -494,27 +823,131 @@ def resolve_merge_suggestion(
     account_id: str,
     company_id: str,
     candidate_contact_id: str,
-    action: Literal["accept", "split", "dismiss"],
+    action: MergeSuggestionAction,
 ) -> dict[str, Any]:
+    now = _utc_now()
+    role_mark_map = {
+        "mark_platform": "platform",
+        "mark_provider": "provider",
+        "mark_unknown": "unknown",
+    }
     with atomic_transaction(conn):
-        _ensure_company_exists(conn, account_id, company_id)
-        if action == "accept":
+        if action not in role_mark_map:
+            _ensure_company_exists(conn, account_id, company_id)
+        if action in role_mark_map:
+            target_role = role_mark_map[action]
             conn.execute(
-                "UPDATE company_merge_suggestions SET status = 'accepted' WHERE account_id = ? AND company_id = ? AND candidate_contact_id = ?",
-                (account_id, company_id, candidate_contact_id),
+                """
+                UPDATE contacts
+                SET role = ?,
+                    role_locked = 1,
+                    role_source = 'manual',
+                    role_reason = '',
+                    role_classified_at = COALESCE(role_classified_at, ?),
+                    role_version = role_version + 1
+                WHERE account_id = ? AND contact_id = ? AND is_self = 0
+                """,
+                (target_role, now, account_id, candidate_contact_id),
             )
+            handle_purged_contact_in_companies(conn, account_id, candidate_contact_id, now=now)
+            from .company_links import detach_contact_from_company_on_non_merchant
+            from .follow_up_rules import clear_presales_ai_todos
+
+            detach_contact_from_company_on_non_merchant(
+                conn,
+                account_id,
+                candidate_contact_id,
+                excluding_non_merchant_ids={candidate_contact_id},
+                now=now,
+            )
+            clear_presales_ai_todos(conn, account_id, candidate_contact_id)
+            still_exists = conn.execute(
+                "SELECT 1 FROM companies WHERE account_id = ? AND company_id = ?",
+                (account_id, company_id),
+            ).fetchone()
+            if still_exists is None:
+                return {"company_deleted": True, "company_id": company_id}
+            conn.execute(
+                """
+                INSERT INTO company_merge_suggestions (
+                    account_id, company_id, candidate_contact_id, shared_conversation_id, status, created_at
+                ) VALUES (?, ?, ?, '', 'dismissed', ?)
+                ON CONFLICT(account_id, company_id, candidate_contact_id) DO UPDATE SET status = 'dismissed'
+                """,
+                (account_id, company_id, candidate_contact_id, now),
+            )
+            return get_company_detail(conn, account_id, company_id)
+
+        target_status = "accepted" if action == "accept" else "dismissed"
+        conn.execute(
+            """
+            INSERT INTO company_merge_suggestions (
+                account_id, company_id, candidate_contact_id, shared_conversation_id, status, created_at
+            ) VALUES (?, ?, ?, '', ?, ?)
+            ON CONFLICT(account_id, company_id, candidate_contact_id) DO UPDATE SET status = excluded.status
+            """,
+            (account_id, company_id, candidate_contact_id, target_status, now),
+        )
+        if action == "accept":
             return bind_company_contact(conn, account_id, company_id, candidate_contact_id)
         if action == "split":
             conn.execute(
-                "UPDATE company_merge_suggestions SET status = 'dismissed' WHERE account_id = ? AND company_id = ? AND candidate_contact_id = ?",
-                (account_id, company_id, candidate_contact_id),
+                """
+                UPDATE contacts
+                SET role = 'merchant',
+                    role_locked = 1,
+                    role_source = 'manual',
+                    role_reason = '',
+                    role_classified_at = COALESCE(role_classified_at, ?),
+                    role_version = role_version + 1
+                WHERE account_id = ? AND contact_id = ? AND is_self = 0 AND identity_state = 'active'
+                """,
+                (now, account_id, candidate_contact_id),
             )
-            ensure_seed_company_for_contact(conn, account_id, candidate_contact_id)
+            split_coid = ensure_seed_company_for_contact(
+                conn, account_id, candidate_contact_id, require_messages=False
+            )
+            if split_coid:
+                has_open = conn.execute(
+                    "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open' LIMIT 1",
+                    (account_id, split_coid),
+                ).fetchone()
+                if has_open is None:
+                    upsert_single_ai_todo(
+                        conn,
+                        account_id,
+                        split_coid,
+                        title="破冰了解欧区头程备货计划与常走渠道",
+                        kind="icebreak",
+                        reason="同群拆分独立建档，待首轮破冰触达",
+                        due_date=beijing_today().isoformat(),
+                        contact_id=candidate_contact_id,
+                    )
             return get_company_detail(conn, account_id, company_id)
-        conn.execute(
-            "UPDATE company_merge_suggestions SET status = 'dismissed' WHERE account_id = ? AND company_id = ? AND candidate_contact_id = ?",
-            (account_id, company_id, candidate_contact_id),
-        )
+    return get_company_detail(conn, account_id, company_id)
+
+
+def dismiss_all_merge_suggestions(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+) -> dict[str, Any]:
+    now = _utc_now()
+    with atomic_transaction(conn):
+        cur_detail = get_company_detail(conn, account_id, company_id)
+        for sug in cur_detail.get("merge_suggestions", []):
+            cand_cid = str(sug.get("contact_id") or "").strip()
+            if not cand_cid:
+                continue
+            conn.execute(
+                """
+                INSERT INTO company_merge_suggestions (
+                    account_id, company_id, candidate_contact_id, shared_conversation_id, status, created_at
+                ) VALUES (?, ?, ?, '', 'dismissed', ?)
+                ON CONFLICT(account_id, company_id, candidate_contact_id) DO UPDATE SET status = 'dismissed'
+                """,
+                (account_id, company_id, cand_cid, now),
+            )
     return get_company_detail(conn, account_id, company_id)
 
 
@@ -535,6 +968,10 @@ def update_company(
     cargo_category: str | None = None,
     typical_volume: str | None = None,
     latest_quote_summary: str | None = None,
+    blocker_type: str | None = None,
+    blocker_note: str | None = None,
+    followup_mode: str | None = None,
+    unlock_blocker: bool = False,
 ) -> dict[str, Any]:
     now = _utc_now()
     with atomic_transaction(conn):
@@ -577,6 +1014,8 @@ def update_company(
                         "UPDATE company_todos SET status = 'dismissed', updated_at = ? WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai'",
                         (now, account_id, company_id),
                     )
+                    if "followup_mode" in set(co.keys()) and followup_mode is None:
+                        sets.extend(["followup_mode = 'dormant'", "next_review_at = NULL", "pending_agent_trigger = ''"])
 
         if manual_note is not None:
             sets.append("manual_note = ?")
@@ -593,22 +1032,54 @@ def update_company(
             "typical_volume": typical_volume,
             "latest_quote_summary": latest_quote_summary,
         }
+        co_keys_all = set(co.keys())
+        try:
+            merged_locks: dict[str, bool] = json.loads(co["cargo_locks_json"] or "{}") if "cargo_locks_json" in co_keys_all else {}
+        except Exception:
+            merged_locks = {}
+        locks_dirty = False
+
         if any(v is not None for v in cargo_updates.values()):
             prev_effective = get_company_summary(conn, account_id, company_id).get("cargo_profile", {})
-            co_keys = set(co.keys())
-            locks: dict[str, bool] = json.loads(co["cargo_locks_json"] or "{}") if "cargo_locks_json" in co_keys else {}
             for k, raw_v in cargo_updates.items():
-                if raw_v is None or k not in co_keys:
+                if raw_v is None or k not in co_keys_all:
                     continue
                 cleaned_v = clean_cargo_value(raw_v, 80)
                 prev_val = str(prev_effective.get(k) or "").strip()
                 sets.append(f"{k} = ?")
                 vals.append(cleaned_v)
-                if cleaned_v != prev_val or locks.get(k):
-                    locks[k] = True
-            if "cargo_locks_json" in co_keys:
-                sets.append("cargo_locks_json = ?")
-                vals.append(json.dumps(locks, ensure_ascii=False))
+                if cleaned_v != prev_val or merged_locks.get(k):
+                    merged_locks[k] = True
+            locks_dirty = True
+
+        if followup_mode is not None and "followup_mode" in co_keys_all:
+            if followup_mode not in VALID_FOLLOWUP_MODES:
+                raise ValueError("invalid_followup_mode")
+            sets.append("followup_mode = ?")
+            vals.append(followup_mode)
+            if followup_mode in ("price_card_pool", "dormant"):
+                sets.extend(["next_review_at = NULL", "pending_agent_trigger = ''"])
+
+        if (blocker_type is not None or blocker_note is not None or unlock_blocker) and "blocker_type" in co_keys_all:
+            if blocker_type is not None:
+                bt = blocker_type.strip()
+                if bt not in VALID_BLOCKER_TYPES:
+                    raise ValueError("invalid_blocker_type")
+                sets.append("blocker_type = ?")
+                vals.append(bt)
+            if blocker_note is not None:
+                bn = clean_blocker_note(blocker_note, 160)
+                sets.append("blocker_note = ?")
+                vals.append(bn)
+            if unlock_blocker:
+                merged_locks.pop("blocker", None)
+            else:
+                merged_locks["blocker"] = True
+            locks_dirty = True
+
+        if locks_dirty and "cargo_locks_json" in co_keys_all:
+            sets.append("cargo_locks_json = ?")
+            vals.append(json.dumps(merged_locks, ensure_ascii=False))
 
         if primary_contact_id is not None:
             bound = conn.execute(
@@ -704,6 +1175,11 @@ def create_or_update_shipment(
     source: str = "manual",
     dedupe_key: str | None = None,
 ) -> dict[str, Any]:
+    if source != "manual" and cargo_summary is not None:
+        cargo_summary = clean_shipment_cargo_summary(
+            cargo_summary,
+            from_raw_order_msg=bool((order_no or "").strip() and shipment_cargo_has_order_noise(cargo_summary)),
+        )
     now = _utc_now()
     with atomic_transaction(conn):
         co = _ensure_company_exists(conn, account_id, company_id)
@@ -980,6 +1456,115 @@ def create_company_todo(
     return _serialize_todo(conn, account_id, row)
 
 
+def upsert_single_ai_todo(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+    *,
+    title: str,
+    kind: str = "follow_quote",
+    reason: str = "",
+    due_date: str | None = None,
+    contact_id: str | None = None,
+    evidence_msg_id: str | None = None,
+    inbound_merchant_msg: bool = False,
+) -> dict[str, Any]:
+    """Enforce at-most-1 open source='ai' todo per company while respecting due_snoozed_by_user."""
+    cleaned_title = (title or "").strip()[:240]
+    if not cleaned_title:
+        raise ValueError("todo_title_required")
+    norm_kind = kind if kind in VALID_TODO_KINDS and kind != "manual" else "follow_quote"
+    today_iso = beijing_today().isoformat()
+    clean_due = (due_date or "").strip() or today_iso
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean_due):
+        clean_due = today_iso
+    now = _utc_now()
+    clean_dk = f"ai:{norm_kind}"
+
+    with atomic_transaction(conn):
+        co = _ensure_company_exists(conn, account_id, company_id)
+        eff_contact_id = contact_id or co["primary_contact_id"]
+        open_ai_rows = conn.execute(
+            """
+            SELECT * FROM company_todos
+            WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai'
+            ORDER BY CASE WHEN due_snoozed_by_user = 1 THEN 0 ELSE 1 END, updated_at DESC
+            """,
+            (account_id, company_id),
+        ).fetchall()
+
+        if open_ai_rows:
+            keep = open_ai_rows[0]
+            for extra in open_ai_rows[1:]:
+                conn.execute("DELETE FROM company_todos WHERE todo_id = ?", (extra["todo_id"],))
+
+            keep_keys = set(keep.keys())
+            is_snoozed = bool(keep["due_snoozed_by_user"]) if "due_snoozed_by_user" in keep_keys else False
+            keep_due = str(keep["due_date"] or "")
+            if is_snoozed and keep_due > today_iso and not inbound_merchant_msg:
+                final_due = keep_due
+                final_snoozed = 1
+            else:
+                final_due = clean_due
+                final_snoozed = 0
+
+            conn.execute(
+                """
+                UPDATE company_todos SET
+                    kind = ?,
+                    title = ?,
+                    reason = ?,
+                    due_date = ?,
+                    due_snoozed_by_user = ?,
+                    contact_id = COALESCE(?, contact_id),
+                    evidence_msg_id = COALESCE(?, evidence_msg_id),
+                    dedupe_key = ?,
+                    updated_at = ?
+                WHERE todo_id = ?
+                """,
+                (
+                    norm_kind,
+                    cleaned_title,
+                    (reason or "").strip() or keep["reason"],
+                    final_due,
+                    final_snoozed,
+                    eff_contact_id,
+                    evidence_msg_id,
+                    clean_dk,
+                    now,
+                    keep["todo_id"],
+                ),
+            )
+            todo_id = str(keep["todo_id"])
+        else:
+            todo_id = f"ctd_{uuid.uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO company_todos (
+                    todo_id, account_id, company_id, contact_id, kind,
+                    title, reason, due_date, due_snoozed_by_user, status, source,
+                    evidence_msg_id, completion_note, dedupe_key, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'open', 'ai', ?, '', ?, ?, ?)
+                """,
+                (
+                    todo_id,
+                    account_id,
+                    company_id,
+                    eff_contact_id,
+                    norm_kind,
+                    cleaned_title,
+                    (reason or "").strip(),
+                    clean_due,
+                    evidence_msg_id,
+                    clean_dk,
+                    now,
+                    now,
+                ),
+            )
+    row = conn.execute("SELECT * FROM company_todos WHERE todo_id = ?", (todo_id,)).fetchone()
+    return _serialize_todo(conn, account_id, row)
+
+
 def update_company_todo(
     conn: sqlite3.Connection,
     account_id: str,
@@ -989,8 +1574,13 @@ def update_company_todo(
     due_date: Any = UNSET,
     status: str | None = None,
     completion_note: str | None = None,
+    park_price_card: bool = False,
 ) -> dict[str, Any]:
     now = _utc_now()
+    today_iso = beijing_today().isoformat()
+    if park_price_card and status is None:
+        status = "done"
+
     with atomic_transaction(conn):
         row = conn.execute(
             "SELECT * FROM company_todos WHERE account_id = ? AND todo_id = ?",
@@ -998,6 +1588,9 @@ def update_company_todo(
         ).fetchone()
         if row is None:
             raise KeyError("todo_not_found")
+        row_keys = set(row.keys())
+        co = _ensure_company_exists(conn, account_id, row["company_id"])
+        co_keys = set(co.keys())
 
         sets: list[str] = ["updated_at = ?"]
         vals: list[Any] = [now]
@@ -1013,10 +1606,16 @@ def update_company_todo(
             clean_d = (due_date or "").strip() if isinstance(due_date, str) else None
             sets.append("due_date = ?")
             vals.append(clean_d or None)
+            if "due_snoozed_by_user" in row_keys:
+                sets.append("due_snoozed_by_user = ?")
+                vals.append(1 if (clean_d and clean_d > today_iso) else 0)
 
-        if completion_note is not None:
+        eff_note = completion_note.strip() if completion_note is not None else ""
+        if park_price_card and not eff_note:
+            eff_note = "转待下次价卡更新推进"
+        if completion_note is not None or park_price_card:
             sets.append("completion_note = ?")
-            vals.append(completion_note.strip())
+            vals.append(eff_note)
 
         if status is not None:
             if status not in VALID_TODO_STATUSES:
@@ -1026,8 +1625,7 @@ def update_company_todo(
             if status == "done":
                 sets.append("completed_at = ?")
                 vals.append(now)
-                note_txt = (completion_note or "").strip()
-                log_note = f"完成待办「{row['title']}」" + (f"：{note_txt}" if note_txt else "")
+                log_note = f"完成待办「{row['title']}」" + (f"：{eff_note}" if eff_note else "")
                 conn.execute(
                     """
                     INSERT INTO company_logs (account_id, company_id, contact_id, action_type, note, created_at)
@@ -1041,6 +1639,45 @@ def update_company_todo(
             f"UPDATE company_todos SET {', '.join(sets)} WHERE account_id = ? AND todo_id = ?",
             vals,
         )
+
+        # Lifecycle state transitions on company when todo is parked, dismissed, or completed
+        if "followup_mode" in co_keys and status in ("done", "dismissed"):
+            rem_open = conn.execute(
+                "SELECT COUNT(*) FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open'",
+                (account_id, row["company_id"]),
+            ).fetchone()[0]
+            if park_price_card:
+                conn.execute(
+                    "UPDATE companies SET followup_mode = 'price_card_pool', next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                    (now, account_id, row["company_id"]),
+                )
+            elif status == "dismissed":
+                if rem_open == 0:
+                    next_mode = "dormant" if co["stage"] in ("已下单", "暂缓") else "price_card_pool"
+                    conn.execute(
+                        "UPDATE companies SET followup_mode = ?, next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                        (next_mode, now, account_id, row["company_id"]),
+                    )
+            elif status == "done":
+                has_user_note = bool((completion_note or "").strip())
+                if has_user_note:
+                    conn.execute(
+                        "UPDATE companies SET pending_agent_trigger = 'operator_note', last_operator_event_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                        (now, now, account_id, row["company_id"]),
+                    )
+                elif row["kind"] in ("campaign", "icebreak"):
+                    if rem_open == 0:
+                        next_mode = "dormant" if co["stage"] in ("已下单", "暂缓") else "price_card_pool"
+                        conn.execute(
+                            "UPDATE companies SET followup_mode = ?, next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                            (next_mode, now, account_id, row["company_id"]),
+                        )
+                elif rem_open == 0 and co["stage"] != "暂缓":
+                    conn.execute(
+                        "UPDATE companies SET pending_agent_trigger = 'operator_done', last_operator_event_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                        (now, now, account_id, row["company_id"]),
+                    )
+
     updated = conn.execute("SELECT * FROM company_todos WHERE todo_id = ?", (todo_id,)).fetchone()
     return _serialize_todo(conn, account_id, updated)
 
@@ -1059,6 +1696,7 @@ def add_company_log(
     now = _utc_now()
     with atomic_transaction(conn):
         _ensure_company_exists(conn, account_id, company_id)
+        co = _ensure_company_exists(conn, account_id, company_id)
         cur = conn.execute(
             """
             INSERT INTO company_logs (account_id, company_id, action_type, note, created_at)
@@ -1066,8 +1704,185 @@ def add_company_log(
             """,
             (account_id, company_id, action_type if action_type in {"check_in", "note"} else "note", cleaned, now),
         )
+        if "pending_agent_trigger" in set(co.keys()) and co["stage"] != "暂缓":
+            conn.execute(
+                "UPDATE companies SET pending_agent_trigger = 'operator_note', last_operator_event_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                (now, now, account_id, company_id),
+            )
         row = conn.execute("SELECT * FROM company_logs WHERE id = ?", (cur.lastrowid,)).fetchone()
     return dict(row)
+
+
+_TODO_MERGE_KIND_PRIORITY: dict[str, int] = {
+    "reply_inquiry": 0,
+    "chase_provider": 1,
+    "verify_intent": 2,
+    "follow_quote": 3,
+    "campaign": 4,
+    "icebreak": 5,
+    "manual": 6,
+}
+
+
+def _normalize_todo_topic(title: str | None) -> str:
+    s = re.sub(r"[\s：:，,。·\-—_()（）【】\[\]「」]+", "", (title or "").strip()).lower()
+    for prefix in ("回复客户消息", "回复客户", "跟进", "确认", "核实"):
+        if s.startswith(prefix) and len(s) - len(prefix) >= 4:
+            s = s[len(prefix) :]
+    return s
+
+
+def _reconcile_company_todos_on_merge(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+    *,
+    now: str,
+) -> None:
+    """Reconcile multi-contact todos after merging companies or moving a contact:
+    1) Auto-close any open AI todo whose topic/kind was already completed or dismissed on another contact;
+    2) Consolidate multiple remaining open AI todos into the single highest-urgency AI todo (preserving context in reason);
+    3) Deduplicate identical open manual todos.
+    """
+    all_todos = conn.execute(
+        "SELECT * FROM company_todos WHERE account_id = ? AND company_id = ?",
+        (account_id, company_id),
+    ).fetchall()
+    if not all_todos:
+        return
+
+    closed_todos = [r for r in all_todos if r["status"] in ("done", "dismissed")]
+    open_ai = [r for r in all_todos if r["status"] == "open" and r["source"] == "ai"]
+    open_manual = [r for r in all_todos if r["status"] == "open" and r["source"] == "manual"]
+
+    closed_topics: list[tuple[str, str, str]] = []
+    for cr in closed_todos:
+        ctopic = _normalize_todo_topic(cr["title"])
+        cts = str(cr["completed_at"] or cr["updated_at"] or "")
+        closed_topics.append((ctopic, str(cr["kind"] or ""), cts))
+
+    from .business_agent import _parse_iso_dt
+
+    surviving_ai: list[sqlite3.Row] = []
+    for td in open_ai:
+        otopic = _normalize_todo_topic(td["title"])
+        oactive_dt = max(
+            [d for d in (_parse_iso_dt(str(td["updated_at"] or "")), _parse_iso_dt(str(td["created_at"] or ""))) if d is not None],
+            default=None,
+        )
+        already_handled = False
+        for ctopic, ckind, cts in closed_topics:
+            cts_dt = _parse_iso_dt(cts)
+            is_closed_newer = bool(cts_dt is not None and oactive_dt is not None and cts_dt > oactive_dt)
+            topic_match = bool(
+                otopic
+                and ctopic
+                and (
+                    otopic == ctopic
+                    or (len(otopic) >= 4 and otopic in ctopic)
+                    or (len(ctopic) >= 4 and ctopic in otopic)
+                )
+            )
+            newer_same_kind_done = bool(ckind and ckind == td["kind"] and is_closed_newer)
+            if topic_match or newer_same_kind_done:
+                already_handled = True
+                break
+        if already_handled:
+            conn.execute(
+                """
+                UPDATE company_todos
+                SET status = 'done',
+                    completion_note = '合并公司档案自动归并（另一沟通人同事项已办结）',
+                    completed_at = ?,
+                    updated_at = ?
+                WHERE todo_id = ?
+                """,
+                (now, now, td["todo_id"]),
+            )
+        else:
+            surviving_ai.append(td)
+
+    if len(surviving_ai) > 1:
+        surviving_ai.sort(
+            key=lambda r: (
+                _TODO_MERGE_KIND_PRIORITY.get(str(r["kind"] or ""), 9),
+                0 if ("due_snoozed_by_user" in r.keys() and r["due_snoozed_by_user"]) else 1,
+                "" if not r["updated_at"] else "".join(chr(255 - ord(ch)) if ord(ch) < 128 else ch for ch in str(r["updated_at"])),
+            )
+        )
+        winner = surviving_ai[0]
+        extra_notes: list[str] = []
+        if str(winner["reason"] or "").strip():
+            extra_notes.append(str(winner["reason"]).strip())
+        for sec in surviving_ai[1:]:
+            sec_title = str(sec["title"] or "").strip()
+            if sec_title and sec_title not in " ".join(extra_notes) and sec_title != winner["title"]:
+                extra_notes.append(f"并入待办：{sec_title}")
+            conn.execute(
+                """
+                UPDATE company_todos
+                SET status = 'done',
+                    completion_note = ?,
+                    completed_at = ?,
+                    updated_at = ?
+                WHERE todo_id = ?
+                """,
+                (f"合并公司档案归并至主待办「{str(winner['title'])[:36]}」", now, now, sec["todo_id"]),
+            )
+        merged_reason = " ｜ ".join(extra_notes)[:220]
+        conn.execute(
+            "UPDATE company_todos SET reason = ?, dedupe_key = ?, updated_at = ? WHERE todo_id = ?",
+            (merged_reason, f"ai:{winner['kind']}", now, winner["todo_id"]),
+        )
+    elif len(surviving_ai) == 1:
+        only_ai = surviving_ai[0]
+        expected_dk = f"ai:{only_ai['kind']}"
+        if only_ai["dedupe_key"] != expected_dk:
+            conn.execute(
+                "UPDATE company_todos SET dedupe_key = ? WHERE todo_id = ?",
+                (expected_dk, only_ai["todo_id"]),
+            )
+
+    seen_manual_topics: set[str] = set()
+    for mtd in open_manual:
+        mt = _normalize_todo_topic(mtd["title"])
+        if mt and mt in seen_manual_topics:
+            conn.execute(
+                "UPDATE company_todos SET status = 'done', completion_note = '合并公司档案自动去重同名人工待办', completed_at = ?, updated_at = ? WHERE todo_id = ?",
+                (now, now, mtd["todo_id"]),
+            )
+        elif mt:
+            seen_manual_topics.add(mt)
+
+
+def _move_todos_to_company_collision_safe(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    target_company_id: str,
+    source_company_id: str,
+    contact_id_filter: str | None = None,
+    default_contact_id: str | None = None,
+) -> None:
+    """Move `company_todos` across companies without ever tripping `uq_company_todos_dedupe`
+    (`UNIQUE(account_id, company_id, dedupe_key) WHERE dedupe_key IS NOT NULL AND status = 'open'`),
+    while stamping `contact_id` on untagged solo-company todos so later unbinding can restore ownership.
+    """
+    where_cid = " AND contact_id = ?" if contact_id_filter else ""
+    cid_params = [contact_id_filter] if contact_id_filter else []
+    if default_contact_id:
+        conn.execute(
+            f"UPDATE company_todos SET contact_id = COALESCE(contact_id, ?) WHERE account_id = ? AND company_id = ?{where_cid}",
+            [default_contact_id, account_id, source_company_id, *cid_params],
+        )
+    conn.execute(
+        f"UPDATE company_todos SET dedupe_key = NULL WHERE account_id = ? AND company_id = ? AND status = 'open'{where_cid}",
+        [account_id, source_company_id, *cid_params],
+    )
+    conn.execute(
+        f"UPDATE company_todos SET company_id = ? WHERE account_id = ? AND company_id = ?{where_cid}",
+        [target_company_id, account_id, source_company_id, *cid_params],
+    )
 
 
 def merge_companies(
@@ -1138,33 +1953,23 @@ def merge_companies(
                     (target_company_id, sh["shipment_id"]),
                 )
 
-        # 3. Move todos collision-safely
-        src_todos = conn.execute(
-            "SELECT * FROM company_todos WHERE account_id = ? AND company_id = ?",
-            (account_id, source_company_id),
-        ).fetchall()
-        for td in src_todos:
-            dup_td = None
-            if td["status"] == "open":
-                if td["dedupe_key"]:
-                    dup_td = conn.execute(
-                        "SELECT todo_id FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open' AND dedupe_key = ?",
-                        (account_id, target_company_id, td["dedupe_key"]),
-                    ).fetchone()
-                if dup_td is None and td["source"] == "ai":
-                    dup_td = conn.execute(
-                        "SELECT todo_id FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai' AND kind = ?",
-                        (account_id, target_company_id, td["kind"]),
-                    ).fetchone()
-            if dup_td is not None:
-                conn.execute("DELETE FROM company_todos WHERE todo_id = ?", (td["todo_id"],))
-            else:
-                conn.execute(
-                    "UPDATE company_todos SET company_id = ? WHERE todo_id = ?",
-                    (target_company_id, td["todo_id"]),
-                )
+        # 3. Move all todos to target company collision-safely, preserving source contact ownership, then reconcile
+        src_sole_cid = source["primary_contact_id"]
+        _move_todos_to_company_collision_safe(
+            conn,
+            account_id,
+            target_company_id=target_company_id,
+            source_company_id=source_company_id,
+            default_contact_id=str(src_sole_cid) if src_sole_cid else None,
+        )
+        _reconcile_company_todos_on_merge(conn, account_id, target_company_id, now=now)
 
-        # 4. Move logs & merge suggestions
+        # 4. Move logs (stamping source primary contact if untagged) & clean merge suggestions
+        if src_sole_cid:
+            conn.execute(
+                "UPDATE company_logs SET contact_id = COALESCE(contact_id, ?) WHERE account_id = ? AND company_id = ?",
+                (str(src_sole_cid), account_id, source_company_id),
+            )
         conn.execute(
             "UPDATE company_logs SET company_id = ? WHERE account_id = ? AND company_id = ?",
             (target_company_id, account_id, source_company_id),
@@ -1172,6 +1977,16 @@ def merge_companies(
         conn.execute(
             "DELETE FROM company_merge_suggestions WHERE account_id = ? AND company_id = ?",
             (account_id, source_company_id),
+        )
+        conn.execute(
+            """
+            DELETE FROM company_merge_suggestions
+            WHERE account_id = ? AND company_id = ?
+              AND candidate_contact_id IN (
+                  SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?
+              )
+            """,
+            (account_id, target_company_id, account_id, target_company_id),
         )
 
         # 5. Merge rolling_memory, manual_note, stage progression, and primary contact
@@ -1202,6 +2017,24 @@ def merge_companies(
                 extra_cargo_vals.append(merged_cv)
                 if not tv and sv and s_locks.get(ck):
                     t_locks[ck] = True
+            if "blocker_type" in t_keys and "blocker_type" in set(source.keys()):
+                tb_t = str(target["blocker_type"] or "")
+                tb_n = clean_blocker_note(target["blocker_note"], 160)
+                sb_t = str(source["blocker_type"] or "")
+                sb_n = clean_blocker_note(source["blocker_note"], 160)
+                if not (tb_t or tb_n) and (sb_t or sb_n):
+                    extra_cargo_sets.extend(["blocker_type = ?", "blocker_note = ?"])
+                    extra_cargo_vals.extend([sb_t, sb_n])
+                    if s_locks.get("blocker"):
+                        t_locks["blocker"] = True
+            if "pending_agent_trigger" in t_keys and merged_stage != "暂缓":
+                extra_cargo_sets.extend(["pending_agent_trigger = 'company_merge'", "last_operator_event_at = ?"])
+                extra_cargo_vals.append(now)
+            if "last_message_at" in t_keys and "last_message_at" in set(source.keys()):
+                from .business_agent import _max_utc_ts
+                merged_last_msg = _max_utc_ts(str(target["last_message_at"] or ""), str(source["last_message_at"] or "")) or None
+                extra_cargo_sets.append("last_message_at = ?")
+                extra_cargo_vals.append(merged_last_msg)
             if "cargo_locks_json" in t_keys:
                 extra_cargo_sets.append("cargo_locks_json = ?")
                 extra_cargo_vals.append(json.dumps(t_locks, ensure_ascii=False))
@@ -1410,6 +2243,7 @@ def _serialize_todo(conn: sqlite3.Connection, account_id: str, row: sqlite3.Row)
         "evidence_msg_id": row["evidence_msg_id"],
         "evidence_snippet": _load_message_snippet(conn, account_id, row["evidence_msg_id"]),
         "completion_note": row["completion_note"],
+        "due_snoozed_by_user": bool(row["due_snoozed_by_user"]) if "due_snoozed_by_user" in set(row.keys()) else False,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "completed_at": row["completed_at"],
@@ -1584,12 +2418,22 @@ def list_companies(
                 cargo_segments.append((co["manual_note"] or "").strip())
         cargo_profile_summary = " ｜ ".join(cargo_segments)[:180]
 
+        blocker_type_val = str(co["blocker_type"] or "") if "blocker_type" in co_col_keys else ""
+        blocker_note_val = clean_blocker_note(co["blocker_note"], 160) if "blocker_note" in co_col_keys else ""
+        blocker_label_val = BLOCKER_TYPE_LABELS.get(blocker_type_val, "")
+        blocker_locked_val = bool(cargo_locks.get("blocker"))
+        followup_mode_val = str(co["followup_mode"] or "active") if "followup_mode" in co_col_keys else "active"
+        next_review_val = co["next_review_at"] if "next_review_at" in co_col_keys else None
+        silence_cnt_val = int(co["silence_chase_count"] or 0) if "silence_chase_count" in co_col_keys else 0
+
         search_blob = " ".join(
             [
                 co["company_name"],
                 co["ai_suggested_name"],
                 mem_txt,
                 co["manual_note"],
+                blocker_label_val,
+                blocker_note_val,
                 cargo_profile_summary,
                 *cargo_profile.values(),
                 *(c["display_name"] + " " + c["copy_name"] for c in c_list),
@@ -1619,6 +2463,14 @@ def list_companies(
                 "stage_locked": bool(co["stage_locked"]),
                 "rolling_memory": mem_txt,
                 "cargo_profile": cargo_profile,
+                "blocker_type": blocker_type_val,
+                "blocker_label": blocker_label_val,
+                "blocker_note": blocker_note_val,
+                "blocker_locked": blocker_locked_val,
+                "followup_mode": followup_mode_val,
+                "next_review_at": next_review_val,
+                "silence_chase_count": silence_cnt_val,
+                "pending_agent_trigger": str(co["pending_agent_trigger"] or "") if "pending_agent_trigger" in co_col_keys else "",
                 "manual_note": co["manual_note"],
                 "ordered_shipment_count": sh_stat["ordered"],
                 "intent_shipment_count": sh_stat["intent"],
@@ -1672,28 +2524,161 @@ def get_company_detail(conn: sqlite3.Connection, account_id: str, company_id: st
             }
         )
 
+    bound_cids = [str(ct["contact_id"]) for ct in contacts]
+    bound_cids_set = set(bound_cids)
+    purged_set = load_purged_contact_ids(conn, account_id)
+    resolved_sug_cids = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT candidate_contact_id FROM company_merge_suggestions WHERE account_id = ? AND company_id = ? AND status != 'pending'",
+            (account_id, company_id),
+        ).fetchall()
+    }
+    from .business_agent import _company_name_matches_group_title
+
+    co_name_for_match = str(co_summary.get("company_name") or "").strip()
+    has_cn_table = (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_names'").fetchone()
+        is not None
+    )
+
+    def _is_non_merchant_by_rule(disp_val: str, copy_val: str, locked_flag: bool) -> bool:
+        if is_bot_name(disp_val) or is_bot_name(copy_val):
+            return True
+        if not locked_flag:
+            for nm_val in (disp_val, copy_val):
+                dec = classify_by_rules(nm_val)
+                if dec is not None and dec.role in ("platform", "provider"):
+                    return True
+        return False
+
     merge_suggestions = []
+    seen_sug_cids: set[str] = set()
     for r in conn.execute(
         """
         SELECT ms.candidate_contact_id, ms.shared_conversation_id, ms.created_at,
-               c.custom_remark, c.remark, c.nickname, v.title AS group_title
+               c.custom_remark, c.remark, c.nickname, c.role, COALESCE(c.role_locked, 0) AS role_locked,
+               v.title AS group_title
         FROM company_merge_suggestions ms
         JOIN contacts c ON c.account_id = ms.account_id AND c.contact_id = ms.candidate_contact_id
         LEFT JOIN conversations v ON v.account_id = ms.account_id AND v.conversation_id = ms.shared_conversation_id
         WHERE ms.account_id = ? AND ms.company_id = ? AND ms.status = 'pending'
+          AND c.is_self = 0 AND c.identity_state = 'active'
+          AND c.role NOT IN ('platform', 'provider')
+          AND NOT (c.role = 'unknown' AND COALESCE(c.role_locked, 0) = 1)
         ORDER BY ms.created_at DESC
         """,
         (account_id, company_id),
     ).fetchall():
-        disp, copy_n = _contact_display_and_copy(dict(r, contact_id=r["candidate_contact_id"]))
+        cand_cid = str(r["candidate_contact_id"])
+        if cand_cid in bound_cids_set or cand_cid in purged_set:
+            continue
+        disp, copy_n = _contact_display_and_copy(dict(r, contact_id=cand_cid))
+        if _is_non_merchant_by_rule(disp, copy_n, bool(r["role_locked"])):
+            continue
+        seen_sug_cids.add(cand_cid)
         merge_suggestions.append(
             {
-                "contact_id": r["candidate_contact_id"],
+                "contact_id": cand_cid,
                 "display_name": disp,
                 "copy_name": copy_n,
+                "role": str(r["role"] or "unknown"),
                 "shared_group_title": r["group_title"] or "",
             }
         )
+
+    # Dynamically recommend same-group non-platform, non-provider contacts:
+    # - Small dedicated groups (<= 8 members): surface non-platform/non-provider/non-locked-unknown members directly.
+    # - Medium/large buyer-pulled groups (9..30 members): ONLY surface members whose nickname/remark/group-card matches
+    #   the company's name stem, preventing 8+ buyer/bystander banners from flooding the company workspace.
+    if bound_cids:
+        bph = ",".join("?" for _ in bound_cids)
+        has_wm = (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_watermarks'").fetchone()
+            is not None
+        )
+        wm_join = (
+            "LEFT JOIN conversation_watermarks wm ON wm.account_id = v.account_id AND wm.conversation_id = v.conversation_id"
+            if has_wm
+            else ""
+        )
+        wm_cond = (
+            "AND COALESCE(wm.excluded, 0) = 0 AND COALESCE(wm.scene_type, '') NOT IN ('multi_merchant_group', 'provider_group', 'internal_group', 'noise')"
+            if has_wm
+            else ""
+        )
+        docking_grps = [
+            (str(gr["conversation_id"]), str(gr["title"] or gr["conversation_id"]), int(gr["mem_cnt"] or 0))
+            for gr in conn.execute(
+                f"""
+                SELECT v.conversation_id, v.title,
+                       (SELECT COUNT(*) FROM members m_cnt WHERE m_cnt.account_id = v.account_id AND m_cnt.conversation_id = v.conversation_id) AS mem_cnt
+                FROM conversations v
+                {wm_join}
+                WHERE v.account_id = ? AND v.kind = 'group' {wm_cond}
+                  AND EXISTS (
+                      SELECT 1 FROM members mb
+                      WHERE mb.account_id = v.account_id AND mb.conversation_id = v.conversation_id AND mb.contact_id IN ({bph})
+                  )
+                """,
+                [account_id, *bound_cids],
+            ).fetchall()
+            if 0 < int(gr["mem_cnt"] or 0) <= 30
+        ]
+        if docking_grps:
+            d_ids = [g[0] for g in docking_grps]
+            d_title_by_id = {g[0]: g[1] for g in docking_grps}
+            d_cnt_by_id = {g[0]: g[2] for g in docking_grps}
+            dph = ",".join("?" for _ in d_ids)
+            for mr in conn.execute(
+                f"""
+                SELECT m.conversation_id, c.contact_id, c.custom_remark, c.remark, c.nickname, c.role,
+                       COALESCE(c.role_locked, 0) AS role_locked
+                FROM members m
+                JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.contact_id
+                WHERE m.account_id = ? AND m.conversation_id IN ({dph})
+                  AND c.is_self = 0 AND c.identity_state = 'active'
+                  AND c.role NOT IN ('platform', 'provider')
+                  AND NOT (c.role = 'unknown' AND COALESCE(c.role_locked, 0) = 1)
+                ORDER BY CASE WHEN c.role = 'merchant' THEN 0 ELSE 1 END, c.contact_id ASC
+                """,
+                [account_id, *d_ids],
+            ).fetchall():
+                cand_cid = str(mr["contact_id"])
+                if (
+                    cand_cid in bound_cids_set
+                    or cand_cid in seen_sug_cids
+                    or cand_cid in resolved_sug_cids
+                    or cand_cid in purged_set
+                ):
+                    continue
+                disp, copy_n = _contact_display_and_copy(mr)
+                if _is_non_merchant_by_rule(disp, copy_n, bool(mr["role_locked"])):
+                    continue
+                grp_id_str = str(mr["conversation_id"])
+                grp_cnt = d_cnt_by_id.get(grp_id_str, 0)
+                if grp_cnt > 8:
+                    alias_vals: list[str] = [disp, copy_n]
+                    if has_cn_table:
+                        alias_vals.extend(
+                            str(ar[0])
+                            for ar in conn.execute(
+                                "SELECT trim(COALESCE(value, '')) FROM contact_names WHERE account_id = ? AND contact_id = ? AND trim(COALESCE(value, '')) != ''",
+                                (account_id, cand_cid),
+                            ).fetchall()
+                        )
+                    if not _company_name_matches_group_title(co_name_for_match, " ".join(alias_vals)):
+                        continue
+                seen_sug_cids.add(cand_cid)
+                merge_suggestions.append(
+                    {
+                        "contact_id": cand_cid,
+                        "display_name": disp,
+                        "copy_name": copy_n,
+                        "role": str(mr["role"] or "unknown"),
+                        "shared_group_title": d_title_by_id.get(grp_id_str, ""),
+                    }
+                )
 
     shops = [
         dict(r)
@@ -1746,11 +2731,23 @@ def get_company_detail(conn: sqlite3.Connection, account_id: str, company_id: st
     }
 
 
-def list_todos_feed(conn: sqlite3.Connection, account_id: str) -> dict[str, Any]:
+def list_todos_feed(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    include_scheduled: bool = True,
+) -> dict[str, Any]:
     today_iso = beijing_today().isoformat()
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    has_v42 = "blocker_type" in co_cols
+    extra_select = (
+        ", co.blocker_type, co.blocker_note, co.followup_mode"
+        if has_v42
+        else ", '' AS blocker_type, '' AS blocker_note, 'active' AS followup_mode"
+    )
     rows = conn.execute(
-        """
-        SELECT t.*, co.company_name, co.stage, co.primary_contact_id
+        f"""
+        SELECT t.*, co.company_name, co.stage, co.primary_contact_id{extra_select}
         FROM company_todos t
         JOIN companies co ON co.account_id = t.account_id AND co.company_id = t.company_id
         WHERE t.account_id = ? AND t.status = 'open'
@@ -1758,52 +2755,97 @@ def list_todos_feed(conn: sqlite3.Connection, account_id: str) -> dict[str, Any]
         (account_id,),
     ).fetchall()
 
+    price_card_pool_count = _count_unpushed_price_card_pool(conn, account_id) if has_v42 else 0
+
+    bucket_rank = {
+        "immediate": 0,
+        "planned": 1,
+        "quoting": 2,
+        "verify": 3,
+    }
+    stage_rank = {
+        "报价促单": 0,
+        "已下单": 1,
+        "需求沟通": 2,
+        "新建联": 3,
+        "暂缓": 4,
+    }
     kind_rank = {
         "reply_inquiry": 0,
         "chase_provider": 1,
-        "manual": 2,
+        "verify_intent": 2,
         "follow_quote": 3,
-        "verify_intent": 4,
-        "icebreak": 5,
-        "campaign": 6,
+        "manual": 4,
+        "campaign": 5,
+        "icebreak": 6,
     }
 
+    scheduled_count = 0
     items: list[dict[str, Any]] = []
     for r in rows:
-        serialized = _serialize_todo(conn, account_id, r)
         due = r["due_date"]
+        is_scheduled = bool(due and due > today_iso)
+        if is_scheduled:
+            scheduled_count += 1
+            if not include_scheduled:
+                continue
+
+        serialized = _serialize_todo(conn, account_id, r)
         is_overdue = bool(due and due < today_iso)
-        is_today = bool(not due or due <= today_iso)
-        if r["kind"] in ("reply_inquiry", "chase_provider") or (r["kind"] == "manual" and is_today):
+        stage_val = str(r["stage"] or "新建联")
+        kind_val = str(r["kind"] or "follow_quote")
+        if kind_val in ("reply_inquiry", "chase_provider") and not is_scheduled:
             bucket = "immediate"
-        elif r["kind"] == "verify_intent":
-            bucket = "verify"
-        elif r["kind"] in ("follow_quote", "manual"):
-            bucket = "quoting"
-        else:
+        elif kind_val == "campaign" or (kind_val == "icebreak" and stage_val == "新建联"):
             bucket = "planned"
+        elif kind_val == "verify_intent" or stage_val == "已下单":
+            bucket = "verify"
+        else:
+            bucket = "quoting"
 
         primary_name = ""
-        if r["primary_contact_id"]:
+        primary_copy = ""
+        eff_cid = r["primary_contact_id"] or r["contact_id"]
+        if not eff_cid:
+            fb_c = conn.execute(
+                "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ? ORDER BY created_at ASC LIMIT 1",
+                (account_id, r["company_id"]),
+            ).fetchone()
+            if fb_c:
+                eff_cid = fb_c["contact_id"]
+        if eff_cid:
             pc = conn.execute(
                 "SELECT * FROM contacts WHERE account_id = ? AND contact_id = ?",
-                (account_id, r["primary_contact_id"]),
+                (account_id, eff_cid),
             ).fetchone()
             if pc:
-                primary_name, _ = _contact_display_and_copy(pc)
+                primary_name, primary_copy = _contact_display_and_copy(pc)
 
+        bt = str(r["blocker_type"] or "")
+        bn = clean_blocker_note(r["blocker_note"], 160)
         items.append(
             {
                 **serialized,
                 "company_name": r["company_name"],
                 "company_stage": r["stage"],
                 "primary_contact_name": primary_name,
+                "primary_contact_copy": primary_copy,
+                "blocker_type": bt,
+                "blocker_label": BLOCKER_TYPE_LABELS.get(bt, ""),
+                "blocker_note": bn,
+                "followup_mode": str(r["followup_mode"] or "active"),
                 "bucket": bucket,
                 "is_overdue": is_overdue,
+                "is_scheduled": is_scheduled,
                 "_sort": (
-                    0 if bucket == "immediate" else 1 if bucket in ("quoting", "verify") else 2,
-                    due or today_iso,
-                    kind_rank.get(r["kind"], 9),
+                    1 if is_scheduled else 0,
+                    bucket_rank.get(bucket, 9),
+                    *(
+                        (stage_rank.get(stage_val, 5), due or today_iso)
+                        if bucket == "planned"
+                        else (due or today_iso, stage_rank.get(stage_val, 5))
+                    ),
+                    kind_rank.get(kind_val, 9),
                 ),
             }
         )
@@ -1815,6 +2857,8 @@ def list_todos_feed(conn: sqlite3.Connection, account_id: str) -> dict[str, Any]
     return {
         "today": today_iso,
         "total": len(items),
+        "scheduled_count": scheduled_count,
+        "price_card_pool_count": price_card_pool_count,
         "counts": {
             "immediate": sum(1 for x in items if x["bucket"] == "immediate"),
             "quoting": sum(1 for x in items if x["bucket"] == "quoting"),
@@ -1825,6 +2869,89 @@ def list_todos_feed(conn: sqlite3.Connection, account_id: str) -> dict[str, Any]
     }
 
 
+def load_contact_aliases_and_groups(
+    conn: sqlite3.Connection,
+    account_id: str,
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[tuple[str, str]]]]:
+    """Batch-load `(aliases_by_cid, groups_by_cid)`:
+    - `aliases_by_cid[cid]`: list of `(origin, value)` from `contact_names` (in-group card aliases `group_member`
+      and historical nicknames `session_sender`), allowing lookup even when a contact's current WeChat nickname
+      is pure emoji/symbols or was recently renamed.
+    - `groups_by_cid[cid]`: list of `(conversation_id, group_title)` across non-excluded group chats.
+    """
+    existing_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    aliases_by_cid: dict[str, list[tuple[str, str]]] = {}
+    if "contact_names" in existing_tables:
+        for r in conn.execute(
+            """
+            SELECT contact_id, origin, trim(COALESCE(value, '')) AS val
+            FROM contact_names
+            WHERE account_id = ? AND trim(COALESCE(value, '')) != ''
+            ORDER BY observed_at DESC
+            """,
+            (account_id,),
+        ).fetchall():
+            cid_s = str(r["contact_id"])
+            val_s = str(r["val"])
+            orig_s = str(r["origin"] or "")
+            if val_s == cid_s:
+                continue
+            cur_list = aliases_by_cid.setdefault(cid_s, [])
+            if all(existing_v != val_s for _, existing_v in cur_list):
+                cur_list.append((orig_s, val_s))
+
+    groups_by_cid: dict[str, list[tuple[str, str]]] = {}
+    has_wm = "conversation_watermarks" in existing_tables
+    wm_join = (
+        "LEFT JOIN conversation_watermarks wm ON wm.account_id = v.account_id AND wm.conversation_id = v.conversation_id"
+        if has_wm
+        else ""
+    )
+    wm_where = "AND COALESCE(wm.excluded, 0) = 0" if has_wm else ""
+    for r in conn.execute(
+        f"""
+        SELECT m.contact_id, v.conversation_id, trim(COALESCE(v.title, '')) AS gtitle
+        FROM members m
+        JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
+        {wm_join}
+        WHERE m.account_id = ? AND v.kind = 'group' {wm_where}
+        """,
+        (account_id,),
+    ).fetchall():
+        cid_s = str(r["contact_id"])
+        gid_s = str(r["conversation_id"])
+        gt_s = str(r["gtitle"] or gid_s)
+        cur_g = groups_by_cid.setdefault(cid_s, [])
+        if all(existing_gid != gid_s for existing_gid, _ in cur_g):
+            cur_g.append((gid_s, gt_s))
+
+    return aliases_by_cid, groups_by_cid
+
+
+def format_contact_alias_hint(
+    aliases: list[tuple[str, str]],
+    *,
+    exclude_names: set[str],
+) -> str:
+    grp_cards: list[str] = []
+    hist_names: list[str] = []
+    for orig, val in aliases:
+        if not val or val in exclude_names:
+            continue
+        if orig == "group_member":
+            if val not in grp_cards:
+                grp_cards.append(val)
+        else:
+            if val not in hist_names and val not in grp_cards:
+                hist_names.append(val)
+    bits: list[str] = []
+    if grp_cards:
+        bits.append(f"群名片: {' / '.join(grp_cards[:2])}")
+    if hist_names:
+        bits.append(f"曾用名: {' / '.join(hist_names[:2])}")
+    return " · ".join(bits)
+
+
 def list_contact_candidates(
     conn: sqlite3.Connection,
     account_id: str,
@@ -1832,6 +2959,7 @@ def list_contact_candidates(
     *,
     q: str = "",
     limit: int = 25,
+    scope: str = "candidates",
 ) -> list[dict[str, Any]]:
     _ensure_company_exists(conn, account_id, company_id)
     bound_here = {
@@ -1853,37 +2981,82 @@ def list_contact_candidates(
             (account_id, company_id),
         ).fetchall()
     }
+    aliases_by_cid, groups_by_cid = load_contact_aliases_and_groups(conn, account_id)
+    company_group_titles: dict[str, str] = {}
+    for b_cid in bound_here:
+        for gid_s, gt_s in groups_by_cid.get(b_cid, []):
+            company_group_titles.setdefault(gid_s, gt_s)
+
+    is_shared_roster = scope == "shared_groups"
+    eff_limit = max(limit, 60) if is_shared_roster else limit
     needle = q.strip().lower()
-    results: list[dict[str, Any]] = []
+    scored: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
     for r in conn.execute(
         """
-        SELECT contact_id, custom_remark, remark, nickname, role
+        SELECT contact_id, custom_remark, remark, nickname, role, COALESCE(role_locked, 0) AS role_locked
         FROM contacts
         WHERE account_id = ? AND is_self = 0 AND identity_state = 'active'
-        ORDER BY CASE WHEN role = 'merchant' THEN 0 ELSE 1 END, contact_id ASC
         """,
         (account_id,),
     ).fetchall():
-        cid = r["contact_id"]
+        cid = str(r["contact_id"])
         if cid in bound_here:
             continue
         disp, copy_n = _contact_display_and_copy(r)
         if is_bot_name(disp):
             continue
-        if needle and needle not in f"{disp} {copy_n} {cid}".lower():
+        c_aliases = aliases_by_cid.get(cid, [])
+        c_groups = groups_by_cid.get(cid, [])
+        shared_titles = [gt for gid, gt in c_groups if gid in company_group_titles and gt]
+        if is_shared_roster and not shared_titles:
             continue
-        results.append(
-            {
-                "contact_id": cid,
-                "display_name": disp,
-                "copy_name": copy_n,
-                "role": r["role"],
-                "current_company_name": other_bindings.get(cid, ""),
-            }
+        shared_group_title = " / ".join(shared_titles[:2])
+        alias_hint = format_contact_alias_hint(c_aliases, exclude_names={disp, copy_n, cid})
+
+        search_haystack = " ".join(
+            [
+                disp,
+                copy_n,
+                cid,
+                *(v for _, v in c_aliases),
+                *(gt for _, gt in c_groups),
+            ]
+        ).lower()
+        if needle and needle not in search_haystack:
+            continue
+
+        is_locked = bool(r["role_locked"])
+        r_dec = None if is_locked else (classify_by_rules(disp) or classify_by_rules(copy_n))
+        is_non_merch_rule = bool(r_dec is not None and r_dec.role in ("platform", "provider"))
+        is_same_grp_rec = bool(
+            shared_titles
+            and r["role"] not in ("platform", "provider")
+            and not (r["role"] == "unknown" and is_locked)
+            and not is_non_merch_rule
         )
-        if len(results) >= limit:
-            break
-    return results
+        sort_key = (
+            0 if is_same_grp_rec else 1,
+            0 if r["role"] == "merchant" else (1 if r["role"] == "unknown" else 2),
+            cid,
+        )
+        scored.append(
+            (
+                sort_key,
+                {
+                    "contact_id": cid,
+                    "display_name": disp,
+                    "copy_name": copy_n,
+                    "role": r["role"],
+                    "role_locked": is_locked,
+                    "current_company_name": other_bindings.get(cid, ""),
+                    "shared_group_title": shared_group_title if (is_same_grp_rec or is_shared_roster) else "",
+                    "alias_hint": alias_hint,
+                    "is_same_group_recommend": is_same_grp_rec,
+                },
+            )
+        )
+    scored.sort(key=lambda item: item[0])
+    return [item[1] for item in scored[:eff_limit]]
 
 
 def batch_update_company_todos(
@@ -1891,34 +3064,752 @@ def batch_update_company_todos(
     account_id: str,
     todo_ids: list[str],
     *,
-    action: Literal["dismiss", "done", "snooze"],
+    action: Literal["dismiss", "done", "snooze", "park_price_card"],
     due_date: str | None = None,
 ) -> dict[str, Any]:
     ids = [t.strip() for t in dict.fromkeys(todo_ids or []) if t and t.strip()]
     if not ids:
         return {"updated_count": 0, "action": action}
-    if action not in ("dismiss", "done", "snooze"):
+    if action not in ("dismiss", "done", "snooze", "park_price_card"):
         raise ValueError("invalid_batch_todo_action")
     clean_due = (due_date or "").strip()
     if action == "snooze":
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", clean_due):
             raise ValueError("due_date_required")
     now = _utc_now()
+    today_iso = beijing_today().isoformat()
     ph = ",".join("?" for _ in ids)
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    td_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_todos)").fetchall()}
+    has_v42 = "followup_mode" in co_cols
+
     with atomic_transaction(conn):
+        affected_rows = conn.execute(
+            f"SELECT todo_id, company_id, kind FROM company_todos WHERE account_id = ? AND status = 'open' AND todo_id IN ({ph})",
+            [account_id, *ids],
+        ).fetchall()
+        affected_coids = list(dict.fromkeys(str(r["company_id"]) for r in affected_rows))
+
         if action == "dismiss":
             cur = conn.execute(
                 f"UPDATE company_todos SET status = 'dismissed', updated_at = ? WHERE account_id = ? AND status = 'open' AND todo_id IN ({ph})",
                 [now, account_id, *ids],
             )
-        elif action == "done":
+            if has_v42 and affected_coids:
+                for coid in affected_coids:
+                    rem = conn.execute(
+                        "SELECT COUNT(*) FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open'",
+                        (account_id, coid),
+                    ).fetchone()[0]
+                    if rem == 0:
+                        conn.execute(
+                            "UPDATE companies SET followup_mode = CASE WHEN stage IN ('已下单', '暂缓') THEN 'dormant' ELSE 'price_card_pool' END, next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                            (now, account_id, coid),
+                        )
+        elif action in ("done", "park_price_card"):
+            note_val = "转待下次价卡更新推进" if action == "park_price_card" else ""
             cur = conn.execute(
-                f"UPDATE company_todos SET status = 'done', completed_at = ?, updated_at = ? WHERE account_id = ? AND status = 'open' AND todo_id IN ({ph})",
-                [now, now, account_id, *ids],
+                f"UPDATE company_todos SET status = 'done', completion_note = CASE WHEN ? != '' THEN ? ELSE completion_note END, completed_at = ?, updated_at = ? WHERE account_id = ? AND status = 'open' AND todo_id IN ({ph})",
+                [note_val, note_val, now, now, account_id, *ids],
             )
+            if has_v42 and affected_coids:
+                kinds_by_co: dict[str, set[str]] = {}
+                for r in affected_rows:
+                    kinds_by_co.setdefault(str(r["company_id"]), set()).add(str(r["kind"]))
+                for coid in affected_coids:
+                    if action == "park_price_card" or kinds_by_co.get(coid, set()) <= {"campaign", "icebreak"}:
+                        conn.execute(
+                            "UPDATE companies SET followup_mode = CASE WHEN stage IN ('已下单', '暂缓') THEN 'dormant' ELSE 'price_card_pool' END, next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                            (now, account_id, coid),
+                        )
+                    else:
+                        rem = conn.execute(
+                            "SELECT COUNT(*) FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open'",
+                            (account_id, coid),
+                        ).fetchone()[0]
+                        if rem == 0:
+                            conn.execute(
+                                "UPDATE companies SET pending_agent_trigger = 'operator_done', last_operator_event_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ? AND stage != '暂缓'",
+                                (now, now, account_id, coid),
+                            )
         else:
+            snooze_flag = 1 if clean_due > today_iso else 0
+            snooze_sql = ", due_snoozed_by_user = ?" if "due_snoozed_by_user" in td_cols else ""
+            snooze_args = [clean_due, *([snooze_flag] if snooze_sql else []), now, account_id, *ids]
             cur = conn.execute(
-                f"UPDATE company_todos SET due_date = ?, updated_at = ? WHERE account_id = ? AND status = 'open' AND todo_id IN ({ph})",
-                [clean_due, now, account_id, *ids],
+                f"UPDATE company_todos SET due_date = ?{snooze_sql}, updated_at = ? WHERE account_id = ? AND status = 'open' AND todo_id IN ({ph})",
+                snooze_args,
             )
     return {"updated_count": int(cur.rowcount or 0), "action": action}
+
+
+def _count_unpushed_price_card_pool(conn: sqlite3.Connection, account_id: str) -> int:
+    return int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM companies c
+            WHERE c.account_id = ?
+              AND c.stage IN ('新建联', '需求沟通', '报价促单')
+              AND c.followup_mode = 'price_card_pool'
+              AND NOT EXISTS (
+                  SELECT 1 FROM company_todos td
+                  WHERE td.account_id = c.account_id
+                    AND td.company_id = c.company_id
+                    AND td.status = 'open'
+              )
+            """,
+            (account_id,),
+        ).fetchone()[0]
+    )
+
+
+def _build_campaign_reason_for_company(co: sqlite3.Row | dict[str, Any]) -> str:
+    co_keys = set(co.keys())
+    bt = str(co["blocker_type"] or "") if "blocker_type" in co_keys else ""
+    bn = clean_blocker_note(co["blocker_note"], 120) if "blocker_note" in co_keys else ""
+    blabel = BLOCKER_TYPE_LABELS.get(bt, "")
+    cargo_bits = [
+        clean_cargo_value(co[k], 40)
+        for k in ("target_markets", "preferred_channels", "cargo_category")
+        if k in co_keys and clean_cargo_value(co[k], 40)
+    ]
+    reason_parts: list[str] = []
+    if bn or blabel:
+        reason_parts.append(
+            f"上次卡点：{blabel + ' · ' if blabel and blabel not in bn else ''}{bn or blabel}"
+        )
+    if cargo_bits:
+        reason_parts.append(f"常走：{' · '.join(cargo_bits)}")
+    return " ｜ ".join(reason_parts) if reason_parts else "未转化客户新价卡全量触达"
+
+
+def _classify_price_card_candidates(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    refresh_in_progress: bool = False,
+) -> dict[str, Any]:
+    unconverted = conn.execute(
+        """
+        SELECT * FROM companies
+        WHERE account_id = ? AND stage IN ('新建联', '需求沟通', '报价促单')
+        ORDER BY COALESCE(last_message_at, updated_at) DESC, company_name ASC
+        """,
+        (account_id,),
+    ).fetchall()
+    if not unconverted:
+        return {
+            "unconverted_total": 0,
+            "eligible": [],
+            "skipped_active_count": 0,
+            "already_pushed_count": 0,
+            "refresh_existing_count": 0,
+        }
+
+    open_todos_by_co: dict[str, list[sqlite3.Row]] = {}
+    for td in conn.execute(
+        "SELECT * FROM company_todos WHERE account_id = ? AND status = 'open'",
+        (account_id,),
+    ).fetchall():
+        open_todos_by_co.setdefault(str(td["company_id"]), []).append(td)
+
+    eligible: list[tuple[sqlite3.Row, sqlite3.Row | None]] = []
+    skipped_active = 0
+    already_pushed = 0
+    refresh_existing = 0
+
+    for co in unconverted:
+        coid = str(co["company_id"])
+        tds = open_todos_by_co.get(coid, [])
+        has_specific_business_td = any(
+            str(t["kind"]) in ("reply_inquiry", "chase_provider", "follow_quote", "verify_intent", "manual")
+            for t in tds
+        )
+        if has_specific_business_td:
+            skipped_active += 1
+            continue
+        open_campaign = next((t for t in tds if str(t["kind"]) == "campaign"), None)
+        if open_campaign is not None:
+            already_pushed += 1
+            if not refresh_in_progress:
+                continue
+            refresh_existing += 1
+            eligible.append((co, open_campaign))
+            continue
+        replaceable_icebreak = next((t for t in tds if str(t["kind"]) == "icebreak"), None)
+        if replaceable_icebreak is not None:
+            refresh_existing += 1
+        eligible.append((co, replaceable_icebreak))
+
+    return {
+        "unconverted_total": len(unconverted),
+        "eligible": eligible,
+        "skipped_active_count": skipped_active,
+        "already_pushed_count": already_pushed,
+        "refresh_existing_count": refresh_existing,
+    }
+
+
+def preview_price_card_push(conn: sqlite3.Connection, account_id: str) -> dict[str, Any]:
+    info = _classify_price_card_candidates(conn, account_id, refresh_in_progress=False)
+    pool_cnt = _count_unpushed_price_card_pool(conn, account_id)
+    return {
+        "unconverted_total": info["unconverted_total"],
+        "eligible_count": len(info["eligible"]),
+        "already_pushed_count": info["already_pushed_count"],
+        "skipped_active_count": info["skipped_active_count"],
+        "refresh_existing_count": info["refresh_existing_count"],
+        "price_card_pool_count": pool_cnt,
+    }
+
+
+def push_price_card_to_unconverted(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    note: str = "",
+    refresh_in_progress: bool = False,
+) -> dict[str, Any]:
+    """0-Token batch price-card push across unconverted companies, skipping already-pushed open campaigns unless refresh_in_progress=True."""
+    clean_note = re.sub(r"\s+", " ", (note or "").strip())[:80]
+    today_iso = beijing_today().isoformat()
+    now = _utc_now()
+    title = f"新价卡触达推进：{clean_note}" if clean_note else "新价卡触达推进：同步最新欧区头程运价并摸底近期货盘"
+
+    with atomic_transaction(conn):
+        info = _classify_price_card_candidates(conn, account_id, refresh_in_progress=refresh_in_progress)
+        pushed = 0
+        for co, replaceable in info["eligible"]:
+            co_keys = set(co.keys())
+            bt = str(co["blocker_type"] or "") if "blocker_type" in co_keys else ""
+            bn = clean_blocker_note(co["blocker_note"], 120) if "blocker_note" in co_keys else ""
+            blabel = BLOCKER_TYPE_LABELS.get(bt, "")
+            cargo_bits = [
+                clean_cargo_value(co[k], 40)
+                for k in ("target_markets", "preferred_channels", "cargo_category")
+                if k in co_keys and clean_cargo_value(co[k], 40)
+            ]
+            reason_parts: list[str] = []
+            if bn or blabel:
+                reason_parts.append(
+                    f"上次卡点：{blabel + ' · ' if blabel and blabel not in bn else ''}{bn or blabel}"
+                )
+            if cargo_bits:
+                reason_parts.append(f"常走：{' · '.join(cargo_bits)}")
+            reason_txt = " ｜ ".join(reason_parts) if reason_parts else "未转化客户新价卡全量触达"
+
+            if replaceable is not None:
+                conn.execute(
+                    """
+                    UPDATE company_todos SET
+                        kind = 'campaign',
+                        title = ?,
+                        reason = ?,
+                        due_date = ?,
+                        due_snoozed_by_user = 0,
+                        dedupe_key = 'ai:campaign',
+                        updated_at = ?
+                    WHERE todo_id = ?
+                    """,
+                    (title, reason_txt, today_iso, now, replaceable["todo_id"]),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO company_todos (
+                        todo_id, account_id, company_id, contact_id, kind,
+                        title, reason, due_date, due_snoozed_by_user, status, source,
+                        evidence_msg_id, completion_note, dedupe_key, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'campaign', ?, ?, ?, 0, 'open', 'ai', NULL, '', 'ai:campaign', ?, ?)
+                    """,
+                    (
+                        f"ctd_{uuid.uuid4().hex[:12]}",
+                        account_id,
+                        co["company_id"],
+                        co["primary_contact_id"],
+                        title,
+                        reason_txt,
+                        today_iso,
+                        now,
+                        now,
+                    ),
+                )
+            if "followup_mode" in co_keys:
+                conn.execute(
+                    "UPDATE companies SET followup_mode = 'price_card_pool', next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                    (now, account_id, co["company_id"]),
+                )
+            pushed += 1
+
+    refreshed_cnt = int(info["refresh_existing_count"])
+    return {
+        "pushed_count": pushed,
+        "created_count": max(0, pushed - refreshed_cnt),
+        "refreshed_count": refreshed_cnt,
+        "refresh_existing_count": refreshed_cnt,
+        "unconverted_total": info["unconverted_total"],
+        "skipped_active_count": info["skipped_active_count"],
+        "today": today_iso,
+    }
+
+
+def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> dict[str, int]:
+    """Idempotent startup repair that scrubs:
+    1) Legacy v41 prompt-template cargo echoes ('不锈钢餐厨刀具', '18箱 · 340KG', '德国 DTM2 / 英国', '德国卡航 16.5/kg含税')
+       when ungrounded in the company's messages, re-backfilling from rolling_memory;
+    2) Multi-merchant group cross-talk / hallucinated cargo_category & rolling_memory (e.g. '仿真绿植') and
+       evidenceless duplicate AI intent shipments when concrete product bigrams have zero match in the
+       company's strictly isolated visible messages;
+    3) Stale open `campaign` todo `reason` strings on repaired companies.
+    """
+    from .effective_comm import is_buyer_merchandising_todo
+    from .business_agent import (
+        _KNOWN_TEMPLATE_PROBES,
+        company_has_concrete_shipment_demand,
+        extract_concrete_product_bigrams,
+        filter_company_visible_rows,
+        heal_bound_company_group_watermarks,
+        is_cargo_category_grounded_in_company,
+        load_company_contact_aliases,
+        resolve_company_rooms,
+    )
+    for acc_r in conn.execute("SELECT account_id FROM accounts").fetchall():
+        heal_bound_company_group_watermarks(conn, str(acc_r[0]))
+
+    existing_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "companies" not in existing_tables:
+        return {"companies_repaired": 0, "shipments_deleted": 0}
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    if "cargo_category" not in co_cols:
+        return {"companies_repaired": 0, "shipments_deleted": 0}
+
+    if "conversation_watermarks" in existing_tables and "conversations" in existing_tables:
+        for gr in conn.execute(
+            """
+            SELECT wm.account_id, wm.conversation_id, COALESCE(v.title, '') AS title
+            FROM conversation_watermarks wm
+            JOIN conversations v ON v.account_id = wm.account_id AND v.conversation_id = wm.conversation_id
+            WHERE v.kind = 'group' AND wm.scene_type = 'noise' AND COALESCE(wm.scene_locked, 0) = 0
+            """
+        ).fetchall():
+            if re.search(r"(?:类目|对接|半托|全托|欧区|英区|欧洲|头程|商家|卖家)", str(gr["title"] or "")):
+                conn.execute(
+                    "UPDATE conversation_watermarks SET scene_type = 'multi_merchant_group' WHERE account_id = ? AND conversation_id = ?",
+                    (gr["account_id"], gr["conversation_id"]),
+                )
+
+    rows = conn.execute("SELECT * FROM companies").fetchall()
+    companies_repaired = 0
+    shipments_deleted = 0
+    now = _utc_now()
+
+    with atomic_transaction(conn):
+        # Pre-pass: auto-correct unlocked contacts matching deterministic platform/buyer or provider rules
+        if "contacts" in existing_tables:
+            for cr in conn.execute(
+                """
+                SELECT contact_id, role, COALESCE(role_locked, 0) AS role_locked,
+                       custom_remark, remark, nickname, account_id
+                FROM contacts
+                WHERE is_self = 0 AND identity_state = 'active' AND COALESCE(role_locked, 0) = 0
+                """
+            ).fetchall():
+                c_acc = str(cr["account_id"])
+                c_id = str(cr["contact_id"])
+                if has_explicit_merchant_remark(cr["custom_remark"], cr["remark"], cr["nickname"]):
+                    continue
+                c_disp, c_copy = _contact_display_and_copy(cr)
+                r_dec = classify_by_rules(c_disp) or classify_by_rules(c_copy)
+                if r_dec is None or r_dec.role not in ("platform", "provider"):
+                    continue
+                bound_co_row = conn.execute(
+                    "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                    (c_acc, c_id),
+                ).fetchone()
+                can_reclassify = True
+                if bound_co_row is not None:
+                    b_coid = str(bound_co_row["company_id"])
+                    b_co = conn.execute(
+                        "SELECT * FROM companies WHERE account_id = ? AND company_id = ?",
+                        (c_acc, b_coid),
+                    ).fetchone()
+                    b_mem_cnt = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                            (c_acc, b_coid),
+                        ).fetchone()[0]
+                    )
+                    b_protected = bool(
+                        b_co is None
+                        or b_mem_cnt > 1
+                        or bool(b_co["name_confirmed"])
+                        or bool(b_co["stage_locked"])
+                        or bool(str(b_co["manual_note"] or "").strip())
+                        or conn.execute(
+                            "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
+                            (c_acc, b_coid),
+                        ).fetchone() is not None
+                        or conn.execute(
+                            "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR status = 'ordered') LIMIT 1",
+                            (c_acc, b_coid),
+                        ).fetchone() is not None
+                        or conn.execute(
+                            "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
+                            (c_acc, b_coid),
+                        ).fetchone() is not None
+                        or conn.execute(
+                            "SELECT 1 FROM company_logs WHERE account_id = ? AND company_id = ? LIMIT 1",
+                            (c_acc, b_coid),
+                        ).fetchone() is not None
+                    )
+                    if b_protected:
+                        can_reclassify = False
+                    else:
+                        conn.execute("DELETE FROM company_todos WHERE account_id = ? AND company_id = ?", (c_acc, b_coid))
+                        conn.execute("DELETE FROM company_shipments WHERE account_id = ? AND company_id = ?", (c_acc, b_coid))
+                        conn.execute("DELETE FROM company_merge_suggestions WHERE account_id = ? AND company_id = ?", (c_acc, b_coid))
+                        conn.execute("DELETE FROM company_contacts WHERE account_id = ? AND company_id = ?", (c_acc, b_coid))
+                        conn.execute("DELETE FROM companies WHERE account_id = ? AND company_id = ?", (c_acc, b_coid))
+                        companies_repaired += 1
+                if can_reclassify:
+                    conn.execute(
+                        "UPDATE contacts SET role = ?, role_source = 'rule', role_reason = ?, role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
+                        (r_dec.role, r_dec.reason, c_acc, c_id),
+                    )
+                    if "company_merge_suggestions" in existing_tables:
+                        conn.execute(
+                            "DELETE FROM company_merge_suggestions WHERE account_id = ? AND candidate_contact_id = ?",
+                            (c_acc, c_id),
+                        )
+
+        rows = conn.execute("SELECT * FROM companies").fetchall()
+        for co in rows:
+            acc_id = str(co["account_id"])
+            co_id = str(co["company_id"])
+            try:
+                locks = json.loads(co["cargo_locks_json"] or "{}") if "cargo_locks_json" in co_cols else {}
+            except Exception:
+                locks = {}
+
+            cids = [
+                str(r["contact_id"])
+                for r in conn.execute(
+                    "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                    (acc_id, co_id),
+                ).fetchall()
+            ]
+            # 0) Purge zero-message auto-created ghost companies (e.g. silent group lurker '🌰' with 0 recorded messages and 0 manual assets)
+            has_any_recorded = any(contact_has_recorded_messages(conn, acc_id, cid) for cid in cids)
+            if not has_any_recorded:
+                has_protected = (
+                    bool(co["name_confirmed"])
+                    or bool(co["stage_locked"])
+                    or bool(str(co["manual_note"] or "").strip())
+                    or conn.execute(
+                        "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone() is not None
+                    or conn.execute(
+                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR status = 'ordered') LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone() is not None
+                    or conn.execute(
+                        "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR reason = '手动标记商家，待首轮破冰触达') LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone() is not None
+                    or conn.execute(
+                        "SELECT 1 FROM company_logs WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone() is not None
+                    or (
+                        bool(cids)
+                        and any(
+                            has_explicit_merchant_remark(cr["custom_remark"], cr["remark"], cr["nickname"])
+                            for cr in conn.execute(
+                                f"SELECT role, role_locked, custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id IN ({','.join('?' for _ in cids)})",
+                                [acc_id, *cids],
+                            ).fetchall()
+                        )
+                    )
+                )
+                if not has_protected:
+                    conn.execute("DELETE FROM company_todos WHERE account_id = ? AND company_id = ?", (acc_id, co_id))
+                    conn.execute("DELETE FROM company_shipments WHERE account_id = ? AND company_id = ?", (acc_id, co_id))
+                    conn.execute("DELETE FROM company_merge_suggestions WHERE account_id = ? AND company_id = ?", (acc_id, co_id))
+                    conn.execute("DELETE FROM company_contacts WHERE account_id = ? AND company_id = ?", (acc_id, co_id))
+                    conn.execute("DELETE FROM companies WHERE account_id = ? AND company_id = ?", (acc_id, co_id))
+                    for cid_ghost in cids:
+                        conn.execute(
+                            "UPDATE contacts SET role = 'unknown', role_source = '', role_reason = '' WHERE account_id = ? AND contact_id = ? AND role = 'merchant' AND COALESCE(role_locked, 0) = 0",
+                            (acc_id, cid_ghost),
+                        )
+                    companies_repaired += 1
+                    continue
+
+            # 0a) Dismiss open AI todos generated from out-of-scope Buyer / Category Merchandising chats (e.g. SKU IDs / Amazon reference links)
+            open_ai_tds = conn.execute(
+                """
+                SELECT td.todo_id, td.title, td.reason, COALESCE(m.body, '') AS ev_body
+                FROM company_todos td
+                LEFT JOIN messages m ON m.account_id = td.account_id AND m.message_id = td.evidence_msg_id
+                WHERE td.account_id = ? AND td.company_id = ? AND td.status = 'open' AND td.source = 'ai'
+                """,
+                (acc_id, co_id),
+            ).fetchall()
+            dismissed_buyer_td = False
+            for td_r in open_ai_tds:
+                if is_buyer_merchandising_todo(str(td_r["title"] or ""), str(td_r["reason"] or ""), str(td_r["ev_body"] or "")):
+                    conn.execute(
+                        "UPDATE company_todos SET status = 'dismissed', updated_at = ? WHERE todo_id = ?",
+                        (now, td_r["todo_id"]),
+                    )
+                    dismissed_buyer_td = True
+            if dismissed_buyer_td:
+                rem_open = conn.execute(
+                    "SELECT COUNT(*) FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open'",
+                    (acc_id, co_id),
+                ).fetchone()[0]
+                if rem_open == 0 and "followup_mode" in co_cols:
+                    conn.execute(
+                        "UPDATE companies SET followup_mode = 'dormant', next_review_at = NULL, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                        (now, acc_id, co_id),
+                    )
+                companies_repaired += 1
+
+            # 0b) Scrub order numbers / B/L codes / shipping notices from unlocked AI company_shipments.cargo_summary
+            ship_cs_repaired_any = False
+            ai_ships_for_clean = conn.execute(
+                "SELECT shipment_id, cargo_summary, field_locks_json FROM company_shipments WHERE account_id = ? AND company_id = ? AND source = 'ai' AND cargo_summary != ''",
+                (acc_id, co_id),
+            ).fetchall()
+            for sh_row in ai_ships_for_clean:
+                try:
+                    sh_locks = json.loads(sh_row["field_locks_json"] or "{}")
+                except Exception:
+                    sh_locks = {}
+                if sh_locks.get("cargo_summary"):
+                    continue
+                raw_cs = str(sh_row["cargo_summary"] or "")
+                if shipment_cargo_has_order_noise(raw_cs):
+                    cleaned_cs = clean_shipment_cargo_summary(raw_cs, from_raw_order_msg=True)
+                    if cleaned_cs != raw_cs:
+                        conn.execute(
+                            "UPDATE company_shipments SET cargo_summary = ?, updated_at = ? WHERE shipment_id = ?",
+                            (cleaned_cs, now, sh_row["shipment_id"]),
+                        )
+                        changed_ship_cs = True
+                    else:
+                        changed_ship_cs = False
+                else:
+                    changed_ship_cs = False
+                if changed_ship_cs:
+                    ship_cs_repaired_any = True
+
+            cids_set, aliases = load_company_contact_aliases(conn, acc_id, cids) if cids else (set(), set())
+            all_rooms, multi_groups = resolve_company_rooms(conn, acc_id, cids, company_id=co_id) if cids else ([], set())
+
+            total_msgs_in_db = 0
+            if cids:
+                cph = ",".join("?" for _ in cids)
+                total_msgs_in_db = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) FROM messages WHERE account_id = ? AND (conversation_id IN ({cph}) OR sender_id IN ({cph})) AND kind NOT IN ('system', 'revoke')",
+                        [acc_id, *cids, *cids],
+                    ).fetchone()[0]
+                )
+
+            def _probe_missing(val_str: str) -> bool:
+                probe = _KNOWN_TEMPLATE_PROBES.get((val_str or "").strip())
+                if not probe:
+                    return False
+                if not all_rooms:
+                    return True
+                rph = ",".join("?" for _ in all_rooms)
+                hit = conn.execute(
+                    f"SELECT 1 FROM messages WHERE account_id = ? AND conversation_id IN ({rph}) AND body LIKE ? LIMIT 1",
+                    [acc_id, *all_rooms, f"%{probe}%"],
+                ).fetchone()
+                return hit is None
+
+            cur_vals = {k: str(co[k] or "").strip() for k in CARGO_PROFILE_KEYS}
+            mem_txt = str(co["rolling_memory"] or "")
+            changed = False
+
+            # 1) Scrub known v41 prompt-template cargo echoes
+            template_hit = False
+            for ck in CARGO_PROFILE_KEYS:
+                if not locks.get(ck) and cur_vals[ck] and _probe_missing(cur_vals[ck]):
+                    cur_vals[ck] = ""
+                    template_hit = True
+                    changed = True
+            if template_hit and not locks.get("preferred_channels") and cur_vals["preferred_channels"] == "卡航包税":
+                if not all_rooms or conn.execute(
+                    f"SELECT 1 FROM messages WHERE account_id = ? AND conversation_id IN ({','.join('?' for _ in all_rooms)}) AND body LIKE '%卡航包税%' LIMIT 1",
+                    [acc_id, *all_rooms],
+                ).fetchone() is None:
+                    cur_vals["preferred_channels"] = ""
+
+            if _probe_missing("18箱餐厨刀具 340KG"):
+                cur_del = conn.execute(
+                    "DELETE FROM company_shipments WHERE account_id = ? AND company_id = ? AND source = 'ai' AND status = 'intent' AND cargo_summary = '18箱餐厨刀具 340KG' AND (field_locks_json IS NULL OR field_locks_json = '{}')",
+                    (acc_id, co_id),
+                ).rowcount
+                if cur_del > 0:
+                    shipments_deleted += cur_del
+                    changed = True
+
+            # 2) Scrub ungrounded cargo_category & cross-talk rolling_memory / evidenceless AI intent shipments on companies that have real messages
+            if total_msgs_in_db > 0 or all_rooms:
+                # Check unlocked AI intent shipments: remove evidenceless rows whose cargo_summary is ungrounded, or duplicate evidenceless rows
+                ai_intents = conn.execute(
+                    "SELECT * FROM company_shipments WHERE account_id = ? AND company_id = ? AND source = 'ai' AND status = 'intent' AND (field_locks_json IS NULL OR field_locks_json = '{}') ORDER BY updated_at DESC",
+                    (acc_id, co_id),
+                ).fetchall()
+                seen_date_ch: set[tuple[str, str]] = set()
+                for sh in ai_intents:
+                    try:
+                        ev_list = json.loads(sh["evidence_msg_ids"] or "[]")
+                    except Exception:
+                        ev_list = []
+                    key_dc = (str(sh["event_date"] or ""), str(sh["channel"] or ""))
+                    sh_grounded = is_cargo_category_grounded_in_company(
+                        conn,
+                        acc_id,
+                        co_id,
+                        cids_set=cids_set,
+                        aliases=aliases,
+                        all_rooms=all_rooms,
+                        multi_groups=multi_groups,
+                        val=str(sh["cargo_summary"] or ""),
+                    )
+                    if (not ev_list and (not sh_grounded or key_dc in seen_date_ch)) or (not sh_grounded and not ev_list):
+                        conn.execute("DELETE FROM company_shipments WHERE shipment_id = ?", (sh["shipment_id"],))
+                        shipments_deleted += 1
+                        changed = True
+                    else:
+                        seen_date_ch.add(key_dc)
+
+                if not locks.get("cargo_category") and cur_vals["cargo_category"]:
+                    if not is_cargo_category_grounded_in_company(
+                        conn,
+                        acc_id,
+                        co_id,
+                        cids_set=cids_set,
+                        aliases=aliases,
+                        all_rooms=all_rooms,
+                        multi_groups=multi_groups,
+                        val=cur_vals["cargo_category"],
+                    ):
+                        bad_bigrams = extract_concrete_product_bigrams(cur_vals["cargo_category"])
+                        cur_vals["cargo_category"] = ""
+                        # If rolling_memory also contains those ungrounded cross-talk bigrams, clear contaminated rolling_memory & reset watermark for clean re-summary
+                        if mem_txt and any(bg in mem_txt.lower() for bg in bad_bigrams):
+                            mem_txt = ""
+                            for ck_other in ("target_markets", "preferred_channels", "typical_volume", "latest_quote_summary"):
+                                if not locks.get(ck_other):
+                                    cur_vals[ck_other] = ""
+                        changed = True
+
+            # 3) Demote prematurely promoted stages ('需求沟通' / '报价促单' -> '新建联') when merchant gave zero concrete shipment demand
+            next_repaired_stage = str(co["stage"])
+            if (
+                not bool(co["stage_locked"])
+                and next_repaired_stage in ("需求沟通", "报价促单")
+                and (total_msgs_in_db > 0 or all_rooms)
+            ):
+                has_ord_sh = (
+                    conn.execute(
+                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND status = 'ordered' LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                )
+                if not has_ord_sh and not company_has_concrete_shipment_demand(
+                    conn,
+                    acc_id,
+                    co_id,
+                    co=dict(co),
+                    resolved_cargo=cur_vals,
+                    cids_set=cids_set,
+                    aliases=aliases,
+                    all_rooms=all_rooms,
+                    multi_groups=multi_groups,
+                ):
+                    next_repaired_stage = "新建联"
+                    changed = True
+
+            if changed:
+                grounded_corpus_parts: list[str] = []
+                if mem_txt:
+                    grounded_corpus_parts.append(mem_txt)
+                if all_rooms:
+                    rph = ",".join("?" for _ in all_rooms)
+                    recent_desc = conn.execute(
+                        f"SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.body, m.raw_json, COALESCE(ct.is_self, 0) AS is_self, COALESCE(ct.role, 'unknown') AS role FROM messages m LEFT JOIN contacts ct ON ct.account_id = m.account_id AND ct.contact_id = m.sender_id WHERE m.account_id = ? AND m.conversation_id IN ({rph}) AND m.kind NOT IN ('system', 'revoke') ORDER BY m.sent_at DESC LIMIT 40",
+                        [acc_id, *all_rooms],
+                    ).fetchall()
+                    vis_rows = filter_company_visible_rows(
+                        conn,
+                        acc_id,
+                        list(reversed(recent_desc)),
+                        cids_set=cids_set,
+                        aliases=aliases,
+                        multi_groups=multi_groups,
+                    )
+                    for vr in vis_rows:
+                        btxt = str(vr["body"] or "").strip()
+                        if btxt:
+                            grounded_corpus_parts.append(btxt)
+                if grounded_corpus_parts:
+                    re_inferred = extract_structured_cargo_from_text("\n".join(grounded_corpus_parts))
+                    for ck in CARGO_PROFILE_KEYS:
+                        if not locks.get(ck) and not cur_vals[ck] and re_inferred.get(ck):
+                            cur_vals[ck] = re_inferred[ck]
+
+                reset_an_sql = ", last_analyzed_at = NULL" if not mem_txt and total_msgs_in_db > 0 else ""
+                conn.execute(
+                    f"""
+                    UPDATE companies SET
+                        stage = ?,
+                        rolling_memory = ?,
+                        target_markets = ?,
+                        preferred_channels = ?,
+                        cargo_category = ?,
+                        typical_volume = ?,
+                        latest_quote_summary = ?,
+                        updated_at = ?{reset_an_sql}
+                    WHERE account_id = ? AND company_id = ?
+                    """,
+                    (
+                        next_repaired_stage,
+                        mem_txt,
+                        cur_vals["target_markets"],
+                        cur_vals["preferred_channels"],
+                        cur_vals["cargo_category"],
+                        cur_vals["typical_volume"],
+                        cur_vals["latest_quote_summary"],
+                        now,
+                        acc_id,
+                        co_id,
+                    ),
+                )
+                updated_co = conn.execute(
+                    "SELECT * FROM companies WHERE account_id = ? AND company_id = ?",
+                    (acc_id, co_id),
+                ).fetchone()
+                if next_repaired_stage == "新建联":
+                    conn.execute(
+                        "UPDATE company_todos SET kind = 'icebreak', updated_at = ? WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai' AND kind IN ('follow_quote', 'verify_intent', 'chase_provider')",
+                        (now, acc_id, co_id),
+                    )
+                if updated_co is not None:
+                    new_reason = _build_campaign_reason_for_company(updated_co)
+                    conn.execute(
+                        "UPDATE company_todos SET reason = ?, updated_at = ? WHERE account_id = ? AND company_id = ? AND status = 'open' AND kind = 'campaign'",
+                        (new_reason, now, acc_id, co_id),
+                    )
+                companies_repaired += 1
+            elif ship_cs_repaired_any:
+                companies_repaired += 1
+
+    return {"companies_repaired": companies_repaired, "shipments_deleted": shipments_deleted}

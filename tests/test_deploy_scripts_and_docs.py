@@ -100,10 +100,10 @@ def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_latest_sc
     data_dir = tmp_path / "app_support"
     db_path, ver = mod.initialize_local_database(data_dir)
     assert db_path == data_dir / "archive.sqlite3"
-    assert ver == SCHEMA_VERSION == 41
+    assert ver == SCHEMA_VERSION == 42
     with sqlite3.connect(db_path) as conn:
         row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
-        assert row == (41,)
+        assert row == (42,)
 
 
 def test_shell_scripts_syntax_and_documentation_completeness():
@@ -383,7 +383,8 @@ def test_initialize_local_database_seeds_bound_account_without_clobbering_existi
         account_id="wxid_colleague_01",
         display_name="新同事工作号",
     )
-    assert ver == 41
+    from wechat_agent.storage.db import SCHEMA_VERSION
+    assert ver == SCHEMA_VERSION
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT account_id, display_name FROM accounts WHERE account_id='wxid_colleague_01'"
@@ -432,3 +433,51 @@ def test_python_version_range_supports_311_to_313_with_lock_fallback():
     assert "requirements-dev.lock" in deploy_sh
     assert "--require-hashes" in deploy_sh
     assert ".[dev]" in deploy_sh
+
+
+def test_schema42_and_company_centric_docs_strict_alignment():
+    """Ensure zero stale pre-Schema-42 versions or retired pre-Schema-39 contact-level UI copy remain in docs."""
+    active_docs = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "docs/README.md",
+        REPO_ROOT / "docs/FEATURES.md",
+        REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/MAC_SETUP.md",
+        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
+        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
+        REPO_ROOT / "docs/STATUS.md",
+    ]
+    retired_phrases = (
+        '"schema_version": 40',
+        '"schema_version":40',
+        "基于 Schema 41",
+        "（Schema 41）",
+        "五组可折叠跟进日程",
+        "补录单号 + ⋯ 更多操作",
+        "待回复 / 紧急",
+        "报价与核单",
+        "弹出独立居中模态日历弹窗",
+    )
+    for doc in active_docs:
+        text = doc.read_text(encoding="utf-8")
+        for phrase in retired_phrases:
+            assert phrase not in text, f"Retired/stale phrase {phrase!r} still present in {doc}"
+
+    for must_have_schema42 in (
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "docs/README.md",
+        REPO_ROOT / "docs/FEATURES.md",
+        REPO_ROOT / "docs/MAC_SETUP.md",
+        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
+        REPO_ROOT / "docs/STATUS.md",
+    ):
+        assert f"Schema {SCHEMA_VERSION}" in must_have_schema42.read_text(encoding="utf-8"), (
+            f"Missing Schema {SCHEMA_VERSION} in {must_have_schema42}"
+        )
+
+    for todo_tab in ("待响应", "破冰与触达", "报价攻坚", "核单与老客", "全部"):
+        assert todo_tab in (REPO_ROOT / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
+        assert todo_tab in (REPO_ROOT / "docs/INTERACTION_DESIGN.md").read_text(encoding="utf-8")
+        assert todo_tab in (REPO_ROOT / "README.md").read_text(encoding="utf-8")

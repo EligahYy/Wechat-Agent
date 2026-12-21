@@ -33,7 +33,10 @@ import {
   WorkspaceOverviewPage,
   type TodoOverviewViewState,
 } from "../features/v2/WorkspaceOverviewPage";
-import { V2IdentityDirectoryPage } from "../features/v2/V2IdentityDirectoryPage";
+import {
+  V2IdentityDirectoryPage,
+  type IdentityDirectoryViewState,
+} from "../features/v2/V2IdentityDirectoryPage";
 import { evaluateAutoPipelineTransition } from "../features/v2/workspaceState";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { useOperations } from "./useOperations";
@@ -74,6 +77,13 @@ export function App() {
     anchorCompanyId: null,
     steppedInDetail: false,
     cachedCompanies: null,
+  });
+  const [directoryViewState, setDirectoryViewState] = useState<IdentityDirectoryViewState>({
+    roleFilter: "all",
+    includeSilent: false,
+    query: "",
+    activeId: null,
+    cachedDirectory: null,
   });
   const lastAccountIdRef = useRef<string | null>(null);
   const [chatDrawer, setChatDrawer] = useState<{ open: boolean; companyId: string | null; companyName: string; jumpTarget: MessageJumpTarget | null }>({ open: false, companyId: null, companyName: "", jumpTarget: null });
@@ -130,6 +140,13 @@ export function App() {
         anchorCompanyId: null,
         steppedInDetail: false,
         cachedCompanies: null,
+      });
+      setDirectoryViewState({
+        roleFilter: "all",
+        includeSilent: false,
+        query: "",
+        activeId: null,
+        cachedDirectory: null,
       });
     }
     lastAccountIdRef.current = accountId;
@@ -204,7 +221,7 @@ export function App() {
 
     const pollAutoStatus = async () => {
       if (cancelled) return;
-      if (typeof document !== "undefined" && document.hidden) {
+      if (typeof document !== "undefined" && document.hidden && !autoRunning) {
         scheduleNext(120000);
         return;
       }
@@ -705,6 +722,33 @@ export function App() {
                             window.scrollTo(0, 0);
                           } catch {}
                         }}
+                        onCompanyMergedInto={(absorbedId, targetId) => {
+                          setCompanyQueueIds((prev) => {
+                            const filtered = prev.filter((id) => id !== absorbedId);
+                            return filtered.includes(targetId) ? filtered : [targetId, ...filtered];
+                          });
+                          setRevision((v) => v + 1);
+                          setActiveCompanyId(targetId);
+                          if (returnToPage === "todos") {
+                            setTodoViewState((prev) => ({
+                              ...prev,
+                              anchorCompanyId: targetId,
+                              steppedInDetail: true,
+                            }));
+                          } else {
+                            setArchiveViewState((prev) => ({
+                              ...prev,
+                              anchorCompanyId: targetId,
+                              steppedInDetail: true,
+                            }));
+                          }
+                          setChatDrawer((prev) =>
+                            prev.open ? { ...prev, companyId: targetId, jumpTarget: null } : prev,
+                          );
+                          try {
+                            window.scrollTo(0, 0);
+                          } catch {}
+                        }}
                         onCompanyLoaded={(loadedName) => {
                           setChatDrawer((prev) =>
                             prev.open && prev.companyId === activeCompanyId && prev.companyName !== loadedName
@@ -760,6 +804,10 @@ export function App() {
                     <V2IdentityDirectoryPage
                       settings={settings}
                       revision={revision}
+                      viewState={directoryViewState}
+                      onViewStateChange={(patch) =>
+                        setDirectoryViewState((prev) => ({ ...prev, ...patch }))
+                      }
                       onRoleChanged={() => {
                         setRevision((v) => v + 1);
                       }}

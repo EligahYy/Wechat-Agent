@@ -207,7 +207,7 @@ describe("App 半托头程CRM branding, Temu mark, and 4-tab main navigation", (
     expect(localStorage.getItem("eu-desk-sidebar-collapsed")).toBe("0");
   });
 
-  it("preserves active tab (e.g. 报价与核单), search query, and scroll position when returning from CompanyBentoRoom to 跟进待办 or 公司档案", async () => {
+  it("preserves active tab (e.g. 报价攻坚), search query, and scroll position when returning from CompanyBentoRoom to 跟进待办 or 公司档案", async () => {
     const user = userEvent.setup();
     const scrollCalls: Array<[number, number]> = [];
     vi.spyOn(window, "scrollTo").mockImplementation(((x: number | ScrollToOptions, y?: number) => {
@@ -398,9 +398,9 @@ describe("App 半托头程CRM branding, Temu mark, and 4-tab main navigation", (
 
     const { container } = render(<App />);
 
-    // 1. Default tab starts on 待回复 / 紧急 (1 item), then user switches to 报价与核单 (2 items)
+    // 1. Default tab starts on 待响应 (1 item), then user switches to 报价攻坚 (2 items)
     expect(await screen.findByText("回复Zelz英国伯明翰仓疑问")).toBeTruthy();
-    const dealTab = screen.getByRole("tab", { name: /报价与核单/ });
+    const dealTab = screen.getByRole("tab", { name: /报价攻坚/ });
     await user.click(dealTab);
     expect(dealTab.getAttribute("aria-selected")).toBe("true");
     expect(screen.getByText("跟进商家补充德国发货信息")).toBeTruthy();
@@ -415,26 +415,26 @@ describe("App 半托头程CRM branding, Temu mark, and 4-tab main navigation", (
     expect(await screen.findByRole("heading", { name: "商家-lin" })).toBeTruthy();
     expect(scrollCalls).toContainEqual([0, 0]);
 
-    // 2. Click 返回跟进待办 -> MUST stay on 报价与核单 (NOT reset to 待回复 / 紧急!), keep query "商家", restore scroll 380, and mark anchor card
+    // 2. Click 返回跟进待办 -> MUST stay on 报价攻坚 (NOT reset to 待响应!), keep query "商家", restore scroll 380, and mark anchor card
     Object.defineProperty(window, "scrollY", { value: 0, configurable: true, writable: true });
     scrollCalls.length = 0;
     await user.click(screen.getByRole("button", { name: /返回跟进待办/ }));
 
-    const restoredDealTab = await screen.findByRole("tab", { name: /报价与核单/ });
+    const restoredDealTab = await screen.findByRole("tab", { name: /报价攻坚/ });
     expect(restoredDealTab.getAttribute("aria-selected")).toBe("true");
-    expect(screen.getByRole("tab", { name: /待回复 \/ 紧急/ }).getAttribute("aria-selected")).toBe("false");
+    expect(screen.getByRole("tab", { name: /待响应/ }).getAttribute("aria-selected")).toBe("false");
     expect((screen.getByLabelText("搜索跟进待办") as HTMLInputElement).value).toBe("商家");
     expect(screen.getByText("跟进商家补充德国发货信息")).toBeTruthy();
     expect(container.querySelector('[data-company-id="cmp_lin"].is-return-anchor')).not.toBeNull();
     expect(scrollCalls).toContainEqual([0, 380]);
 
-    // 2b. Re-enter 商家-lin, step via 下一家 to 商家-子乔, then 返回跟进待办 -> stays on 报价与核单 & updates anchor to cmp_zq
+    // 2b. Re-enter 商家-lin, step via 下一家 to 商家-子乔, then 返回跟进待办 -> stays on 报价攻坚 & updates anchor to cmp_zq
     await user.click(screen.getByRole("button", { name: /商家-lin/ }));
     expect(await screen.findByRole("heading", { name: "商家-lin" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "下一家" }));
     expect(await screen.findByRole("heading", { name: "商家-子乔" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /返回跟进待办/ }));
-    expect((await screen.findByRole("tab", { name: /报价与核单/ })).getAttribute("aria-selected")).toBe("true");
+    expect((await screen.findByRole("tab", { name: /报价攻坚/ })).getAttribute("aria-selected")).toBe("true");
     expect(container.querySelector('[data-company-id="cmp_zq"].is-return-anchor')).not.toBeNull();
 
     // 3. Same guarantee on 公司档案: filter stage 报价促单 + search "lin" + scroll 240 -> enter detail -> 返回公司档案 preserves all three

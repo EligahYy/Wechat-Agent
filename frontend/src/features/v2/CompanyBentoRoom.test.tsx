@@ -811,4 +811,372 @@ describe("Scheme-A De-Cluttered Single-Company Detail (Compact Header + Section 
       expect(screen.queryByRole("dialog", { name: "编辑常用备货画像" })).toBeNull();
     });
   });
+
+  it("renders structured deal blocker pill in CompanyBentoRoom header and edits blocker_type + blocker_note without native <select>", async () => {
+    const user = userEvent.setup();
+    let state = makeDetailPayload();
+    state = {
+      ...state,
+      company: {
+        ...state.company,
+        blocker_type: "price",
+        blocker_label: "价格不满意",
+        blocker_note: "嫌德国卡航16.5/kg偏高",
+        blocker_locked: false,
+        followup_mode: "active",
+      },
+    };
+    let patchedBody: Record<string, unknown> | null = null;
+
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/v2/companies/cmp_yk01?")) return state;
+      if (url === "/api/v2/companies/cmp_yk01" && init?.method === "PATCH") {
+        patchedBody = JSON.parse(String(init.body));
+        return { ...state.company, ...patchedBody };
+      }
+      return {};
+    });
+
+    const { container } = render(
+      <CompanyBentoRoom
+        settings={baseSettings}
+        companyId="cmp_yk01"
+        queueIds={["cmp_yk01"]}
+        revision={1}
+        onBack={() => {}}
+        onNavigateCompany={() => {}}
+        onCompanyDeleted={() => {}}
+        onOpenChat={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "王总（刀具）" });
+    expect(screen.getByText(/嫌德国卡航16.5\/kg偏高/)).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: /备货画像/ }));
+    const modal = screen.getByRole("dialog", { name: "编辑常用备货画像" });
+    expect(container.querySelectorAll("select")).toHaveLength(0);
+
+    await user.click(within(modal).getByRole("button", { name: "等货好/等箱单" }));
+    const noteInput = within(modal).getByPlaceholderText(/写明具体未下单症结/);
+    await user.clear(noteInput);
+    await user.type(noteInput, "周五工厂出齐35箱锅具后建单");
+    await user.click(within(modal).getByRole("button", { name: "保存画像" }));
+
+    await waitFor(() => {
+      expect(patchedBody).toEqual({
+        account_id: "acc1",
+        blocker_type: "waiting_cargo",
+        blocker_note: "周五工厂出齐35箱锅具后建单",
+      });
+    });
+  });
+
+  it("shows shared-group & group-alias hints in 关联微信 modal for emoji/renamed contacts and edits contact CRM remark inline", async () => {
+    const user = userEvent.setup();
+    const state = makeDetailPayload();
+    state.contacts = [
+      {
+        contact_id: "wxid_emoji_1",
+        display_name: "🍀✨",
+        copy_name: "🍀✨",
+        is_primary: true,
+        created_at: "2026-12-18T00:00:00Z",
+      },
+    ];
+    let remarkPatchBody: Record<string, unknown> | null = null;
+
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/v2/companies/cmp_yk01?")) return state;
+      if (url.startsWith("/api/v2/companies/cmp_yk01/contact-candidates?")) {
+        return {
+          items: [
+            {
+              contact_id: "wxid_emoji_2",
+              display_name: "🌰",
+              copy_name: "🌰",
+              role: "merchant",
+              current_company_name: "",
+              shared_group_title: "英区-正好电气-头程物流对接群",
+              alias_hint: "正好-何冬源 / 曾用名: 老何",
+            },
+          ],
+        };
+      }
+      if (url === "/api/v2/contacts/wxid_emoji_1/remark" && init?.method === "PATCH") {
+        remarkPatchBody = JSON.parse(String(init.body));
+        state.contacts[0].display_name = String(remarkPatchBody?.custom_remark || "🍀✨");
+        return {
+          contact_id: "wxid_emoji_1",
+          display_name: state.contacts[0].display_name,
+          custom_remark: state.contacts[0].display_name,
+          copy_name: "🍀✨",
+          contact_note: "",
+        };
+      }
+      return {};
+    });
+
+    render(
+      <CompanyBentoRoom
+        settings={baseSettings}
+        companyId="cmp_yk01"
+        queueIds={["cmp_yk01"]}
+        revision={1}
+        onBack={() => {}}
+        onNavigateCompany={() => {}}
+        onCompanyDeleted={() => {}}
+        onOpenChat={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "王总（刀具）" });
+    await user.click(screen.getByRole("tab", { name: /店铺与沟通人/ }));
+
+    // 1) Open 关联微信 modal -> shows 同群 & 群名片/曾用名 hints for emoji contact '🌰'
+    await user.click(await screen.findByRole("button", { name: /关联微信/ }));
+    const bindDialog = await screen.findByRole("dialog", { name: "关联微信沟通人" });
+    expect(within(bindDialog).getByText(/英区-正好电气-头程物流对接群/)).toBeTruthy();
+    expect(within(bindDialog).getByText(/正好-何冬源/)).toBeTruthy();
+    await user.click(within(bindDialog).getByRole("button", { name: "关闭关联微信弹窗" }));
+
+    // 2) Edit bound emoji contact '🍀✨' CRM remark right inside 微信沟通人 table
+    await user.click(screen.getByRole("button", { name: "编辑沟通人备注 🍀✨" }));
+    const remarkDialog = await screen.findByRole("dialog", { name: "修改沟通人备注名" });
+    const remarkInput = within(remarkDialog).getByLabelText("沟通人备注名");
+    await user.clear(remarkInput);
+    await user.type(remarkInput, "正好-杨总");
+    await user.click(within(remarkDialog).getByRole("button", { name: "保存备注" }));
+
+    await waitFor(() => {
+      expect(remarkPatchBody).toEqual({ account_id: "acc1", custom_remark: "正好-杨总" });
+    });
+  });
+});
+
+describe("AI Summary Highlights Extraction & Structured Rendering", () => {
+  beforeEach(() => {
+    requestMock.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("renders both tagged multi-line AI highlights and legacy merged walls-of-text into concise scannable key-point rows", async () => {
+    const legacyWall =
+      "货盘：手持风扇，带电有全套资质，6000毫安，300kg以上 航线报价：波兰仓：海运鹏易10+2元/KG、卡航易兴通15.2元/KG " +
+      "商家12月7日更新波兰仓300kg手持风扇需求并催报价，我方已给出三渠道报价。下一步平台侧重点跟进商家比价结果，推动其下EU-FH平台单。 " +
+      "货盘：带电产品，多SKU，德国、波兰备货 航线报价：德国卡航渠道 当前处于备货中，平台侧无需介入。";
+
+    const state = makeDetailPayload();
+    state.company.rolling_memory = legacyWall;
+    state.company.cargo_profile = {
+      target_markets: "波兰仓",
+      preferred_channels: "海运 / 卡航",
+      cargo_category: "手持风扇，带电有全套资质",
+      typical_volume: "300kg",
+      latest_quote_summary: "海运鹏易10+2元/KG",
+    };
+
+    requestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/v2/companies/cmp_yk01?")) return state;
+      return {};
+    });
+
+    const { unmount } = render(
+      <CompanyBentoRoom
+        settings={baseSettings}
+        companyId="cmp_yk01"
+        queueIds={["cmp_yk01"]}
+        revision={1}
+        onBack={() => {}}
+        onNavigateCompany={() => {}}
+        onCompanyDeleted={() => {}}
+        onOpenChat={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "王总（刀具）" });
+    const legacyItems = document.querySelectorAll(".crm-memory-item");
+    expect(legacyItems.length).toBeGreaterThanOrEqual(2);
+    expect(legacyItems.length).toBeLessThanOrEqual(3);
+    expect(document.querySelector(".crm-digest-memory")?.textContent).not.toContain("平台侧无需介入");
+    unmount();
+
+    // Now test new tagged multi-line highlight output
+    const stateTagged = makeDetailPayload();
+    stateTagged.company.rolling_memory =
+      "【最新动态】12-21 询波兰仓 300kg 带电手持风扇三渠道报价\n" +
+      "【报价基准】历史波兰海运 10+2/kg、卡航易兴通 15.2/kg\n" +
+      "【跟进重点】盯服务商核价回复并促下 EU-FH 平台单";
+    requestMock.mockImplementation(async (url: string) => {
+      if (url.startsWith("/api/v2/companies/cmp_yk01?")) return stateTagged;
+      return {};
+    });
+
+    render(
+      <CompanyBentoRoom
+        settings={baseSettings}
+        companyId="cmp_yk01"
+        queueIds={["cmp_yk01"]}
+        revision={2}
+        onBack={() => {}}
+        onNavigateCompany={() => {}}
+        onCompanyDeleted={() => {}}
+        onOpenChat={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "王总（刀具）" });
+    const tags = Array.from(document.querySelectorAll(".crm-memory-tag")).map((el) => el.textContent);
+    expect(tags).toEqual(["最新动态", "报价基准", "跟进重点"]);
+  });
+});
+
+describe("Merge into existing company direction & persistent multi-bind contact modal", () => {
+  beforeEach(() => {
+    requestMock.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("merges current 1-person company INTO selected existing company by default (navigating to target) and keeps 关联微信 modal open across consecutive bindings", async () => {
+    const user = userEvent.setup();
+    const onNavigateCompany = vi.fn();
+    const soloState = makeDetailPayload();
+    soloState.company = {
+      ...soloState.company,
+      company_id: "cmp_solo",
+      company_name: "绘空事_",
+      name_confirmed: false,
+      contact_count: 1,
+    };
+
+    const mergeCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    let candidateItems = [
+      {
+        contact_id: "wxid_s",
+        display_name: "S",
+        copy_name: "S",
+        role: "merchant",
+        current_company_name: "S",
+        shared_group_title: "深圳市盛途寰宇&赛凌灯具",
+        alias_hint: "",
+        is_same_group_recommend: true,
+      },
+      {
+        contact_id: "wxid_a_pig",
+        display_name: "a🐷",
+        copy_name: "a🐷",
+        role: "merchant",
+        current_company_name: "a🐷",
+        shared_group_title: "深圳市盛途寰宇&赛凌灯具",
+        alias_hint: "",
+        is_same_group_recommend: true,
+      },
+    ];
+    const boundIds: string[] = [];
+
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/v2/companies/cmp_solo?")) return soloState;
+      if (url.startsWith("/api/v2/companies?")) {
+        return {
+          funnel_counts: { 新建联: 1, 需求沟通: 0, 报价促单: 1, 已下单: 0, 暂缓: 0 },
+          total: 2,
+          items: [
+            soloState.company,
+            {
+              ...soloState.company,
+              company_id: "cmp_shengtu",
+              company_name: "深圳盛途寰宇-灯具",
+              name_confirmed: true,
+              contact_count: 3,
+              primary_contact_name: "盛途陈总",
+            },
+          ],
+        };
+      }
+      if (url.endsWith("/merge") && init?.method === "POST") {
+        mergeCalls.push({ url, body: JSON.parse(String(init.body)) });
+        return soloState;
+      }
+      if (url.startsWith("/api/v2/companies/cmp_solo/contact-candidates?")) {
+        return { items: candidateItems };
+      }
+      if (url === "/api/v2/companies/cmp_solo/contacts" && init?.method === "POST") {
+        const b = JSON.parse(String(init.body));
+        boundIds.push(String(b.contact_id));
+        candidateItems = candidateItems.filter((c) => c.contact_id !== b.contact_id);
+        return soloState;
+      }
+      return {};
+    });
+
+    render(
+      <CompanyBentoRoom
+        settings={baseSettings}
+        companyId="cmp_solo"
+        queueIds={["cmp_solo", "cmp_shengtu"]}
+        revision={1}
+        onBack={() => {}}
+        onNavigateCompany={onNavigateCompany}
+        onCompanyDeleted={() => {}}
+        onOpenChat={() => {}}
+        notify={() => {}}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "绘空事_" });
+
+    // 1) Multi-bind inside 关联微信 modal WITHOUT auto-closing after first click
+    await user.click(screen.getByRole("tab", { name: /店铺与沟通人/ }));
+    await user.click(await screen.findByRole("button", { name: /关联微信/ }));
+    const bindDialog = await screen.findByRole("dialog", { name: "关联微信沟通人" });
+    const bindBtns1 = within(bindDialog).getAllByRole("button", { name: "关联" });
+    expect(bindBtns1.length).toBe(2);
+
+    await user.click(bindBtns1[0]);
+    await waitFor(() => {
+      expect(boundIds).toEqual(["wxid_s"]);
+    });
+    // Modal MUST remain open so user can immediately click 关联 on the second colleague ('a🐷')!
+    expect(screen.getByRole("dialog", { name: "关联微信沟通人" })).toBeTruthy();
+    const bindBtns2 = within(bindDialog).getAllByRole("button", { name: "关联" });
+    expect(bindBtns2.length).toBe(1);
+    await user.click(bindBtns2[0]);
+    await waitFor(() => {
+      expect(boundIds).toEqual(["wxid_s", "wxid_a_pig"]);
+    });
+    await user.click(within(bindDialog).getByRole("button", { name: "完成" }));
+    expect(screen.queryByRole("dialog", { name: "关联微信沟通人" })).toBeNull();
+
+    // 2) Topbar 合并公司 defaults to merging current '绘空事_' INTO target '深圳盛途寰宇-灯具'
+    await user.click(screen.getByRole("button", { name: /合并公司/ }));
+    const mergeDialog = await screen.findByRole("dialog");
+    expect(within(mergeDialog).getByText(/将「绘空事_」并入已有公司/)).toBeTruthy();
+
+    const combo = within(mergeDialog).getByRole("combobox");
+    await user.click(combo);
+    await user.click(await screen.findByRole("option", { name: /深圳盛途寰宇-灯具/ }));
+    await user.click(within(mergeDialog).getByRole("button", { name: /确认并入/ }));
+
+    await waitFor(() => {
+      expect(mergeCalls).toEqual([
+        {
+          url: "/api/v2/companies/cmp_shengtu/merge",
+          body: { account_id: "acc1", source_company_id: "cmp_solo" },
+        },
+      ]);
+      expect(onNavigateCompany).toHaveBeenCalledWith("cmp_shengtu");
+    });
+  });
 });

@@ -264,7 +264,7 @@ def set_roles(conn, keys: list[ContactKey], role: str, expected_versions: dict[s
                     (key.account_id, key.contact_id)).rowcount
             elif has_companies_table:
                 from ..v2.companies_service import ensure_seed_company_for_contact
-                ensure_seed_company_for_contact(conn, key.account_id, key.contact_id)
+                ensure_seed_company_for_contact(conn, key.account_id, key.contact_id, require_messages=False)
             result.updated.append(RoleChange(key=key, role=role, role_version=expected + int(changed), changed=changed,
                                              cancelled_analysis_items=cancelled_items, cancelled_operations=cancelled_operations))
         conn.commit()

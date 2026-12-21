@@ -35,11 +35,18 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from ..v2.companies_service import repair_ungrounded_company_cargo_and_shipments
+
         with closing(open_db(database_path)) as conn:
             migrate(conn)
+            repair_ungrounded_company_cargo_and_shipments(conn)
         if app.state.services.auto_run:
-            app.state.worker = WorkerRuntime(database_path, app.state.services,
-                lambda conn: selected_account(conn, app.state.settings, app.state.services))
+            app.state.worker = WorkerRuntime(
+                database_path,
+                app.state.services,
+                lambda conn: selected_account(conn, app.state.settings, app.state.services),
+                on_sync_completed=lambda acc_id: app.state.auto_pipeline.trigger_tick(acc_id, force=True, manual=False),
+            )
             app.state.worker.start()
             app.state.auto_pipeline.start()
         try:

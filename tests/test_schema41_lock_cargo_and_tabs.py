@@ -152,7 +152,7 @@ def test_schema41_migration_backfills_structured_5_field_cargo_profile_and_strip
     from wechat_agent.storage.db import SCHEMA_VERSION, _MIGRATIONS, _run_sql_migration
     from wechat_agent.v2.companies_service import list_companies
 
-    assert SCHEMA_VERSION == 41
+    assert SCHEMA_VERSION >= 41
     db_path = tmp_path / "mig_40_to_41.sqlite3"
     conn = open_db(db_path)
     conn.create_function("wechat_person_id_valid", 1, lambda v: int(is_person_identifier(v)), deterministic=True)
@@ -189,7 +189,7 @@ def test_schema41_migration_backfills_structured_5_field_cargo_profile_and_strip
     conn.commit()
 
     migrate(conn)
-    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == 41
+    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
 
     items_by_id = {it["company_id"]: it for it in list_companies(conn, "acc1")["items"]}
     cp_real = items_by_id["cmp_real"]["cargo_profile"]
@@ -310,24 +310,28 @@ def test_todos_feed_keeps_overdue_icebreak_out_of_immediate_and_supports_batch_d
         assert r_dismiss.status_code == 200
         assert r_dismiss.json()["updated_count"] == 1
 
-        # Batch snooze quote & verify todos
+        # Batch snooze quote & verify todos to a future date (Schema 42 hides future scheduled by default)
         r_snooze = client.post(
             "/api/v2/company-todos/batch",
             json={
                 "account_id": "acc1",
                 "todo_ids": [td_quote["todo_id"], td_verify["todo_id"]],
                 "action": "snooze",
-                "due_date": "2026-12-25",
+                "due_date": "2099-12-25",
             },
         )
         assert r_snooze.status_code == 200
         assert r_snooze.json()["updated_count"] == 2
 
+        # v42.3 shows future-scheduled todos inline by default (sorted below today/overdue); explicit include_scheduled=false still filters
         feed_after = client.get("/api/v2/todos/feed", params={"account_id": "acc1"}).json()
+        assert feed_after["scheduled_count"] == 2
+        feed_hidden = client.get("/api/v2/todos/feed", params={"account_id": "acc1", "include_scheduled": "false"}).json()
+        assert td_quote["todo_id"] not in {it["todo_id"] for it in feed_hidden["items"]}
         rem_by_id = {it["todo_id"]: it for it in feed_after["items"]}
         assert td_ice["todo_id"] not in rem_by_id
-        assert rem_by_id[td_quote["todo_id"]]["due_date"] == "2026-12-25"
-        assert rem_by_id[td_verify["todo_id"]]["due_date"] == "2026-12-25"
+        assert rem_by_id[td_quote["todo_id"]]["due_date"] == "2099-12-25"
+        assert rem_by_id[td_verify["todo_id"]]["due_date"] == "2099-12-25"
 
 
 def test_cargo_profile_only_locks_changed_fields_and_clearing_locked_field_does_not_resurrect_inferred_value(tmp_path):
@@ -446,6 +450,7 @@ def test_seed_offline_commits_per_company_with_atomic_tx_and_deal_todos_sort_ove
     td_future_quote = create_company_todo(conn, "acc1", "cmp_1", title="下月报价回访", kind="follow_quote", due_date="2099-01-15", source="ai")
     td_overdue_verify = create_company_todo(conn, "acc1", "cmp_2", title="逾期核实平台单", kind="verify_intent", due_date="2020-01-03", source="ai")
     feed = list_todos_feed(conn, "acc1")
+    assert feed["scheduled_count"] >= 1
     deal_ids = [it["todo_id"] for it in feed["items"] if it["bucket"] in ("quoting", "verify")]
     assert deal_ids.index(td_overdue_verify["todo_id"]) < deal_ids.index(td_future_quote["todo_id"])
     conn.close()

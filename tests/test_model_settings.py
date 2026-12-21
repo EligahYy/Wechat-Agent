@@ -121,3 +121,27 @@ def test_expired_check_is_retryable_in_readonly_status(model_client):
         db.execute("INSERT INTO model_connection_checks(account_id,check_id,config_version,state,started_at,expires_at) VALUES('acct-1','orphan',1,'running',0,1)")
     status=model_client.get('/api/model?account_id=acct-1').json()
     assert status['connection']['state']=='interrupted'
+
+def test_reveal_saved_api_key_requires_auth_keeps_get_put_secret_free_and_trims_pasted_whitespace(model_client):
+    # Unconfigured reveal returns 404
+    assert model_client.post('/api/model/reveal', json={'account_id': 'acct-1'}).status_code == 404
+
+    # Pasting an API key with surrounding whitespace/newlines succeeds and stores trimmed secret
+    padded = {**config(), 'api_key': '  sk-live-deepseek-copy-12345 \r\n'}
+    save_res = model_client.put('/api/model', json=padded)
+    assert save_res.status_code == 200
+    assert 'sk-live-deepseek-copy-12345' not in save_res.text
+
+    # GET /api/model remains completely secret-free
+    get_res = model_client.get('/api/model?account_id=acct-1')
+    assert get_res.status_code == 200
+    assert 'sk-live-deepseek-copy-12345' not in get_res.text
+    assert 'api_key' not in get_res.text
+
+    # Foreign account is rejected with 403
+    assert model_client.post('/api/model/reveal', json={'account_id': 'foreign'}).status_code == 403
+
+    # Authorized local reveal returns exact trimmed secret for copy/view
+    rev_res = model_client.post('/api/model/reveal', json={'account_id': 'acct-1'})
+    assert rev_res.status_code == 200
+    assert rev_res.json() == {'api_key': 'sk-live-deepseek-copy-12345'}

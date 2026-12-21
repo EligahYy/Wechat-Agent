@@ -18,6 +18,7 @@ type Props = Omit<
   error?: string;
   leading?: ReactNode;
   trailing?: ReactNode;
+  fieldClassName?: string;
   onChange?: (
     event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
   ) => void;
@@ -32,6 +33,7 @@ export function FormField({
   error,
   leading,
   trailing,
+  fieldClassName = "",
   id,
   className = "",
   type = "text",
@@ -55,7 +57,7 @@ export function FormField({
     className: `form-control ${className}`,
   };
   return (
-    <div className={`field ${error ? "field-error" : ""}`}>
+    <div className={`field ${fieldClassName} ${error ? "field-error" : ""}`.trim()}>
       <label htmlFor={fieldId}>{label}</label>
       <div className="field-shell">
         {leading && <span className="field-leading">{leading}</span>}

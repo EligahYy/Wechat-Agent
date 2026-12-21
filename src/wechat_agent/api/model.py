@@ -21,6 +21,10 @@ class CheckRequest(BaseModel):
     account_id:str=Field(min_length=1,max_length=512)
     expected_version:StrictInt=Field(ge=0)
 
+class RevealRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    account_id:str=Field(min_length=1,max_length=512)
+
 def store(request):return request.app.state.services.credential_store or CredentialStore()
 def authorize(conn,request,account):authorize_account(conn,request.app.state.settings,request.app.state.services,account)
 
@@ -40,6 +44,25 @@ def put_model(request:Request,body:ModelSettingsUpdate):
             return save_settings(conn,body,store(request))
     except ModelCallError as error:raise OperationError(error.code,503) from None
     except sqlite3.Error:raise OperationError('model_settings_write_failed',503) from None
+
+@router.post('/api/model/reveal')
+def reveal_model_key(request:Request,body:RevealRequest):
+    try:
+        with closing(open_existing_db(request.app.state.database_path,readonly=True)) as conn,conn:
+            conn.execute('BEGIN')
+            authorize(conn,request,body.account_id)
+            saved,_=read_saved(conn,body.account_id)
+        if saved is None or not saved.get('credential_ref'):
+            raise OperationError('model_config_missing',404)
+        try:
+            key=store(request).get(saved['credential_ref'])
+        except KeyError:
+            raise OperationError('model_config_missing',404) from None
+        if not key:
+            raise OperationError('model_config_missing',404)
+        return {'api_key':key}
+    except ModelCallError as error:raise OperationError(error.code,503) from None
+    except sqlite3.Error:raise OperationError('database_unavailable',503) from None
 
 @router.post('/api/model/check')
 def check_model(request:Request,body:CheckRequest):

@@ -54,6 +54,72 @@ PURE_NUMERIC_NOISE_RE = re.compile(r"^(?:\d{1,2}|111+|666+|888+|999+)$")
 
 SUBSTANTIVE_MEDIA_KINDS = ("image", "file", "voice", "video", "link", "app")
 
+HEAD_HAUL_LOGISTICS_RE = re.compile(
+    r"(?:头程|海运|班列|铁路|铁派|卡航|卡派|空派|空运|海卡|海派|整柜|拼柜|拼箱"
+    r"|清关|报关|包税|自税|递延|提货|交仓|入仓|截单|装柜|开船|船期|航班|箱单|提单"
+    r"|运费|运价|物流门户|EU-FH"
+    r"|\d+(?:\.\d+)?\s*(?:箱|托|托盘|方|立方|cbm|kg|公斤|吨|柜)\b"
+    r"|\d+(?:\.\d+)?\s*(?:/|\+|元/)\s*(?:kg|cbm|方|公斤))",
+    re.IGNORECASE,
+)
+
+BUYER_MERCHANDISING_RE = re.compile(
+    r"(?:(?:货品\s*)?(?:sku|spu|skc)\s*id\b"
+    r"|参考链接|竞品链接|同款链接|外站链接|比价链接"
+    r"|https?://(?:www\.)?(?:amazon\.(?:de|fr|co\.uk|it|es|nl|pl|se|be|com|ca|co\.jp)|ebay\.[a-z.]+|otto\.de|kaufland\.de|cdiscount\.com|allegro\.pl)/"
+    r"|买手(?:核价|审版|选品|招商)|申报价|供货价|前台售价|核价通过|核价驳回"
+    r"|开站点|上链接|上架审核|活动提报|秒杀提报|欧代|英代"
+    r"|(?:站点名称.*(?:德国站|法国站|英国站|意大利站|西班牙站)))",
+    re.IGNORECASE,
+)
+
+BUYER_TODO_HALLUCINATION_RE = re.compile(
+    r"(?:参考链接|竞品链接|同款链接|(?:sku|spu|skc)\s*id|买手(?:核价|选品|审版)|类目多站点|上链接|上架审核|开站点|活动提报|申报价|供货价)",
+    re.IGNORECASE,
+)
+
+EXPLICIT_MERCHANT_REMARK_RE = re.compile(
+    r"^(?:商家|卖家|客户)\s*[-_：:|｜\s]\s*\S+",
+    re.IGNORECASE,
+)
+
+
+def has_explicit_merchant_remark(*names: str | None) -> bool:
+    """Return True when an operator remark/nickname explicitly tags a contact with `商家-...` / `卖家-...`."""
+    for nm in names:
+        s = (nm or "").strip()
+        if s and EXPLICIT_MERCHANT_REMARK_RE.search(s):
+            return True
+    return False
+
+
+def is_buyer_merchandising_only_message(body: str | None) -> bool:
+    """Return True when a message is pure Temu Buyer / Category Merchandising operations
+    (e.g. SKU IDs, Amazon reference links, retail price audits, station listing) with ZERO head-haul logistics content.
+    """
+    raw = (body or "").strip()
+    if not raw:
+        return False
+    if HEAD_HAUL_LOGISTICS_RE.search(raw):
+        return False
+    return bool(BUYER_MERCHANDISING_RE.search(raw))
+
+
+def is_buyer_merchandising_todo(
+    title: str | None,
+    reason: str | None = "",
+    evidence_body: str | None = "",
+) -> bool:
+    """Return True if an AI-proposed todo is tracking buyer/category merchandising work (or force-fitting
+    a pure buyer SKU/reference-link message into a fake head-haul quote todo).
+    """
+    blob = f"{title or ''} {reason or ''}".strip()
+    if blob and BUYER_TODO_HALLUCINATION_RE.search(blob):
+        return True
+    if evidence_body and is_buyer_merchandising_only_message(evidence_body):
+        return True
+    return False
+
 
 def is_friend_verify_only(body: str | None) -> bool:
     """Return True if text is pure WeChat friend-verification boilerplate without any business inquiry."""
@@ -267,20 +333,92 @@ def collect_effective_communications(
         ORDER BY m.sent_at ASC, m.message_id ASC
         """
     )
+    # Preload small/dedicated group member mention map (<= 30 members) so silent merchants pulled into
+    # a docking group via `@某总` are ALSO admitted into effective communications before they reply!
+    docking_mention_aliases: dict[str, list[tuple[str, str]]] = {}
+    non_merchant_roles = {
+        str(r[0])
+        for r in conn.execute(
+            "SELECT contact_id FROM contacts WHERE account_id = ? AND role IN ('platform', 'provider')",
+            (account_id,),
+        ).fetchall()
+    }
+    dock_grp_sql = (
+        """
+        SELECT v.conversation_id
+        FROM conversations v
+        LEFT JOIN conversation_watermarks wm ON wm.account_id = v.account_id AND wm.conversation_id = v.conversation_id
+        WHERE v.account_id = ? AND v.kind = 'group'
+          AND COALESCE(wm.excluded, 0) = 0
+          AND COALESCE(wm.scene_type, '') NOT IN ('multi_merchant_group', 'provider_group', 'internal_group', 'noise')
+        """
+        if has_watermarks
+        else "SELECT conversation_id FROM conversations WHERE account_id = ? AND kind = 'group'"
+    )
+    cand_dock_gids = [str(r[0]) for r in conn.execute(dock_grp_sql, (account_id,)).fetchall()]
+    if cand_dock_gids:
+        card_names: dict[tuple[str, str], list[str]] = {}
+        if "contact_names" in existing_tables:
+            for r in conn.execute(
+                "SELECT conversation_id, contact_id, trim(COALESCE(value, '')) AS val FROM contact_names WHERE account_id = ? AND origin = 'group_member' AND trim(COALESCE(value, '')) != ''",
+                (account_id,),
+            ).fetchall():
+                card_names.setdefault((str(r[0]), str(r[1])), []).append(str(r[2]))
+        for gid in cand_dock_gids:
+            m_cids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT contact_id FROM members WHERE account_id = ? AND conversation_id = ?",
+                    (account_id, gid),
+                ).fetchall()
+            ]
+            if not (0 < len(m_cids) <= 30):
+                continue
+            alias_pairs: list[tuple[str, str]] = []
+            for mcid in m_cids:
+                if mcid not in active_cids or mcid in non_merchant_roles:
+                    continue
+                names_for_m = [display_by_cid.get(mcid, ""), *card_names.get((gid, mcid), [])]
+                for r_nm in conn.execute(
+                    "SELECT trim(COALESCE(nickname, '')), trim(COALESCE(remark, '')) FROM contacts WHERE account_id = ? AND contact_id = ?",
+                    (account_id, mcid),
+                ).fetchall():
+                    names_for_m.extend([str(r_nm[0]), str(r_nm[1])])
+                seen_nm: set[str] = set()
+                for nm in names_for_m:
+                    clean_nm = nm.strip()
+                    if len(clean_nm) >= 2 and clean_nm != mcid and clean_nm not in seen_nm:
+                        seen_nm.add(clean_nm)
+                        alias_pairs.append((mcid, clean_nm))
+            if alias_pairs:
+                docking_mention_aliases[gid] = alias_pairs
+
     for m in conn.execute(group_sql, (account_id,)):
+        conv_id = str(m["conversation_id"] or "")
         sid = str(m["sender_id"] or "")
-        if sid not in active_cids:
-            continue
         body = str(m["body"] or "")
         kind = str(m["kind"] or "text")
         if is_trivial_noise_message(body, kind):
             continue
-        prof = _ensure(sid)
-        prof.has_group_effective_comm = True
-        prof.substantive_msg_count += 1
         gtitle = str(m["title"] or "").strip() or "群聊"
-        who = display_by_cid.get(sid, "群成员")
         txt = body.strip().replace("\n", " ") or f"[{kind}消息]"
-        prof.touch(m["sent_at"], f"[群:{gtitle[:22]}] {who}: {txt[:80]}")
+        speaker_label = "我方" if sid in self_ids else display_by_cid.get(sid, "群成员")
+
+        if sid in active_cids:
+            prof = _ensure(sid)
+            prof.has_group_effective_comm = True
+            prof.substantive_msg_count += 1
+            prof.touch(m["sent_at"], f"[群:{gtitle[:22]}] {speaker_label}: {txt[:80]}")
+
+        if "@" in body and conv_id in docking_mention_aliases:
+            body_low = body.lower()
+            for mcid, al_nm in docking_mention_aliases[conv_id]:
+                if mcid == sid:
+                    continue
+                if f"@{al_nm.lower()}" in body_low:
+                    m_prof = _ensure(mcid)
+                    m_prof.has_group_effective_comm = True
+                    m_prof.substantive_msg_count += 1
+                    m_prof.touch(m["sent_at"], f"[群:{gtitle[:22]}] {speaker_label}: {txt[:80]}")
 
     return profiles

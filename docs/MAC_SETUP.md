@@ -1,86 +1,66 @@
-# Mac 安装、环境初始化与运维指南（半托头程CRM v1.0.1）
+# Mac 一键部署与启动手册（半托头程CRM 本地版 `v1.0.1`）
 
-本文档唯一负责 **macOS 环境依赖准备、首次一键初始化、版本升级、手动调试启动与数据库备份迁移**。完成部署后的日常促单业务操作请直接阅读 **[日常操作手册（USER_GUIDE.md）](USER_GUIDE.md)**。
+本指南面向新 Mac 或新团队成员，提供从环境准备、一键初始化（SQLite `Schema 42`）到日常一键启动的完整操作说明。
 
-运行基线：**macOS**、**Python 3.11 ~ 3.13**（`>=3.11,<3.14`，推荐 3.12 以启用 `requirements-dev.lock` SHA-256 哈希强校验）、**Node.js 24.14.1+**（首次编译 `wx-cli` 需 Rust/Cargo；推荐安装 `ffmpeg` 以支持微信 `WXGF/HEVC` 高清图与语音 MP3 实时转码）。半托头程CRM 默认监听 `127.0.0.1:8766`，`wx-cli` 来源服务监听 `127.0.0.1:9100`。
+## 1. 硬件与系统前置要求
 
-> **防自动升级建议**：若本机安装的是**官网版微信**（非 App Store 版），请在桌面微信「设置 → 通用」中取消勾选「有更新时自动升级微信」，避免微信静默跨大版本升级中断本地只读采集。
+- **操作系统**：macOS 14（Sonoma）及以上（推荐 Apple Silicon `arm64`），已安装并登录 **Mac 桌面微信**（默认路径 `/Applications/WeChat.app`）。
+- **基础工具链**：
+  - Xcode Command Line Tools：`xcode-select --install`
+  - **Python 3.11 ~ 3.13**（推荐 `brew install python@3.12`）
+  - **Node.js `>= 24.14.1`**（推荐 `brew install node`）
+  - **Rust 工具链**（用于本机首次编译只读采集器 `wx-cli`）：`brew install rustup && rustup-init -y`
+  - **ffmpeg（推荐）**：`brew install ffmpeg`（用于微信 `WXGF` 高清图片与 `SILK` 语音消息的本地转码预览）
 
-## 方式一：自动化脚本一键部署与日常联启（推荐）
+## 2. 首次部署：一键初始化（`deploy-local.sh`）
 
-### 1. 基础环境依赖安装（首次装机）
+克隆仓库并进入项目根目录后，执行一键部署脚本：
 
-```sh
-brew install python@3.12 node ffmpeg rust
-```
-
-### 2. 一键初始化与升级部署（`scripts/deploy-local.sh`，幂等可重复执行）
-
-自动创建 `.venv`、实时展示进度安装 SHA-256 哈希锁定的 Python 依赖（默认源缓慢时自动回退至清华 TUNA 镜像并全程保留哈希防篡改校验；二次运行通过指纹秒级跳过）、拉取并编译固定身份补丁版 `wx-cli 0.7.4+wechat-agent.2`、构建前端生产静态包、**自动探测当前已登录桌面微信的真实底层 `wxid`（按回车直接绑定，无需人工查询）**，并将本地 SQLite 平滑迁移至 **Schema 41**：
-
-```sh
-# 1) 推荐：桌面微信已登录工作号，直接一键自动识别 wxid 并部署（提示确认时直接回车即可）
+```bash
 bash scripts/deploy-local.sh
-
-# 2) 国内网络加速：直接指定清华 TUNA / 阿里云 PyPI 镜像（全程强制校验 SHA-256 哈希）
-bash scripts/deploy-local.sh --pypi-mirror tuna
-
-# 3) 可选参数组合：
-#   --account wxid_xxx   显式指定绑定的底层 wxid（注意不可填修改后的自定义微信号）
-#   --auto-account       非交互终端自动绑定探测到的当前登录微信
-#   --overwrite-account  强制更新已绑定的工作微信号
-#   --run-tests          部署完成后跑完前后端全量自动化回归测试
-#   --start              部署完成后立即拉起服务并打开浏览器
-#   --rebuild-wx-cli     强制重新编译补丁版 wx-cli
-#   --reinstall-deps     强制重新校验安装 Python 虚拟环境依赖
-bash scripts/deploy-local.sh --pypi-mirror tuna --run-tests
 ```
 
-### 3. 日常一键联启与平滑热更新（`scripts/start-local.sh`）
+脚本按幂等流程自动完成以下全部工作（重复执行安全，不会清空或覆盖已有客户档案）：
 
-```sh
+1. 检查 macOS 平台、Python `3.11~3.13`、Node.js `>= 24.14.1`、`cargo` 与 `ffmpeg` 状态；
+2. 创建 `.venv` 虚拟环境并校验安装锁定的 Python 依赖（支持 `--pypi-mirror` 国内镜像加速，依赖哈希未变时自动跳过重装）；
+3. 执行 `npm --prefix frontend ci --engine-strict` 与 `npm --prefix frontend run build`，产出最新生产前端静态包 `frontend/dist/`；
+4. 拉取并打补丁编译固定版本的本机只读采集器 `wx-cli`（`0.7.4+wechat-agent.2`）至 `.local/tools/wx-cli/`；
+5. 自动探测当前已登录桌面微信的底层 `wxid`（按回车即可一键确认绑定，写入 `.local/config/source.json`）；
+6. 在 `~/Library/Application Support/WeChatAgent/` 初始化或平滑升级本地 SQLite 数据库 `archive.sqlite3` 至最新 **`Schema 42`**。
+
+常用可选参数：
+- 非交互自动绑定当前已登录微信：`bash scripts/deploy-local.sh --auto-account`
+- 指定或更换绑定工作微信号：`bash scripts/deploy-local.sh --account wxid_xxxxxx --overwrite-account`
+- 使用国内 PyPI 镜像加速首次安装：`bash scripts/deploy-local.sh --pypi-mirror https://pypi.tuna.tsinghua.edu.cn/simple`
+
+## 3. 日常使用：一键启动（`start-local.sh`）
+
+日常办公只需先登录 Mac 桌面微信，然后在项目根目录运行：
+
+```bash
 bash scripts/start-local.sh
 ```
 
-`start-local.sh` 内置四项自动化保障：
-- **环境与进程托管**：自动注入 `/opt/homebrew/bin` 与 `FFMPEG_PATH`、绕过本机系统代理访问回环端口，拉起（或复用已在运行的）`wx-cli` 服务，随后启动 `半托头程CRM v1.0.1` 并自动打开浏览器 <http://127.0.0.1:8766>；按 `Ctrl+C` 同时安全关闭 Web 服务与随脚本拉起的 `wx-cli`；
-- **首次启动自动识别绑定**：若部署时桌面微信尚未登录跳过了账号绑定，首次登录微信后运行 `start-local.sh` 会自动读取当前微信底层 `wxid` 写入 `.local/config/source.json` 并初始化账户记录；若桌面微信切到了其他号，终端会即时打印真实 `wxid` 与一键换绑命令；
-- **前端源码变更自动重编**：`git pull` 更新代码后直接运行 `start-local.sh` 时，若检测到 `frontend/src` 或 `package.json` 比 `frontend/dist` 更新，会自动重新执行 `npm run build`，杜绝前后端版本错位；
-- **启动前幂等数据库迁移**：每次启动自动核验并平滑升级本地 `archive.sqlite3` 至最新 **Schema 41**。
-- 支持 `--no-open`（不自动弹浏览器）、`--port 8777`（自定义端口）、`--account wxid_xxx`（换绑微信号）、`--backend-only`（仅启动 Web 后端，适合离线浏览归档库）。
+- 自动在后台拉起本机 `wx-cli` 只读采集服务（`http://127.0.0.1:9100`）并等待健康就绪；若首次部署时未登录微信，此时会自动识别当前登录 `wxid` 并完成绑定；
+- 若检测到 `frontend/src/` 比 `frontend/dist/index.html` 更新，自动重新构建前端静态资源；
+- 启动 **半托头程CRM** 本地服务（默认 `http://127.0.0.1:8765`，端口占用时可通过 `PORT=8766 bash scripts/start-local.sh` 指定）并自动打开浏览器；
+- 在终端按 `Ctrl + C` 即可优雅关闭 Web 服务与后台托管的 `wx-cli` 进程。
 
-## 方式二：手动分步部署与开发调试
+## 4. 首次进入后的模型配置
 
-```sh
-# 1. 创建 Python 3.12 虚拟环境并编译固定补丁版 wx-cli
-python3.12 -m venv .venv
-bash scripts/install-wx-cli.sh
+1. 浏览器打开 `http://127.0.0.1:8765` 后，点击左侧 **`设置`** -> **`修改模型配置`**；
+2. 选择 **`DeepSeek 官方`** 或 **`OpenAI 兼容`** 预设，填入 API Key（密钥仅加密保存在本机 macOS Keychain，支持随时点击眼睛图标查看或一键复制），点击 **`保存配置`** 并执行 **`测试连接`**；
+3. 点击顶栏右侧 **`立即同步`**，即可自动拉取微信消息并构建客户公司档案与跟进待办（日常跟进流程详见 [运营使用手册](USER_GUIDE.md)）。
 
-# 2. 写入 .local/config/source.json（如启用 Bearer 鉴权可加 "token_env": "WX_CLI_TOKEN"）
-mkdir -p .local/config
-cat > .local/config/source.json << 'JSON'
-{
-  "base_url": "http://127.0.0.1:9100",
-  "expected_account_id": "wxid_your_account"
-}
-JSON
+## 5. 环境自检与常见故障排查
 
-# 3. 安装锁定依赖、执行全量测试并打包前端
-.venv/bin/python -m pip install --require-hashes -r requirements-dev.lock
-.venv/bin/python -m pip install --no-deps --no-build-isolation -e .
-PYTHONPATH=src .venv/bin/python -m pytest -q
-npm --prefix frontend ci --engine-strict
-npm --prefix frontend run test:unit -- --run
-npm --prefix frontend run build
-
-# 4. 分终端启动 wx-cli 与 半托头程CRM
-.local/tools/wx-cli/0.7.4+wechat-agent.2/bin/wx-cli server run --host 127.0.0.1 --port 9100 --account wxid_your_account
-.venv/bin/python -m uvicorn wechat_agent.api.app:app_factory --factory --host 127.0.0.1 --port 8766
-```
-
-健康检查：执行 `curl --noproxy '*' -fsS http://127.0.0.1:8766/api/health`，确认返回 `{"status":"ok","schema_version":40}`。
-
-## 本地数据库备份与跨机迁移
-
-- 默认数据库路径：`~/Library/Application Support/Wechat-Agent/archive.sqlite3`（可通过环境变量 `WECHAT_AGENT_DATA_DIR` 自定义目录；本机演练全新空库时可设 `export WECHAT_AGENT_DATA_DIR=/tmp/temu-crm-test-data` 与正式数据物理隔离）。
-- **无损备份/换机步骤**：先在终端按 `Ctrl+C` 停止 `半托头程CRM` 服务（确保 SQLite `-wal` 日志完整归并落盘），再复制 `archive.sqlite3` 与仓库下 `.local/config/` 至新机器对应路径即可。
+- **一键健康诊断**：
+  ```bash
+  .venv/bin/wechat-agent doctor
+  curl -s http://127.0.0.1:8765/api/health
+  ```
+  确认返回 `{"status":"ok","schema_version":42}`。
+- **提示“微信尚未就绪 / 数据库未解锁”**：确认 Mac 桌面微信已扫码登录且能正常收发消息，随后重新运行 `bash scripts/start-local.sh`。
+- **顶栏提示“当前登录微信与已绑定工作账号不一致”**：切回工作微信号，或执行 `bash scripts/deploy-local.sh --account 新wxid --overwrite-account` 更新绑定。
+- **聊天原文图片提示需安装 ffmpeg**：执行 `brew install ffmpeg` 后按 `Ctrl + C` 重启一次 `bash scripts/start-local.sh`。

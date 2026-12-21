@@ -44,9 +44,19 @@ const ROLE_LABELS: Record<Role, string> = {
 
 const SPRING_PILL = { type: "spring" as const, stiffness: 500, damping: 38, mass: 0.7 };
 
+export type IdentityDirectoryViewState = {
+  roleFilter: V2DirectoryRoleFilter;
+  includeSilent: boolean;
+  query: string;
+  activeId: string | null;
+  cachedDirectory: V2ContactDirectoryResponse | null;
+};
+
 export function V2IdentityDirectoryPage({
   settings,
   revision,
+  viewState,
+  onViewStateChange,
   onRoleChanged,
   onOpenInWorkspace,
   autoSyncControl,
@@ -54,21 +64,54 @@ export function V2IdentityDirectoryPage({
 }: {
   settings: AppSettings;
   revision: number;
+  viewState?: IdentityDirectoryViewState;
+  onViewStateChange?: (patch: Partial<IdentityDirectoryViewState>) => void;
   onRoleChanged: () => void;
   onOpenInWorkspace: (contactId: string) => void;
   autoSyncControl?: ReactNode;
   notify: (text: string) => void;
 }) {
   const account = settings.account_id;
-  const [roleFilter, setRoleFilter] = useState<V2DirectoryRoleFilter>("all");
-  const [includeSilent, setIncludeSilent] = useState(false);
-  const [query, setQuery] = useState("");
-  const [data, setData] = useState<V2ContactDirectoryResponse | null>(null);
+  const [localRoleFilter, setLocalRoleFilter] = useState<V2DirectoryRoleFilter>(
+    viewState?.roleFilter ?? "all",
+  );
+  const [localIncludeSilent, setLocalIncludeSilent] = useState<boolean>(
+    viewState?.includeSilent ?? false,
+  );
+  const [localQuery, setLocalQuery] = useState<string>(viewState?.query ?? "");
+  const [localActiveId, setLocalActiveId] = useState<string | null>(viewState?.activeId ?? null);
+
+  const roleFilter = viewState ? viewState.roleFilter : localRoleFilter;
+  const includeSilent = viewState ? viewState.includeSilent : localIncludeSilent;
+  const query = viewState ? viewState.query : localQuery;
+  const activeId = viewState ? viewState.activeId : localActiveId;
+
+  const setRoleFilter = (next: V2DirectoryRoleFilter) => {
+    setLocalRoleFilter(next);
+    onViewStateChange?.({ roleFilter: next });
+  };
+  const setIncludeSilent = (next: boolean) => {
+    setLocalIncludeSilent(next);
+    onViewStateChange?.({ includeSilent: next });
+  };
+  const setQuery = (next: string) => {
+    setLocalQuery(next);
+    onViewStateChange?.({ query: next });
+  };
+  const setActiveId = (nextOrUpdater: string | null | ((prev: string | null) => string | null)) => {
+    const resolved = typeof nextOrUpdater === "function" ? nextOrUpdater(activeId) : nextOrUpdater;
+    setLocalActiveId(resolved);
+    if (resolved !== activeId) {
+      onViewStateChange?.({ activeId: resolved });
+    }
+  };
+
+  const [data, setData] = useState<V2ContactDirectoryResponse | null>(
+    viewState?.cachedDirectory ?? null,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
-
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [updatingKey, setUpdatingKey] = useState<string | null>(null);
   const [renderLimit, setRenderLimit] = useState(120);
@@ -111,6 +154,7 @@ export function V2IdentityDirectoryPage({
       .then((res) => {
         if (id !== seq.current) return;
         setData(res);
+        onViewStateChange?.({ cachedDirectory: res });
         setError("");
       })
       .catch((reason) => {
@@ -143,7 +187,8 @@ export function V2IdentityDirectoryPage({
           (item.company_name || item.primary_display_name || "").toLowerCase().includes(needle) ||
           (item.preview_snippet || "").toLowerCase().includes(needle) ||
           (item.role_reason || "").toLowerCase().includes(needle) ||
-          (item.suggested_reason || "").toLowerCase().includes(needle)
+          (item.suggested_reason || "").toLowerCase().includes(needle) ||
+          (item.search_aliases || "").toLowerCase().includes(needle)
         );
       }
       return true;
@@ -174,11 +219,12 @@ export function V2IdentityDirectoryPage({
   }, [filteredItems]);
 
   useEffect(() => {
+    if (!data) return;
     setActiveId((prev) => {
       if (prev && filteredItems.some((x) => x.contact_id === prev)) return prev;
       return filteredItems[0]?.contact_id ?? null;
     });
-  }, [filteredItems]);
+  }, [data, filteredItems]);
 
   const selected = filteredItems.find((x) => x.contact_id === activeId) || null;
 
@@ -202,6 +248,8 @@ export function V2IdentityDirectoryPage({
         custom_remark: string;
         copy_name: string;
         contact_note: string;
+        company_id?: string | null;
+        company_name?: string | null;
       }>(`/api/v2/contacts/${encodeURIComponent(selected.contact_id)}/remark`, {
         method: "PATCH",
         body: JSON.stringify({
@@ -211,7 +259,7 @@ export function V2IdentityDirectoryPage({
       });
       setData((prev) => {
         if (!prev) return prev;
-        return {
+        const next: V2ContactDirectoryResponse = {
           ...prev,
           items: prev.items.map((it) =>
             it.contact_id === res.contact_id
@@ -219,10 +267,15 @@ export function V2IdentityDirectoryPage({
                   ...it,
                   display_name: res.display_name,
                   custom_remark: res.custom_remark,
+                  company_id: res.company_id !== undefined ? res.company_id : it.company_id,
+                  company_name:
+                    typeof res.company_name === "string" ? res.company_name : it.company_name,
                 }
               : it,
           ),
         };
+        onViewStateChange?.({ cachedDirectory: next });
+        return next;
       });
       onRoleChanged();
       setRemarkOpen(false);
@@ -250,12 +303,16 @@ export function V2IdentityDirectoryPage({
     return counts;
   };
 
-  const applyRolesLocally = (targetIds: Set<string>, nextRole: Role) => {
+  const applyRolesLocally = (
+    targetIds: Set<string>,
+    nextRole: Role,
+    companyByContact?: Record<string, { company_id: string; company_name: string }>,
+  ) => {
     setData((prev) => {
       if (!prev) return prev;
       const nextItems = prev.items.map((item) => {
         if (!targetIds.has(item.contact_id)) return item;
-        const nextSuspected = false;
+        const seeded = nextRole === "merchant" ? companyByContact?.[item.contact_id] : undefined;
         return {
           ...item,
           role: nextRole,
@@ -264,15 +321,23 @@ export function V2IdentityDirectoryPage({
           role_reason: "",
           suggested_role: nextRole === "merchant" ? ("merchant" as Role) : item.suggested_role,
           suggested_reason: nextRole === "merchant" ? "" : item.suggested_reason,
-          is_suspected: nextSuspected,
+          is_suspected: false,
           stage: nextRole === "merchant" ? item.stage || "新建联" : null,
+          company_id:
+            nextRole === "merchant" ? seeded?.company_id ?? item.company_id ?? null : null,
+          company_name:
+            nextRole === "merchant" ? seeded?.company_name ?? item.company_name ?? "" : "",
+          primary_contact_id: nextRole === "merchant" ? item.primary_contact_id : null,
+          primary_display_name: nextRole === "merchant" ? item.primary_display_name : "",
         };
       });
-      return {
+      const next: V2ContactDirectoryResponse = {
         ...prev,
         counts: recomputeCounts(nextItems),
         items: nextItems,
       };
+      onViewStateChange?.({ cachedDirectory: next });
+      return next;
     });
   };
 
@@ -290,7 +355,7 @@ export function V2IdentityDirectoryPage({
         }),
       });
       const idSet = new Set(res.updated_contact_ids);
-      applyRolesLocally(idSet, nextRole);
+      applyRolesLocally(idSet, nextRole, res.company_by_contact);
       if (contactIds.length > 1) {
         setCheckedIds(new Set());
       }
@@ -390,12 +455,14 @@ export function V2IdentityDirectoryPage({
       setData((prev) => {
         if (!prev) return prev;
         const nextItems = prev.items.filter((it) => !removedSet.has(it.contact_id));
-        return {
+        const next: V2ContactDirectoryResponse = {
           ...prev,
           total: nextItems.length,
           counts: recomputeCounts(nextItems),
           items: nextItems,
         };
+        onViewStateChange?.({ cachedDirectory: next });
+        return next;
       });
       setCheckedIds((prev) => {
         const next = new Set(prev);
@@ -414,12 +481,30 @@ export function V2IdentityDirectoryPage({
   };
 
   const copyText = async (text: string) => {
+    if (!text) return;
     try {
-      await navigator.clipboard.writeText(text);
-      notify("已复制微信名称");
-    } catch {
-      notify("复制失败，请检查剪贴板权限");
-    }
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        notify("已复制微信名称");
+        return;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+      ta.remove();
+      if (ok) {
+        notify("已复制微信名称");
+        return;
+      }
+    } catch {}
+    notify("复制失败，请检查剪贴板权限");
   };
 
   const counts = data?.counts || {
@@ -474,20 +559,29 @@ export function V2IdentityDirectoryPage({
 
           <div className="ag-command-right">
             {((data?.hidden_silent_count ?? 0) > 0 || includeSilent) && (
-              <button
-                type="button"
-                aria-pressed={includeSilent}
-                className={`bento-btn ghost sm${includeSilent ? " is-active" : ""}`}
-                title="展开查看零发言群潜水员与仅打招呼账号，方便搜索并永久移除私人号"
-                onClick={() => setIncludeSilent((v) => !v)}
-              >
-                <span>
-                  含潜水/仅打招呼
-                  {!includeSilent && (data?.hidden_silent_count ?? 0) > 0
-                    ? ` (${data!.hidden_silent_count})`
-                    : ""}
-                </span>
-              </button>
+              <div className="crm-scope-segmented" role="group" aria-label="沟通范围筛选">
+                <button
+                  type="button"
+                  aria-pressed={!includeSilent}
+                  className={`crm-scope-seg-btn${!includeSilent ? " is-active" : ""}`}
+                  title="仅展示有实质业务/日常发言的联系人（自动排除零发言群潜水员与仅打招呼号）"
+                  onClick={() => setIncludeSilent(false)}
+                >
+                  仅有效沟通
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={includeSilent}
+                  className={`crm-scope-seg-btn${includeSilent ? " is-active" : ""}`}
+                  title="包含零发言群潜水员与仅打招呼账号，方便搜索并永久移除私人号"
+                  onClick={() => setIncludeSilent(true)}
+                >
+                  <span>全部含潜水</span>
+                  {!includeSilent && (data?.hidden_silent_count ?? 0) > 0 && (
+                    <em>+{data!.hidden_silent_count}</em>
+                  )}
+                </button>
+              </div>
             )}
             <label className="ag-search compact">
               <Search size={14} />
@@ -495,7 +589,7 @@ export function V2IdentityDirectoryPage({
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="搜索昵称或关键词…"
+                placeholder="搜索昵称、备注、群名片、曾用名或群名…"
                 aria-label="搜索联系人身份"
               />
             </label>

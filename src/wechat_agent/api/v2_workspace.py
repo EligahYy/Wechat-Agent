@@ -1975,6 +1975,7 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
     now = _utc_now()
     unique_ids = [cid for cid in dict.fromkeys(body.contact_ids) if cid]
     updated_ids: list[str] = []
+    company_by_contact: dict[str, dict[str, str]] = {}
 
     promoted_primary_id: str | None = None
     with closing(open_existing_db(request.app.state.database_path)) as conn:
@@ -2022,8 +2023,33 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
                     )
                     backfill_merchant_shipments(conn, body.account_id, cid, commit=False)
                     seed_new_merchant_icebreaks(conn, body.account_id, [cid], commit=False)
-                    from ..v2.companies_service import ensure_seed_company_for_contact
-                    ensure_seed_company_for_contact(conn, body.account_id, cid)
+                    from ..v2.companies_service import ensure_seed_company_for_contact, upsert_single_ai_todo
+                    from ..time_utils import beijing_today
+                    seeded_coid = ensure_seed_company_for_contact(conn, body.account_id, cid, require_messages=False)
+                    if seeded_coid:
+                        co_nm_row = conn.execute(
+                            "SELECT company_name FROM companies WHERE account_id = ? AND company_id = ?",
+                            (body.account_id, seeded_coid),
+                        ).fetchone()
+                        company_by_contact[cid] = {
+                            "company_id": seeded_coid,
+                            "company_name": str(co_nm_row[0]) if co_nm_row else "",
+                        }
+                        has_open_td = conn.execute(
+                            "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open' LIMIT 1",
+                            (body.account_id, seeded_coid),
+                        ).fetchone()
+                        if has_open_td is None:
+                            upsert_single_ai_todo(
+                                conn,
+                                body.account_id,
+                                seeded_coid,
+                                title="破冰了解欧区头程备货计划与常走渠道",
+                                kind="icebreak",
+                                reason="手动标记商家，待首轮破冰触达",
+                                due_date=beijing_today().isoformat(),
+                                contact_id=cid,
+                            )
                 else:
                     from ..v2.companies_service import handle_purged_contact_in_companies
                     handle_purged_contact_in_companies(conn, body.account_id, cid, now=now)
@@ -2054,6 +2080,7 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
         "role": body.role,
         "card": single_card,
         "promoted_primary_card": promoted_card,
+        "company_by_contact": company_by_contact,
     }
 
 
@@ -2070,7 +2097,10 @@ def list_v2_contacts_directory(
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
 
+        from ..v2.companies_service import format_contact_alias_hint, load_contact_aliases_and_groups
+        from ..v2.effective_comm import has_explicit_merchant_remark
         direct_profiles = collect_effective_communications(conn, account_id)
+        aliases_by_cid, groups_by_cid = load_contact_aliases_and_groups(conn, account_id)
         member_to_primary, _ = load_company_link_maps(conn, account_id)
         co_by_cid = {
             r["contact_id"]: (r["company_id"], r["company_name"])
@@ -2136,7 +2166,17 @@ def list_v2_contacts_directory(
             prof = direct_profiles.get(cid)
             has_direct = prof is not None
 
-            if not has_direct and role == "unknown" and not locked:
+            is_bound_co = cid in co_by_cid
+            is_explicit_merchant_name = has_explicit_merchant_remark(
+                r["custom_remark"], r["remark"], r["nickname"]
+            )
+            if (
+                not has_direct
+                and role == "unknown"
+                and not locked
+                and not is_bound_co
+                and not is_explicit_merchant_name
+            ):
                 hidden_silent_count += 1
                 if direct_only:
                     continue
@@ -2172,6 +2212,12 @@ def list_v2_contacts_directory(
             c_note = r["contact_note"] or r["manual_note"] or ""
             primary_id = member_to_primary.get(cid)
             primary_disp = name_by_cid.get(primary_id, "") if primary_id else ""
+            c_aliases = aliases_by_cid.get(cid, [])
+            c_groups = groups_by_cid.get(cid, [])
+            alias_hint_str = format_contact_alias_hint(c_aliases, exclude_names={disp, copy_nm, cid})
+            search_aliases_str = " ".join(
+                dict.fromkeys([*(v for _, v in c_aliases if v), *(gt for _, gt in c_groups if gt)])
+            )
             if needle and (
                 needle not in disp.lower()
                 and needle not in copy_nm.lower()
@@ -2180,6 +2226,7 @@ def list_v2_contacts_directory(
                 and needle not in (preview or "").lower()
                 and needle not in (r["role_reason"] or "").lower()
                 and needle not in (eff_sug_reason or "").lower()
+                and needle not in search_aliases_str.lower()
             ):
                 continue
 
@@ -2206,6 +2253,8 @@ def list_v2_contacts_directory(
                     "has_direct_comm": has_direct,
                     "last_activity_at": prof.last_activity_at if prof and prof.last_activity_at else None,
                     "preview_snippet": preview[:120],
+                    "alias_hint": alias_hint_str,
+                    "search_aliases": search_aliases_str,
                 }
             )
 
@@ -2258,10 +2307,31 @@ def update_v2_contact_remark(request: Request, contact_id: str, body: ContactRem
                 """,
                 (body.account_id, contact_id, next_note, now),
             )
-        conn.commit()
-
         disp = next_custom or (row["remark"] or "").strip() or (row["nickname"] or "").strip() or contact_id
         copy_nm = (row["remark"] or "").strip() or (row["nickname"] or "").strip() or contact_id
+        synced_company_id: str | None = None
+        synced_company_name: str | None = None
+        bound_co = conn.execute(
+            """
+            SELECT co.company_id, co.company_name, COALESCE(co.name_confirmed, 0) AS name_confirmed,
+                   (SELECT COUNT(*) FROM company_contacts cc2 WHERE cc2.account_id = co.account_id AND cc2.company_id = co.company_id) AS member_cnt
+            FROM company_contacts cc
+            JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id
+            WHERE cc.account_id = ? AND cc.contact_id = ?
+            """,
+            (body.account_id, contact_id),
+        ).fetchone()
+        if bound_co is not None:
+            synced_company_id = str(bound_co["company_id"])
+            synced_company_name = str(bound_co["company_name"])
+            if int(bound_co["name_confirmed"]) == 0 and int(bound_co["member_cnt"]) == 1 and disp != synced_company_name:
+                conn.execute(
+                    "UPDATE companies SET company_name = ?, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                    (disp, now, body.account_id, synced_company_id),
+                )
+                synced_company_name = disp
+        conn.commit()
+
         primary_for_card = resolve_primary_contact_id(conn, body.account_id, contact_id)
         primary_role_row = conn.execute(
             "SELECT role FROM contacts WHERE account_id = ? AND contact_id = ?",
@@ -2278,6 +2348,8 @@ def update_v2_contact_remark(request: Request, contact_id: str, body: ContactRem
             "custom_remark": next_custom,
             "copy_name": copy_nm,
             "contact_note": next_note,
+            "company_id": synced_company_id,
+            "company_name": synced_company_name,
             "card": card,
         }
 

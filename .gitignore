@@ -1,12 +1,14 @@
 # Local skills and generated artifacts; active instructions are in docs/DEVELOPMENT_WORKFLOW.md.
 .agents/skills/
 .agents/vendor/
+.superpowers/
 __pycache__/
 .venv/
 .local/
 .env
 .pytest_cache/
 *.egg-info/
+*.sqlite3*
 build/
 dist/
 node_modules/

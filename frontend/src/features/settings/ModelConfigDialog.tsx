@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { RefreshCw, Sparkles } from "lucide-react";
+import { Check, ClipboardPaste, Copy, Eye, EyeOff, RefreshCw, Sparkles } from "lucide-react";
 import { messageFor, request } from "../../api/client";
 import { Dialog } from "../../components/Dialog";
 import { FormField } from "../../components/FormField";
@@ -45,6 +45,34 @@ const MODEL_PRESETS = [
   },
 ] as const;
 
+async function writeClipboardText(value: string): Promise<boolean> {
+  if (!value) return false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value);
+      return true;
+    } catch {
+      // Fallback to hidden textarea copy for macOS WKWebView/Safari async gesture policies
+    }
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = typeof document.execCommand === "function" ? document.execCommand("copy") : false;
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function ModelConfigDialog({
   accountId,
   onClose,
@@ -60,10 +88,25 @@ export function ModelConfigDialog({
   const [endpoint, setEndpoint] = useState("");
   const [model, setModel] = useState("");
   const [secret, setSecret] = useState("");
+  const [secretEdited, setSecretEdited] = useState(false);
+  const [revealedSecret, setRevealedSecret] = useState("");
+  const [showSecret, setShowSecret] = useState(false);
+  const [secretActionBusy, setSecretActionBusy] = useState(false);
+  const [copyNotice, setCopyNotice] = useState("");
   const [mode, setMode] = useState("json_object");
   const [context, setContext] = useState("64000");
   const [output, setOutput] = useState("4096");
   const mounted = useRef(true);
+  const noticeTimer = useRef<number | null>(null);
+
+  const flashNotice = (msg: string) => {
+    if (!mounted.current) return;
+    setCopyNotice(msg);
+    if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+    noticeTimer.current = window.setTimeout(() => {
+      if (mounted.current) setCopyNotice("");
+    }, 2200);
+  };
 
   const apply = (value: ModelSettings) => {
     setSaved(value);
@@ -73,6 +116,9 @@ export function ModelConfigDialog({
     setContext(value.context_tokens ? String(value.context_tokens) : "64000");
     setOutput(value.max_output_tokens ? String(value.max_output_tokens) : "4096");
     setSecret("");
+    setSecretEdited(false);
+    setRevealedSecret("");
+    setShowSecret(false);
   };
 
   useEffect(() => {
@@ -98,6 +144,7 @@ export function ModelConfigDialog({
       });
     return () => {
       mounted.current = false;
+      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
       controller.abort();
     };
   }, [accountId]);
@@ -126,14 +173,82 @@ export function ModelConfigDialog({
     };
   }, [accountId, saved?.connection.state]);
 
+  const trimmedSecret = secret.trim();
+  const hasNewSecret =
+    secretEdited &&
+    Boolean(trimmedSecret) &&
+    (!saved?.configured || !revealedSecret || trimmedSecret !== revealedSecret);
+
   const dirty =
     !!saved &&
-    (!!secret ||
+    (hasNewSecret ||
       endpoint !== (saved.endpoint || "") ||
       model !== (saved.model_id || "") ||
       mode !== (saved.response_mode || "json_object") ||
       context !== (saved.context_tokens ? String(saved.context_tokens) : "64000") ||
       output !== (saved.max_output_tokens ? String(saved.max_output_tokens) : "4096"));
+
+  const fetchSavedSecret = async (): Promise<string> => {
+    if (revealedSecret) return revealedSecret;
+    if (!saved?.configured) return "";
+    setSecretActionBusy(true);
+    setError("");
+    try {
+      const res = await request<{ api_key: string }>("/api/model/reveal", {
+        method: "POST",
+        body: JSON.stringify({ account_id: accountId }),
+      });
+      const key = (res?.api_key || "").trim();
+      if (mounted.current) setRevealedSecret(key);
+      return key;
+    } catch (reason) {
+      if (mounted.current) setError(messageFor(reason));
+      return "";
+    } finally {
+      if (mounted.current) setSecretActionBusy(false);
+    }
+  };
+
+  const handleToggleSecretVisibility = async () => {
+    if (showSecret) {
+      setShowSecret(false);
+      return;
+    }
+    if (!secretEdited && saved?.configured && !revealedSecret) {
+      const key = await fetchSavedSecret();
+      if (!key) return;
+    }
+    if (mounted.current) setShowSecret(true);
+  };
+
+  const handleCopySecret = async () => {
+    const currentVal = secretEdited ? trimmedSecret : revealedSecret;
+    const targetKey = currentVal || (await fetchSavedSecret());
+    if (!targetKey) return;
+    const ok = await writeClipboardText(targetKey);
+    if (ok) flashNotice("已复制 API 密钥");
+  };
+
+  const handlePasteSecret = async () => {
+    if (!navigator.clipboard?.readText) return;
+    setError("");
+    try {
+      const clip = (await navigator.clipboard.readText()).trim();
+      if (!clip) return;
+      setSecret(clip);
+      setSecretEdited(true);
+      flashNotice("已粘贴 API 密钥");
+    } catch {
+      setError("无法读取剪贴板，请直接点击输入框按 Cmd+V / Ctrl+V 粘贴。");
+    }
+  };
+
+  const handleCopyField = async (val: string, label: string) => {
+    const clean = val.trim();
+    if (!clean) return;
+    const ok = await writeClipboardText(clean);
+    if (ok) flashNotice(`已复制${label}`);
+  };
 
   const applyPreset = (preset: (typeof MODEL_PRESETS)[number]) => {
     setEndpoint(preset.endpoint);
@@ -159,7 +274,7 @@ export function ModelConfigDialog({
           response_mode: mode,
           context_tokens: Number(context) || 64000,
           max_output_tokens: Number(output) || 4096,
-          api_key: secret || null,
+          api_key: hasNewSecret ? trimmedSecret : null,
         }),
       });
       if (mounted.current) apply(value);
@@ -193,6 +308,10 @@ export function ModelConfigDialog({
   };
 
   const state = saved?.connection.state;
+  const displayedSecret = secretEdited ? secret : showSecret ? revealedSecret : "";
+  const canCopySecret = Boolean(
+    (secretEdited && trimmedSecret) || revealedSecret || saved?.configured,
+  );
 
   return (
     <Dialog
@@ -218,7 +337,7 @@ export function ModelConfigDialog({
               !dirty ||
               !endpoint.trim() ||
               !model.trim() ||
-              (!saved?.configured && !secret)
+              (!saved?.configured && !hasNewSecret)
             }
             onClick={() => void save()}
           >
@@ -254,7 +373,15 @@ export function ModelConfigDialog({
         </section>
 
         <section>
-          <h3>服务连接</h3>
+          <div className="model-section-head">
+            <h3>服务连接</h3>
+            {copyNotice && (
+              <span className="model-copy-status" role="status">
+                <Check size={13} />
+                {copyNotice}
+              </span>
+            )}
+          </div>
           <div className="import-mapping">
             <FormField
               label="接口地址"
@@ -262,6 +389,20 @@ export function ModelConfigDialog({
               disabled={!!busy}
               placeholder="https://api.deepseek.com/chat/completions"
               onChange={(event) => setEndpoint(event.target.value)}
+              trailing={
+                <span className="field-trailing-single">
+                  <button
+                    type="button"
+                    className="field-action-chip"
+                    aria-label="复制接口地址"
+                    disabled={!!busy || !endpoint.trim()}
+                    onClick={() => void handleCopyField(endpoint, "接口地址")}
+                  >
+                    <Copy size={12} />
+                    <span>复制</span>
+                  </button>
+                </span>
+              }
             />
             <FormField
               label="模型 ID"
@@ -270,21 +411,85 @@ export function ModelConfigDialog({
               placeholder="deepseek-chat"
               onChange={(event) => setModel(event.target.value)}
               autoComplete="off"
+              trailing={
+                <span className="field-trailing-single">
+                  <button
+                    type="button"
+                    className="field-action-chip"
+                    aria-label="复制模型 ID"
+                    disabled={!!busy || !model.trim()}
+                    onClick={() => void handleCopyField(model, "模型 ID")}
+                  >
+                    <Copy size={12} />
+                    <span>复制</span>
+                  </button>
+                </span>
+              }
             />
             <FormField
+              fieldClassName="field-full"
               label="API 密钥"
-              type="password"
-              value={secret}
+              type={showSecret ? "text" : "password"}
+              value={displayedSecret}
               disabled={!!busy}
-              onChange={(event) => setSecret(event.target.value)}
-              autoComplete="new-password"
+              onChange={(event) => {
+                const nextVal = event.target.value;
+                if (!nextVal && !showSecret) {
+                  setSecret("");
+                  setSecretEdited(false);
+                } else if (showSecret && revealedSecret && nextVal === revealedSecret) {
+                  setSecret("");
+                  setSecretEdited(false);
+                } else {
+                  setSecret(nextVal);
+                  setSecretEdited(true);
+                }
+              }}
+              autoComplete="off"
+              spellCheck={false}
               placeholder={
-                saved?.configured ? "留空沿用当前已存密钥" : "填写供应商 API Key"
+                saved?.configured
+                  ? "已存入本机 Keychain（可点右侧显示/复制，留空则沿用已存密钥）"
+                  : "填写或粘贴供应商 API Key"
+              }
+              trailing={
+                <span className="field-trailing-actions">
+                  <button
+                    type="button"
+                    className="field-action-chip"
+                    aria-label={showSecret ? "隐藏 API 密钥" : "显示 API 密钥"}
+                    disabled={!!busy || secretActionBusy || (!saved?.configured && !trimmedSecret)}
+                    onClick={() => void handleToggleSecretVisibility()}
+                  >
+                    {showSecret ? <EyeOff size={12} /> : <Eye size={12} />}
+                    <span>{showSecret ? "隐藏" : "显示"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="field-action-chip"
+                    aria-label="复制 API 密钥"
+                    disabled={!!busy || secretActionBusy || !canCopySecret}
+                    onClick={() => void handleCopySecret()}
+                  >
+                    <Copy size={12} />
+                    <span>复制</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="field-action-chip"
+                    aria-label="粘贴 API 密钥"
+                    disabled={!!busy || secretActionBusy}
+                    onClick={() => void handlePasteSecret()}
+                  >
+                    <ClipboardPaste size={12} />
+                    <span>粘贴</span>
+                  </button>
+                </span>
               }
             />
           </div>
           <p className="field-hint">
-            密钥仅保存在本机 Keychain，不会明文回显。更换接口地址时请重新填写密钥。
+            密钥保存在本机 Keychain；支持一键显示或复制当前已存密钥，更换接口地址时请重新填写或粘贴密钥。
           </p>
         </section>
 

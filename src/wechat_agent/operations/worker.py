@@ -301,8 +301,9 @@ def recover_orphans(conn, account_id):
 
 
 class WorkerRuntime:
-    def __init__(self, database_path, services, account_resolver):
+    def __init__(self, database_path, services, account_resolver, on_sync_completed=None):
         self.database_path, self.services, self.account_resolver = database_path, services, account_resolver
+        self.on_sync_completed = on_sync_completed
         self.wake = asyncio.Event()
         self.closed = False
         self.active_id = None
@@ -345,6 +346,16 @@ class WorkerRuntime:
             if self.closed:
                 break
             if completed is not None:
+                try:
+                    if (
+                        self.on_sync_completed is not None
+                        and getattr(completed, "state", "") == "succeeded"
+                        and getattr(completed, "action", "") in ("sync", "sync_and_organize")
+                        and not str(getattr(completed, "idempotency_key", "") or "").startswith("auto-sync-")
+                    ):
+                        self.on_sync_completed(completed.scope.account_id)
+                except Exception:
+                    pass
                 continue
             self.wake.clear()
             try:
