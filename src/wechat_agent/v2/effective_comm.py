@@ -249,19 +249,33 @@ def collect_effective_communications(
             profiles[cid] = prof
         return prof
 
-    # Map private conversations -> peer contact_id
+    try:
+        for cr in conn.execute("SELECT collector_wxid FROM collector_accounts").fetchall():
+            if cr[0]:
+                self_ids.add(str(cr[0]))
+    except sqlite3.OperationalError:
+        pass
+
+    # Map private conversations -> peer contact_id (supports both local `<peer_wxid>` and cloud `priv:<collector>:<peer>`)
+    conv_cols = {row[1] for row in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    has_peer_col = "peer_contact_id" in conv_cols
     peer_by_priv_conv: dict[str, str] = {}
-    for r in conn.execute(
-        """
-        SELECT conversation_id, COALESCE(provenance, '') AS provenance
-        FROM conversations
-        WHERE account_id = ? AND kind = 'private'
-        """,
-        (account_id,),
-    ):
+    priv_sql = (
+        "SELECT conversation_id, COALESCE(peer_contact_id, '') AS peer_cid FROM conversations WHERE account_id = ? AND kind = 'private'"
+        if has_peer_col
+        else "SELECT conversation_id, '' AS peer_cid FROM conversations WHERE account_id = ? AND kind = 'private'"
+    )
+    for r in conn.execute(priv_sql, (account_id,)):
         conv_id = str(r["conversation_id"])
+        peer_cid = str(r["peer_cid"] or "").strip()
+        if not peer_cid and conv_id.startswith("priv:"):
+            parts = conv_id.split(":", 2)
+            if len(parts) == 3:
+                peer_cid = parts[2].strip()
         if conv_id in active_cids:
             peer_by_priv_conv[conv_id] = conv_id
+        elif peer_cid and peer_cid in active_cids:
+            peer_by_priv_conv[conv_id] = peer_cid
 
     for r in conn.execute(
         """

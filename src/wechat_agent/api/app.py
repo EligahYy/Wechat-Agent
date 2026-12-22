@@ -9,25 +9,35 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from ..config import Settings
 from ..accounts import AccountError, selected_account
+from ..cloud.auth import ensure_cloud_bootstrap, resolve_request_cloud_user
+from ..cloud.vault import CloudEncryptedCredentialVault
+from ..config import Settings
 from ..contacts.service import ContactError
 from ..operations.service import OperationError
 from ..operations.worker import WorkerRuntime
-from ..v2.auto_pipeline import AutoPipelineCoordinator
 from ..services import Services
-from ..source.adapter import WXCLIAdapter, SourceError
+from ..source.adapter import SourceError, WXCLIAdapter
 from ..source.probe import SourceConfig
 from ..storage.db import SCHEMA_VERSION, migrate, open_db
-from .model import router as model_router
-from .messages import router as messages_router
-from .imports import router as imports_router
+from ..v2.auto_pipeline import AutoPipelineCoordinator
 from .attachments import router as attachments_router
+from .cloud_auth_admin import router as cloud_auth_admin_router
+from .cloud_collector import router as cloud_collector_router
 from .contacts import router as contacts_router
+from .imports import router as imports_router
+from .messages import router as messages_router
+from .model import router as model_router
 from .operations import router as operations_router
 from .settings import router as settings_router
-from .v2_workspace import router as v2_workspace_router
 from .v2_companies import router as v2_companies_router
+from .v2_workspace import router as v2_workspace_router
+
+_CLOUD_PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/cloud/auth/login",
+    "/api/cloud/auth/logout",
+}
 
 
 def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
@@ -39,15 +49,17 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
 
         with closing(open_db(database_path)) as conn:
             migrate(conn)
+            ensure_cloud_bootstrap(conn, app.state.settings)
             repair_ungrounded_company_cargo_and_shipments(conn)
         if app.state.services.auto_run:
-            app.state.worker = WorkerRuntime(
-                database_path,
-                app.state.services,
-                lambda conn: selected_account(conn, app.state.settings, app.state.services),
-                on_sync_completed=lambda acc_id: app.state.auto_pipeline.trigger_tick(acc_id, force=True, manual=False),
-            )
-            app.state.worker.start()
+            if app.state.settings.run_mode != "cloud":
+                app.state.worker = WorkerRuntime(
+                    database_path,
+                    app.state.services,
+                    lambda conn: selected_account(conn, app.state.settings, app.state.services),
+                    on_sync_completed=lambda acc_id: app.state.auto_pipeline.trigger_tick(acc_id, force=True, manual=False),
+                )
+                app.state.worker.start()
             app.state.auto_pipeline.start()
         try:
             yield
@@ -60,6 +72,11 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
     app = FastAPI(title="半托头程CRM", version="1.0.1", lifespan=lifespan)
     app.state.settings = settings
     app.state.services = services if services is not None else Services()
+    if settings.run_mode == "cloud" and app.state.services.credential_store is None:
+        app.state.services.credential_store = CloudEncryptedCredentialVault(
+            settings.data_dir / "cloud_credentials.vault",
+            settings.session_secret,
+        )
     app.state.database_path = database_path
     app.state.worker = None
     app.state.auto_pipeline = AutoPipelineCoordinator(
@@ -68,7 +85,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
         services=app.state.services,
         worker_getter=lambda: app.state.worker,
     )
-    if services is None:
+    if services is None and settings.run_mode != "cloud":
         def source_factory(account_id):
             path = app.state.settings.source_config
             try:
@@ -80,7 +97,11 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
                 raise SourceError("source_account_mismatch")
             config = config.model_copy(update={"expected_account_id": account_id})
             return WXCLIAdapter(config)
+
         app.state.services.source_factory = source_factory
+
+    app.include_router(cloud_auth_admin_router)
+    app.include_router(cloud_collector_router)
     app.include_router(contacts_router)
     app.include_router(messages_router)
     app.include_router(imports_router)
@@ -119,7 +140,6 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        # Each sync handler opens and closes its connection on the same thread.
         try:
             with closing(sqlite3.connect(database_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
                 row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
@@ -133,7 +153,27 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
         return {"status": "ok", "schema_version": version}
 
     @app.middleware("http")
-    async def no_cache_html_shell(request, call_next):
+    async def cloud_auth_and_shell_headers(request, call_next):
+        path = request.url.path
+        if (
+            app.state.settings.run_mode == "cloud"
+            and path.startswith("/api/")
+            and path not in _CLOUD_PUBLIC_API_PATHS
+            and not path.startswith("/api/collector/v1/")
+        ):
+            user = resolve_request_cloud_user(request)
+            if user is None:
+                return JSONResponse(
+                    status_code=401,
+                    content={"code": "auth_required", "message": "请先登录云端工作台", "details": {}},
+                )
+            # Global model config & contact purge/directory administration require admin in cloud mode
+            if path.startswith("/api/model") and request.method != "GET" and user.role != "admin":
+                return JSONResponse(
+                    status_code=403,
+                    content={"code": "forbidden_admin_only", "message": "仅管理员可修改全局模型配置", "details": {}},
+                )
+
         response = await call_next(request)
         ctype = response.headers.get("content-type", "")
         if ctype.startswith("text/html"):

@@ -23,7 +23,7 @@ from wechat_agent.v2.companies_service import (
 
 
 def test_schema42_migration_backfills_followup_modes_and_columns(tmp_path):
-    assert SCHEMA_VERSION == 42
+    assert SCHEMA_VERSION >= 42
     db_path = tmp_path / "s41_to_s42.sqlite3"
     conn = open_db(db_path)
     conn.create_function("wechat_person_id_valid", 1, lambda v: int(is_person_identifier(v)), deterministic=True)
@@ -79,7 +79,7 @@ def test_schema42_migration_backfills_followup_modes_and_columns(tmp_path):
 
     # Now migrate to Schema 42
     migrate(conn)
-    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == 42
+    assert conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0] == SCHEMA_VERSION
 
     modes = {
         r["company_id"]: r["followup_mode"]

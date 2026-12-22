@@ -37,6 +37,36 @@ def resolve_scope_contacts(conn, account_id: str, contact_id: str) -> tuple[bool
     return False, [contact_id]
 
 
+def _resolve_contact_label(conn, account_id: str, cid: str) -> str:
+    row = conn.execute(
+        "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id=? AND contact_id=?",
+        (account_id, cid),
+    ).fetchone()
+    if row is None:
+        return cid
+    return (
+        str(row["custom_remark"] or "").strip()
+        or str(row["remark"] or "").strip()
+        or str(row["nickname"] or "").strip()
+        or cid
+    )
+
+
+def _resolve_collector_label(conn, account_id: str, collector_wxid: str) -> str:
+    if not collector_wxid:
+        return ""
+    try:
+        crow = conn.execute(
+            "SELECT display_name FROM collector_accounts WHERE collector_wxid=?",
+            (collector_wxid,),
+        ).fetchone()
+        if crow is not None and str(crow["display_name"] or "").strip():
+            return str(crow["display_name"]).strip()
+    except Exception:
+        pass
+    return _resolve_contact_label(conn, account_id, collector_wxid)
+
+
 def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
     groups = conn.execute(
         """SELECT DISTINCT v.conversation_id,v.kind,v.title FROM messages m
@@ -55,7 +85,51 @@ def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
         """,
         (account_id, cid, cid, account_id, cid, account_id),
     ).fetchall()
-    return [dict(row) for row in [*groups, *private]]
+    out = [dict(row) for row in [*groups, *private]]
+    seen_convs = {r["conversation_id"] for r in out}
+
+    conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    has_priv_cols = "peer_contact_id" in conv_cols and "collector_wxid" in conv_cols
+    if has_priv_cols:
+        cloud_privs = conn.execute(
+            """
+            SELECT v.conversation_id, v.kind, v.title, COALESCE(v.collector_wxid, '') AS collector_wxid
+            FROM conversations v
+            WHERE v.account_id=? AND v.kind='private'
+              AND (v.peer_contact_id=? OR v.conversation_id LIKE ?)
+              AND EXISTS(
+                  SELECT 1 FROM messages actual
+                  WHERE actual.account_id=v.account_id
+                    AND actual.conversation_id=v.conversation_id
+                    AND actual.kind NOT IN ('system','revoke')
+              )
+            ORDER BY v.conversation_id ASC
+            """,
+            (account_id, cid, f"priv:%:{cid}"),
+        ).fetchall()
+        if cloud_privs:
+            peer_label = _resolve_contact_label(conn, account_id, cid)
+            for pr in cloud_privs:
+                pconv = str(pr["conversation_id"])
+                if pconv in seen_convs:
+                    continue
+                col_wxid = str(pr["collector_wxid"] or "").strip()
+                if not col_wxid and pconv.startswith("priv:"):
+                    parts = pconv.split(":", 2)
+                    if len(parts) == 3:
+                        col_wxid = parts[1].strip()
+                col_label = _resolve_collector_label(conn, account_id, col_wxid)
+                label_title = f"私聊（{col_label} ↔ {peer_label}）" if col_label else (str(pr["title"] or "") or peer_label)
+                out.append(
+                    {
+                        "conversation_id": pconv,
+                        "kind": "private",
+                        "title": label_title,
+                        "_preserve_private_label": True,
+                    }
+                )
+                seen_convs.add(pconv)
+    return out
 
 
 def timeline_sources(conn, account_id, contact_id, conversation_id=None):
@@ -73,6 +147,8 @@ def timeline_sources(conn, account_id, contact_id, conversation_id=None):
     sources = sorted(by_conv.values(), key=lambda row: (row['kind'], row['conversation_id']))
     missing_groups = []
     for source in sources:
+        if source.pop('_preserve_private_label', False):
+            continue
         source['title'] = present_source_title(source['title'], source['conversation_id'])
         if source['kind'] == 'group' and not source['title']:
             missing_groups.append(source['conversation_id'])

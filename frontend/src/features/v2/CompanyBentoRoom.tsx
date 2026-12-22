@@ -3,6 +3,7 @@ import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "
 import {
   AlertCircle,
   ArrowLeft,
+  BookOpen,
   Building2,
   Check,
   ChevronLeft,
@@ -30,6 +31,8 @@ import {
 import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
+  CloudUserPublic,
+  CompanyMemoryDoc,
   Role,
   V2BlockerType,
   V2CompanyBentoDetail,
@@ -46,6 +49,7 @@ import type {
 } from "../../api/types";
 import type { MessageJumpTarget } from "../messages/MessageBrowser";
 import { beijingTodayIso, formatBeijingShortTime } from "./beijingTime";
+import { MemoryLedgerDrawer, type MemoryDocPatchInput } from "../cloud/MemoryLedgerDrawer";
 import { CompanySearchCombobox, type CompanySearchOption } from "./CompanySearchCombobox";
 
 const FUNNEL_STAGES: V2Stage[] = ["新建联", "需求沟通", "报价促单", "已下单"];
@@ -220,6 +224,7 @@ export function CompanyBentoRoom({
 }: {
   settings: AppSettings;
   companyId: string;
+  cloudUsers?: CloudUserPublic[];
   queueIds?: string[];
   revision: number;
   backLabel?: string;
@@ -234,7 +239,9 @@ export function CompanyBentoRoom({
   notify: (text: string) => void;
 }) {
   const account = settings.account_id;
+  const isCloudMode = settings.run_mode === "cloud";
   const [detail, setDetail] = useState<V2CompanyBentoDetail | null>(null);
+  const [ledgerOpen, setLedgerOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -388,6 +395,7 @@ export function CompanyBentoRoom({
   useEffect(() => {
     setCargoModalOpen(false);
     setMergeSugsExpanded(false);
+    setLedgerOpen(false);
   }, [companyId]);
 
   useEffect(() => {
@@ -466,6 +474,9 @@ export function CompanyBentoRoom({
     if (!mergeOpen || !account) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ account_id: account });
+    if (isCloudMode && detail?.company?.region) {
+      params.set("region", detail.company.region);
+    }
     request<V2CompanyListResponse>(`/api/v2/companies?${params}`, {
       signal: controller.signal,
     })
@@ -524,6 +535,28 @@ export function CompanyBentoRoom({
         });
         setReload((v) => v + 1);
         if (toast) notify(toast);
+      } catch (err) {
+        notify(messageFor(err));
+      }
+    });
+  };
+
+  const patchMemoryDoc = async (patch: MemoryDocPatchInput, toastMsg: string) => {
+    if (!account) return;
+    await runMutation(async () => {
+      try {
+        const res = await request<{ company_id: string; memory_doc: CompanyMemoryDoc }>(
+          `/api/v2/companies/${encodeURIComponent(companyId)}/memory-doc`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({ account_id: account, ...patch }),
+          },
+        );
+        if (res?.memory_doc) {
+          setDetail((prev) => (prev ? { ...prev, memory_doc: res.memory_doc } : prev));
+        }
+        setReload((v) => v + 1);
+        notify(toastMsg);
       } catch (err) {
         notify(messageFor(err));
       }
@@ -706,6 +739,7 @@ export function CompanyBentoRoom({
     setShWarehouse("");
     setShQuote("");
     setShStatus("intent");
+    setShChannel(detail?.company?.region === "us" ? "美森" : "卡航");
     setShShopId("");
     setShipmentModalOpen(true);
   };
@@ -1052,6 +1086,14 @@ export function CompanyBentoRoom({
           <button
             type="button"
             className="bento-btn ghost sm"
+            onClick={() => setLedgerOpen(true)}
+          >
+            <BookOpen size={13} />
+            <span>记忆账本</span>
+          </button>
+          <button
+            type="button"
+            className="bento-btn ghost sm"
             disabled={aiRefreshing}
             onClick={() => void triggerAiRefresh()}
           >
@@ -1157,6 +1199,10 @@ export function CompanyBentoRoom({
                       取消
                     </button>
                   </div>
+                )}
+
+                {co.lead_source === "cross_region" && (
+                  <span className="bento-badge cloud-cross-badge">跨区线索</span>
                 )}
 
                 {co.ai_suggested_name && (
@@ -2515,7 +2561,7 @@ export function CompanyBentoRoom({
               <div className="bento-field" role="group" aria-label="头程渠道">
                 <span>头程渠道</span>
                 <div className="bento-stage-pills">
-                  {(["海运", "班列", "卡航", "空派"] as V2ShipmentChannel[]).map((ch) => (
+                  {((co.region === "us" ? ["美森", "以星", "普船", "海卡", "空派"] : ["海运", "班列", "卡航", "空派"]) as V2ShipmentChannel[]).map((ch) => (
                     <button
                       key={ch}
                       type="button"
@@ -2552,12 +2598,12 @@ export function CompanyBentoRoom({
                 </div>
               )}
               <label className="bento-field">
-                <span>EU-FH 平台单号（选填，填写自动归为已下单）</span>
+                <span>{co.region === "us" ? "FH 美区平台单号" : "EU-FH 平台单号"}（选填，填写自动归为已下单）</span>
                 <input
                   type="text"
                   value={shOrderNo}
                   onChange={(e) => setShOrderNo(e.target.value)}
-                  placeholder="EU-FH单号 (选填)"
+                  placeholder={co.region === "us" ? "FH单号 (选填)" : "EU-FH单号 (选填)"}
                 />
               </label>
               <div className="bento-field" role="group" aria-label="目的仓与报价备注">
@@ -3130,6 +3176,16 @@ export function CompanyBentoRoom({
           </div>
         </div>
       )}
+
+      <MemoryLedgerDrawer
+        open={ledgerOpen && Boolean(co)}
+        companyName={co?.company_name || ""}
+        memoryDoc={detail?.memory_doc}
+        submitting={submitting}
+        onClose={() => setLedgerOpen(false)}
+        onPatch={patchMemoryDoc}
+        notify={notify}
+      />
 
       {/* Anti-Resurrection Delete Modal */}
       {deleteOpen && co && (

@@ -1,0 +1,1045 @@
+"""Cloud collector bearer-token authentication, multi-WeChat group deduplication,
+per-seat private chat isolation (`priv:<collector_wxid>:<peer_wxid>`), non-destructive
+remark merging, pure-text metadata normalization, and account-mismatch circuit breaker.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import PurePosixPath, PureWindowsPath
+import secrets
+import sqlite3
+from typing import Any, Literal
+from urllib.parse import quote
+
+from pydantic import BaseModel, Field
+
+from ..identities import is_person_identifier
+from ..time_utils import beijing_today
+from ..v2.company_links import atomic_transaction
+from .regions import CLOUD_SHARED_ACCOUNT_ID, VALID_REGIONS, normalize_region
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _hash_collector_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+class CollectorAccountMismatchError(Exception):
+    def __init__(self, expected_wxid: str, actual_wxid: str) -> None:
+        self.expected_wxid = expected_wxid
+        self.actual_wxid = actual_wxid
+        super().__init__(f"expected {expected_wxid}, got {actual_wxid}")
+
+
+class CollectorContactItem(BaseModel):
+    contact_id: str
+    remark: str = ""
+    nickname: str = ""
+
+
+class CollectorConversationItem(BaseModel):
+    conversation_id: str
+    kind: Literal["private", "group"] = "private"
+    title: str = ""
+    members: list[str] = Field(default_factory=list)
+
+
+class CollectorMessageItem(BaseModel):
+    conversation_id: str
+    conversation_kind: Literal["private", "group"] = "private"
+    server_id: str
+    sender_id: str | None = None
+    sent_at: str
+    kind: str = "text"
+    body: str = ""
+    file_name: str = ""
+    reply_to_server_id: str | None = None
+
+
+class CollectorPushBatch(BaseModel):
+    active_wechat_wxid: str = ""
+    wechat_version: str = ""
+    collector_version: str = ""
+    wechat_unlocked: bool = True
+    contacts: list[CollectorContactItem] = Field(default_factory=list)
+    conversations: list[CollectorConversationItem] = Field(default_factory=list)
+    messages: list[CollectorMessageItem] = Field(default_factory=list, max_length=500)
+
+
+def _ensure_shared_account_and_operator_contact(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+    display_name: str,
+    now: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO accounts (account_id, display_name, created_at)
+        VALUES (?, 'Cloud Shared Pool', ?)
+        ON CONFLICT(account_id) DO NOTHING
+        """,
+        (CLOUD_SHARED_ACCOUNT_ID, now),
+    )
+    if is_person_identifier(collector_wxid):
+        conn.execute(
+            """
+            INSERT INTO contacts (
+                account_id, contact_id, remark, nickname, is_self, role, role_locked, role_source, identity_state
+            ) VALUES (?, ?, ?, ?, 0, 'platform', 1, 'collector_seat', 'active')
+            ON CONFLICT(account_id, contact_id) DO UPDATE SET
+                role = 'platform',
+                role_locked = 1,
+                role_source = 'collector_seat',
+                nickname = CASE WHEN contacts.nickname IS NULL OR contacts.nickname = '' THEN excluded.nickname ELSE contacts.nickname END
+            """,
+            (CLOUD_SHARED_ACCOUNT_ID, collector_wxid, display_name, display_name),
+        )
+
+
+def register_or_update_collector(
+    conn: sqlite3.Connection,
+    *,
+    collector_wxid: str,
+    display_name: str = "",
+    owner_user_id: str | None = None,
+    default_region: str = "eu",
+    enabled: bool = True,
+    rotate_token: bool = True,
+) -> tuple[dict[str, Any], str | None]:
+    wxid = (collector_wxid or "").strip()
+    if not wxid or wxid.endswith("@chatroom"):
+        raise ValueError("invalid_collector_wxid")
+    reg = normalize_region(default_region)
+    dname = (display_name or "").strip() or wxid
+    now = _utc_now()
+    raw_token: str | None = None
+    tok_hash = ""
+    tok_hint = ""
+    if rotate_token:
+        raw_token = f"col_live_{secrets.token_urlsafe(24)}"
+        tok_hash = _hash_collector_token(raw_token)
+        tok_hint = f"{raw_token[:12]}...{raw_token[-4:]}"
+
+    with atomic_transaction(conn):
+        eff_owner = (owner_user_id or "").strip() or None
+        if eff_owner:
+            u = conn.execute("SELECT 1 FROM cloud_users WHERE user_id = ?", (eff_owner,)).fetchone()
+            if u is None:
+                raise ValueError("owner_user_not_found")
+        _ensure_shared_account_and_operator_contact(conn, wxid, dname, now)
+        existing = conn.execute(
+            "SELECT * FROM collector_accounts WHERE collector_wxid = ?",
+            (wxid,),
+        ).fetchone()
+        if existing is None:
+            if not raw_token:
+                raw_token = f"col_live_{secrets.token_urlsafe(24)}"
+                tok_hash = _hash_collector_token(raw_token)
+                tok_hint = f"{raw_token[:12]}...{raw_token[-4:]}"
+            conn.execute(
+                """
+                INSERT INTO collector_accounts (
+                    collector_wxid, display_name, owner_user_id, default_region,
+                    token_hash, token_hint, enabled, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'offline', ?, ?)
+                """,
+                (wxid, dname, eff_owner, reg, tok_hash, tok_hint, 1 if enabled else 0, now, now),
+            )
+        else:
+            sets = [
+                "display_name = ?",
+                "owner_user_id = ?",
+                "default_region = ?",
+                "enabled = ?",
+                "updated_at = ?",
+            ]
+            vals: list[Any] = [dname, eff_owner, reg, 1 if enabled else 0, now]
+            if rotate_token and tok_hash:
+                sets.extend(["token_hash = ?", "token_hint = ?"])
+                vals.extend([tok_hash, tok_hint])
+            vals.append(wxid)
+            conn.execute(f"UPDATE collector_accounts SET {', '.join(sets)} WHERE collector_wxid = ?", vals)
+        row = conn.execute(
+            """
+            SELECT c.*, COALESCE(u.display_name, '') AS owner_display_name
+            FROM collector_accounts c
+            LEFT JOIN cloud_users u ON u.user_id = c.owner_user_id
+            WHERE c.collector_wxid = ?
+            """,
+            (wxid,),
+        ).fetchone()
+    return dict(row), raw_token
+
+
+def list_collector_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT c.collector_wxid, c.display_name, c.owner_user_id,
+               COALESCE(u.display_name, '') AS owner_display_name,
+               c.default_region, c.token_hint, c.enabled, c.status,
+               c.active_wechat_wxid, c.wechat_version, c.collector_version,
+               c.last_heartbeat_at, c.last_push_at, c.pushed_today_count, c.pushed_today_date,
+               c.created_at, c.updated_at
+        FROM collector_accounts c
+        LEFT JOIN cloud_users u ON u.user_id = c.owner_user_id
+        ORDER BY c.default_region ASC, c.created_at ASC
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def authenticate_collector_token(conn: sqlite3.Connection, bearer_token: str | None) -> dict[str, Any] | None:
+    raw = (bearer_token or "").strip()
+    if not raw:
+        return None
+    th = _hash_collector_token(raw)
+    row = conn.execute(
+        "SELECT * FROM collector_accounts WHERE token_hash = ? AND enabled = 1",
+        (th,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def resolve_best_contact_remark(
+    conn: sqlite3.Connection,
+    contact_id: str,
+    preferred_owner_user_id: str | None = None,
+) -> str:
+    """Priority: manual `custom_remark` > owner collector's non-empty `remark` > latest non-empty team `remark` > `nickname` > `contact_id`."""
+    c_row = conn.execute(
+        "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ?",
+        (CLOUD_SHARED_ACCOUNT_ID, contact_id),
+    ).fetchone()
+    if c_row is not None and str(c_row["custom_remark"] or "").strip():
+        return str(c_row["custom_remark"]).strip()
+
+    if preferred_owner_user_id:
+        owner_rem = conn.execute(
+            """
+            SELECT r.remark
+            FROM contact_collector_remarks r
+            JOIN collector_accounts ca ON ca.collector_wxid = r.collector_wxid
+            WHERE r.contact_id = ? AND ca.owner_user_id = ? AND trim(r.remark) != ''
+            ORDER BY r.updated_at DESC
+            LIMIT 1
+            """,
+            (contact_id, preferred_owner_user_id),
+        ).fetchone()
+        if owner_rem is not None and str(owner_rem["remark"] or "").strip():
+            return str(owner_rem["remark"]).strip()
+
+    team_rem = conn.execute(
+        """
+        SELECT remark FROM contact_collector_remarks
+        WHERE contact_id = ? AND trim(remark) != ''
+        ORDER BY updated_at DESC
+        LIMIT 1
+        """,
+        (contact_id,),
+    ).fetchone()
+    if team_rem is not None and str(team_rem["remark"] or "").strip():
+        return str(team_rem["remark"]).strip()
+
+    if c_row is not None:
+        if str(c_row["remark"] or "").strip():
+            return str(c_row["remark"]).strip()
+        if str(c_row["nickname"] or "").strip():
+            return str(c_row["nickname"]).strip()
+    return contact_id
+
+
+def _extract_safe_basename(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if "\\" in s:
+        return PureWindowsPath(s).name
+    return PurePosixPath(s).name
+
+
+def _normalize_pure_text_body(kind: str, body: str, file_name: str = "") -> tuple[str, str]:
+    mk = (kind or "text").strip().lower()
+    raw_body = (body or "").strip()
+    if mk == "file":
+        fname = _extract_safe_basename(file_name) or _extract_safe_basename(raw_body) or "未命名文件"
+        if fname.startswith("[文件:") and fname.endswith("]"):
+            return "file", fname
+        return "file", f"[文件: {fname}]"
+    if mk == "image":
+        return "image", "[图片]"
+    if mk in ("voice", "audio"):
+        return "voice", "[语音]"
+    if mk == "video":
+        return "video", "[视频]"
+    if mk in ("emoji", "sticker"):
+        return "emoji", "[表情]"
+    return mk or "text", raw_body
+
+
+def _collector_blacklist_scopes(conn: sqlite3.Connection, collector_wxid: str) -> list[str]:
+    scopes = ["*", collector_wxid]
+    owner_row = conn.execute(
+        "SELECT COALESCE(owner_user_id, '') FROM collector_accounts WHERE collector_wxid = ?",
+        (collector_wxid,),
+    ).fetchone()
+    if owner_row and str(owner_row[0] or "").strip():
+        scopes.append(f"user:{str(owner_row[0]).strip()}")
+    return scopes
+
+
+def _load_active_blacklist_for_collector(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+) -> tuple[set[str], set[str], set[str]]:
+    bl_contacts: set[str] = set()
+    bl_groups: set[str] = set()
+    bl_names: set[str] = set()
+    scopes = _collector_blacklist_scopes(conn, collector_wxid)
+    ph = ",".join("?" for _ in scopes)
+    for r in conn.execute(
+        f"""
+        SELECT target_type, target_id, match_name
+        FROM sync_blacklist
+        WHERE active = 1 AND scope_collector_wxid IN ({ph})
+        """,
+        scopes,
+    ).fetchall():
+        tid = str(r["target_id"] or "").strip()
+        mname = str(r["match_name"] or "").strip().lower()
+        if tid:
+            if r["target_type"] == "group":
+                bl_groups.add(tid)
+            else:
+                bl_contacts.add(tid)
+        if mname:
+            bl_names.add(mname)
+    return bl_contacts, bl_groups, bl_names
+
+
+def get_collector_policy_snapshot(conn: sqlite3.Connection, collector_wxid: str) -> dict[str, Any]:
+    ver_row = conn.execute(
+        "SELECT int_value FROM cloud_meta WHERE meta_key = 'blacklist_policy_version'"
+    ).fetchone()
+    policy_version = int(ver_row["int_value"]) if ver_row else 1
+    scopes = _collector_blacklist_scopes(conn, collector_wxid)
+    ph = ",".join("?" for _ in scopes)
+    bl_rows = conn.execute(
+        f"""
+        SELECT entry_id, target_type, target_id, match_name
+        FROM sync_blacklist
+        WHERE active = 1 AND scope_collector_wxid IN ({ph})
+        ORDER BY created_at ASC
+        """,
+        scopes,
+    ).fetchall()
+    resync_rows = conn.execute(
+        """
+        SELECT task_id, target_type, target_id
+        FROM collector_resync_tasks
+        WHERE collector_wxid = ? AND status = 'pending'
+        ORDER BY created_at ASC
+        """,
+        (collector_wxid,),
+    ).fetchall()
+    return {
+        "policy_version": policy_version,
+        "blacklist": [dict(r) for r in bl_rows],
+        "pending_resync_targets": [dict(r) for r in resync_rows],
+    }
+
+
+def record_collector_heartbeat(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+    *,
+    active_wechat_wxid: str = "",
+    wechat_version: str = "",
+    collector_version: str = "",
+    wechat_unlocked: bool = True,
+) -> dict[str, Any]:
+    now = _utc_now()
+    act_wxid = (active_wechat_wxid or "").strip()
+    if not wechat_unlocked:
+        status = "wechat_locked"
+    elif act_wxid and act_wxid != collector_wxid:
+        status = "account_mismatch"
+    else:
+        status = "online"
+
+    with atomic_transaction(conn):
+        conn.execute(
+            """
+            UPDATE collector_accounts
+            SET status = ?,
+                active_wechat_wxid = COALESCE(NULLIF(?, ''), active_wechat_wxid),
+                wechat_version = COALESCE(NULLIF(?, ''), wechat_version),
+                collector_version = COALESCE(NULLIF(?, ''), collector_version),
+                last_heartbeat_at = ?,
+                updated_at = ?
+            WHERE collector_wxid = ?
+            """,
+            (status, act_wxid, wechat_version.strip(), collector_version.strip(), now, now, collector_wxid),
+        )
+    snap = get_collector_policy_snapshot(conn, collector_wxid)
+    snap["status"] = status
+    if status == "account_mismatch":
+        raise CollectorAccountMismatchError(collector_wxid, act_wxid)
+    return snap
+
+
+def ingest_collector_batch(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+    payload: CollectorPushBatch,
+) -> dict[str, Any]:
+    """Idempotently ingest contacts, conversations, and pure-text messages into `cloud_shared`."""
+    policy_snap = record_collector_heartbeat(
+        conn,
+        collector_wxid,
+        active_wechat_wxid=payload.active_wechat_wxid,
+        wechat_version=payload.wechat_version,
+        collector_version=payload.collector_version,
+        wechat_unlocked=payload.wechat_unlocked,
+    )
+
+    now = _utc_now()
+    today_iso = beijing_today().isoformat()
+    bl_contacts, bl_groups, bl_names = _load_active_blacklist_for_collector(conn, collector_wxid)
+
+    all_operator_wxids = {
+        str(r["collector_wxid"])
+        for r in conn.execute("SELECT collector_wxid FROM collector_accounts").fetchall()
+    }
+
+    inserted_messages = 0
+    deduplicated_messages = 0
+    dropped_blacklisted = 0
+    touched_contacts: set[str] = set()
+    touched_groups: set[str] = set()
+
+    with atomic_transaction(conn):
+        col_row = conn.execute(
+            "SELECT display_name, pushed_today_count, pushed_today_date FROM collector_accounts WHERE collector_wxid = ?",
+            (collector_wxid,),
+        ).fetchone()
+        col_disp = str(col_row["display_name"] or collector_wxid) if col_row else collector_wxid
+        _ensure_shared_account_and_operator_contact(conn, collector_wxid, col_disp, now)
+
+        # 1. Upsert contacts & non-destructive collector remarks
+        blacklisted_by_name_cids: set[str] = set()
+        for ct in payload.contacts:
+            cid = (ct.contact_id or "").strip()
+            if not cid or cid.endswith("@chatroom") or not is_person_identifier(cid):
+                continue
+            rem = (ct.remark or "").strip()
+            nick = (ct.nickname or "").strip()
+            if cid in bl_contacts or (rem and rem.lower() in bl_names) or (nick and nick.lower() in bl_names):
+                blacklisted_by_name_cids.add(cid)
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO contact_collector_remarks (collector_wxid, contact_id, remark, nickname, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(collector_wxid, contact_id) DO UPDATE SET
+                    remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE contact_collector_remarks.remark END,
+                    nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE contact_collector_remarks.nickname END,
+                    updated_at = excluded.updated_at
+                """,
+                (collector_wxid, cid, rem, nick, now),
+            )
+            is_op = cid in all_operator_wxids
+            conn.execute(
+                """
+                INSERT INTO contacts (
+                    account_id, contact_id, remark, nickname, is_self, role, role_locked, role_source, identity_state
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'active')
+                ON CONFLICT(account_id, contact_id) DO UPDATE SET
+                    remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
+                    nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE contacts.nickname END,
+                    role = CASE WHEN ? = 1 THEN 'platform' ELSE contacts.role END,
+                    role_locked = CASE WHEN ? = 1 THEN 1 ELSE contacts.role_locked END
+                """,
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    cid,
+                    rem,
+                    nick,
+                    "platform" if is_op else "unknown",
+                    1 if is_op else 0,
+                    "collector_seat" if is_op else "unknown",
+                    1 if is_op else 0,
+                    1 if is_op else 0,
+                ),
+            )
+
+        effective_bl_contacts = bl_contacts | blacklisted_by_name_cids
+
+        # 2. Upsert conversations & group members
+        def _resolve_conv(raw_cid: str, kind: str) -> tuple[str, str | None]:
+            rc = raw_cid.strip()
+            if kind == "group" or rc.endswith("@chatroom"):
+                return rc, None
+            if rc.startswith("priv:"):
+                parts = rc.split(":", 2)
+                peer = parts[2] if len(parts) == 3 else rc
+                return rc, peer
+            return f"priv:{collector_wxid}:{rc}", rc
+
+        for cv in payload.conversations:
+            raw_cid = (cv.conversation_id or "").strip()
+            if not raw_cid:
+                continue
+            ckind = "group" if raw_cid.endswith("@chatroom") else cv.kind
+            norm_cid, peer_cid = _resolve_conv(raw_cid, ckind)
+            title = (cv.title or "").strip()
+            if ckind == "group" and (norm_cid in bl_groups or (title and title.lower() in bl_names)):
+                dropped_blacklisted += 1
+                continue
+            if ckind == "private" and peer_cid and peer_cid in effective_bl_contacts:
+                dropped_blacklisted += 1
+                continue
+
+            if peer_cid and is_person_identifier(peer_cid):
+                is_op_peer = peer_cid in all_operator_wxids
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO contacts (
+                        account_id, contact_id, remark, nickname, is_self, role, role_locked, identity_state
+                    ) VALUES (?, ?, '', ?, 0, ?, ?, 'active')
+                    """,
+                    (CLOUD_SHARED_ACCOUNT_ID, peer_cid, title, "platform" if is_op_peer else "unknown", 1 if is_op_peer else 0),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO conversations (account_id, conversation_id, kind, title, collector_wxid, peer_contact_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE conversations.title END,
+                    collector_wxid = CASE WHEN conversations.collector_wxid = '' THEN excluded.collector_wxid ELSE conversations.collector_wxid END,
+                    peer_contact_id = COALESCE(conversations.peer_contact_id, excluded.peer_contact_id)
+                """,
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    norm_cid,
+                    ckind,
+                    title,
+                    collector_wxid if ckind == "private" else "",
+                    peer_cid,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO conversation_collectors (account_id, conversation_id, collector_wxid, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, conversation_id, collector_wxid) DO UPDATE SET last_seen_at = excluded.last_seen_at
+                """,
+                (CLOUD_SHARED_ACCOUNT_ID, norm_cid, collector_wxid, now, now),
+            )
+            if ckind == "group" and cv.members:
+                for mcid in cv.members:
+                    mc = (mcid or "").strip()
+                    if not mc or mc in effective_bl_contacts or not is_person_identifier(mc):
+                        continue
+                    is_op_m = mc in all_operator_wxids
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO contacts (account_id, contact_id, is_self, role, role_locked, identity_state)
+                        VALUES (?, ?, 0, ?, ?, 'active')
+                        """,
+                        (CLOUD_SHARED_ACCOUNT_ID, mc, "platform" if is_op_m else "unknown", 1 if is_op_m else 0),
+                    )
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO members (account_id, conversation_id, contact_id, provenance)
+                        VALUES (?, ?, ?, 'group_member')
+                        """,
+                        (CLOUD_SHARED_ACCOUNT_ID, norm_cid, mc),
+                    )
+
+        # 3. Ingest messages idempotently
+        for msg in payload.messages:
+            raw_cid = (msg.conversation_id or "").strip()
+            srv_id = (msg.server_id or "").strip()
+            if not raw_cid or not srv_id:
+                continue
+            ckind = "group" if raw_cid.endswith("@chatroom") else msg.conversation_kind
+            norm_cid, peer_cid = _resolve_conv(raw_cid, ckind)
+            sid = (msg.sender_id or "").strip() or None
+
+            if ckind == "group" and norm_cid in bl_groups:
+                dropped_blacklisted += 1
+                continue
+            if ckind == "private" and peer_cid and peer_cid in effective_bl_contacts:
+                dropped_blacklisted += 1
+                continue
+            if sid and sid in effective_bl_contacts and ckind == "private":
+                dropped_blacklisted += 1
+                continue
+
+            # Ensure conversation & sender rows exist for FK integrity
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO conversations (account_id, conversation_id, kind, title, collector_wxid, peer_contact_id)
+                VALUES (?, ?, ?, '', ?, ?)
+                """,
+                (CLOUD_SHARED_ACCOUNT_ID, norm_cid, ckind, collector_wxid if ckind == "private" else "", peer_cid),
+            )
+            conn.execute(
+                """
+                INSERT INTO conversation_collectors (account_id, conversation_id, collector_wxid, first_seen_at, last_seen_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, conversation_id, collector_wxid) DO UPDATE SET last_seen_at = excluded.last_seen_at
+                """,
+                (CLOUD_SHARED_ACCOUNT_ID, norm_cid, collector_wxid, now, now),
+            )
+            if sid and is_person_identifier(sid):
+                is_op_s = sid in all_operator_wxids
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO contacts (account_id, contact_id, is_self, role, role_locked, identity_state)
+                    VALUES (?, ?, 0, ?, ?, 'active')
+                    """,
+                    (CLOUD_SHARED_ACCOUNT_ID, sid, "platform" if is_op_s else "unknown", 1 if is_op_s else 0),
+                )
+                if ckind == "group":
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO members (account_id, conversation_id, contact_id, provenance)
+                        VALUES (?, ?, ?, 'observed_sender')
+                        """,
+                        (CLOUD_SHARED_ACCOUNT_ID, norm_cid, sid),
+                    )
+            if peer_cid and is_person_identifier(peer_cid):
+                is_op_p = peer_cid in all_operator_wxids
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO contacts (account_id, contact_id, is_self, role, role_locked, identity_state)
+                    VALUES (?, ?, 0, ?, ?, 'active')
+                    """,
+                    (CLOUD_SHARED_ACCOUNT_ID, peer_cid, "platform" if is_op_p else "unknown", 1 if is_op_p else 0),
+                )
+
+            enc_conv = norm_cid if norm_cid.startswith("priv:") else quote(norm_cid, safe="")
+            message_id = f"wx-cli:{enc_conv}:{srv_id}"
+            reply_to_mid = f"wx-cli:{enc_conv}:{msg.reply_to_server_id.strip()}" if msg.reply_to_server_id else None
+            norm_kind, norm_body = _normalize_pure_text_body(msg.kind, msg.body, msg.file_name)
+            raw_meta: dict[str, Any] = {"collector_wxid": collector_wxid, "server_id": srv_id}
+            if reply_to_mid:
+                raw_meta["reply_to"] = reply_to_mid
+            if msg.file_name:
+                raw_meta["file_name"] = _extract_safe_basename(msg.file_name)
+
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO messages (
+                    account_id, message_id, conversation_id, sender_id, sent_at,
+                    kind, body, reply_to, source_revision, revision, raw_json, ingested_by_wxid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    message_id,
+                    norm_cid,
+                    sid if norm_kind not in ("system", "revoke") else sid,
+                    msg.sent_at,
+                    norm_kind,
+                    norm_body,
+                    reply_to_mid,
+                    f"srv:{srv_id}",
+                    json.dumps(raw_meta, ensure_ascii=False),
+                    collector_wxid,
+                ),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                inserted_messages += 1
+                if ckind == "private" and peer_cid:
+                    touched_contacts.add(peer_cid)
+                elif ckind == "group":
+                    touched_groups.add(norm_cid)
+                    if sid:
+                        touched_contacts.add(sid)
+            else:
+                deduplicated_messages += 1
+
+        # 4. Stamp dirty_since on bound companies (works for BOTH real-time AND delayed older-timestamp backfills!)
+        if touched_contacts or touched_groups:
+            dirty_coids: set[str] = set()
+            if touched_contacts:
+                cph = ",".join("?" for _ in touched_contacts)
+                for r in conn.execute(
+                    f"SELECT DISTINCT company_id FROM company_contacts WHERE account_id = ? AND contact_id IN ({cph})",
+                    [CLOUD_SHARED_ACCOUNT_ID, *touched_contacts],
+                ).fetchall():
+                    dirty_coids.add(str(r["company_id"]))
+            if touched_groups:
+                gph = ",".join("?" for _ in touched_groups)
+                for r in conn.execute(
+                    f"""
+                    SELECT DISTINCT cc.company_id
+                    FROM members m
+                    JOIN company_contacts cc ON cc.account_id = m.account_id AND cc.contact_id = m.contact_id
+                    WHERE m.account_id = ? AND m.conversation_id IN ({gph})
+                    """,
+                    [CLOUD_SHARED_ACCOUNT_ID, *touched_groups],
+                ).fetchall():
+                    dirty_coids.add(str(r["company_id"]))
+            if dirty_coids:
+                dph = ",".join("?" for _ in dirty_coids)
+                conn.execute(
+                    f"""
+                    UPDATE companies
+                    SET dirty_since = COALESCE(dirty_since, ?),
+                        updated_at = ?
+                    WHERE account_id = ? AND company_id IN ({dph})
+                    """,
+                    [now, now, CLOUD_SHARED_ACCOUNT_ID, *dirty_coids],
+                )
+
+        # 5. Update collector push stats
+        prev_cnt = int(col_row["pushed_today_count"] or 0) if (col_row and col_row["pushed_today_date"] == today_iso) else 0
+        conn.execute(
+            """
+            UPDATE collector_accounts
+            SET last_push_at = CASE WHEN ? > 0 THEN ? ELSE last_push_at END,
+                pushed_today_count = ?,
+                pushed_today_date = ?,
+                updated_at = ?
+            WHERE collector_wxid = ?
+            """,
+            (inserted_messages, now, prev_cnt + inserted_messages, today_iso, now, collector_wxid),
+        )
+
+    return {
+        "inserted_messages": inserted_messages,
+        "deduplicated_messages": deduplicated_messages,
+        "dropped_blacklisted": dropped_blacklisted,
+        **policy_snap,
+    }
+
+
+
+def get_or_create_user_bind_token(
+    conn: sqlite3.Connection,
+    user_id: str,
+    *,
+    rotate: bool = False,
+) -> str:
+    """Return a persistent per-user self-service collector installation bind token (`bind_<secret>`)."""
+    uid = (user_id or "").strip()
+    if not uid:
+        raise ValueError("user_id_required")
+    now = _utc_now()
+    with atomic_transaction(conn):
+        if not rotate:
+            row = conn.execute(
+                "SELECT raw_token FROM cloud_user_bind_tokens WHERE user_id = ?",
+                (uid,),
+            ).fetchone()
+            if row is not None and str(row["raw_token"] or "").strip():
+                return str(row["raw_token"]).strip()
+        raw_tok = f"bind_{secrets.token_urlsafe(24)}"
+        th = _hash_collector_token(raw_tok)
+        conn.execute(
+            """
+            INSERT INTO cloud_user_bind_tokens (user_id, token_hash, raw_token, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                token_hash = excluded.token_hash,
+                raw_token = excluded.raw_token,
+                updated_at = excluded.updated_at
+            """,
+            (uid, th, raw_tok, now, now),
+        )
+    return raw_tok
+
+
+def authenticate_user_bind_token(
+    conn: sqlite3.Connection,
+    raw_bind_token: str | None,
+) -> dict[str, Any] | None:
+    tok = (raw_bind_token or "").strip()
+    if not tok:
+        return None
+    th = _hash_collector_token(tok)
+    row = conn.execute(
+        """
+        SELECT u.user_id, u.username, u.display_name, u.role, u.allowed_regions_json, u.active
+        FROM cloud_user_bind_tokens bt
+        JOIN cloud_users u ON u.user_id = bt.user_id
+        WHERE bt.token_hash = ? AND u.active = 1
+        """,
+        (th,),
+    ).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    try:
+        regs = json.loads(d.get("allowed_regions_json") or '["eu"]')
+        d["allowed_regions"] = [r for r in regs if r in VALID_REGIONS] or ["eu"]
+    except Exception:
+        d["allowed_regions"] = ["eu"]
+    return d
+
+
+def claim_collector_by_bind_token(
+    conn: sqlite3.Connection,
+    raw_bind_token: str,
+    *,
+    collector_wxid: str,
+    wechat_nickname: str = "",
+    default_region: str | None = None,
+    wechat_version: str = "",
+) -> tuple[dict[str, Any], str]:
+    """Self-service bind: authenticate user via `bind_token` and automatically bind `collector_wxid`."""
+    user_info = authenticate_user_bind_token(conn, raw_bind_token)
+    if user_info is None:
+        raise PermissionError("invalid_bind_token")
+    uid = str(user_info["user_id"])
+    user_disp = str(user_info["display_name"] or user_info["username"]).strip()
+    allowed_regs: list[str] = user_info["allowed_regions"]
+    eff_reg = normalize_region(default_region) if (default_region and default_region in allowed_regs) else allowed_regs[0]
+    nick_clean = (wechat_nickname or "").strip()
+    if nick_clean and nick_clean != user_disp:
+        seat_disp = f"{user_disp}（{nick_clean}）"
+    else:
+        seat_disp = user_disp or nick_clean or collector_wxid.strip()
+
+    col, raw_col_tok = register_or_update_collector(
+        conn,
+        collector_wxid=collector_wxid,
+        display_name=seat_disp[:64],
+        owner_user_id=uid,
+        default_region=eff_reg,
+        enabled=True,
+        rotate_token=True,
+    )
+    assert raw_col_tok is not None
+    if wechat_version.strip():
+        record_collector_heartbeat(
+            conn,
+            str(col["collector_wxid"]),
+            active_wechat_wxid=str(col["collector_wxid"]),
+            wechat_version=wechat_version.strip(),
+            collector_version="2.1.0",
+            wechat_unlocked=True,
+        )
+        refreshed = conn.execute(
+            """
+            SELECT c.*, COALESCE(u.display_name, '') AS owner_display_name
+            FROM collector_accounts c
+            LEFT JOIN cloud_users u ON u.user_id = c.owner_user_id
+            WHERE c.collector_wxid = ?
+            """,
+            (str(col["collector_wxid"]),),
+        ).fetchone()
+        if refreshed is not None:
+            col = dict(refreshed)
+    return col, raw_col_tok
+
+
+def purge_and_unbind_collector(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+) -> dict[str, Any]:
+    """Remediation for a mistakenly bound WeChat account:
+    Revoke & delete the collector seat and physically wipe all private chats (`priv:<wxid>:*`),
+    exclusive group chats, exclusive messages, FTS5 entries, and orphan contacts/companies
+    brought in solely by `collector_wxid`, while preserving shared business group chats.
+    """
+    from .blacklist import _wipe_conversation_rows
+
+    wxid = (collector_wxid or "").strip()
+    if not wxid:
+        raise ValueError("collector_wxid_required")
+
+    purged_priv_count = 0
+    purged_group_count = 0
+    purged_contact_count = 0
+    purged_company_count = 0
+
+    with atomic_transaction(conn):
+        candidate_contacts: set[str] = set()
+
+        # Collect contacts touched by this collector before wiping conversations
+        for r in conn.execute(
+            "SELECT contact_id FROM contact_collector_remarks WHERE collector_wxid = ?",
+            (wxid,),
+        ).fetchall():
+            if r["contact_id"]:
+                candidate_contacts.add(str(r["contact_id"]))
+
+        priv_rows = conn.execute(
+            """
+            SELECT conversation_id, peer_contact_id
+            FROM conversations
+            WHERE account_id = ?
+              AND (collector_wxid = ? OR conversation_id LIKE ?)
+            """,
+            (CLOUD_SHARED_ACCOUNT_ID, wxid, f"priv:{wxid}:%"),
+        ).fetchall()
+        for pr in priv_rows:
+            if pr["peer_contact_id"]:
+                candidate_contacts.add(str(pr["peer_contact_id"]))
+
+        # Groups linked to this collector
+        grp_rows = conn.execute(
+            """
+            SELECT conversation_id
+            FROM conversation_collectors
+            WHERE account_id = ? AND collector_wxid = ?
+            """,
+            (CLOUD_SHARED_ACCOUNT_ID, wxid),
+        ).fetchall()
+        exclusive_groups: list[str] = []
+        shared_groups: list[str] = []
+        for gr in grp_rows:
+            cid = str(gr["conversation_id"])
+            if cid.startswith("priv:"):
+                continue
+            other_cnt = conn.execute(
+                """
+                SELECT COUNT(*) FROM conversation_collectors
+                WHERE account_id = ? AND conversation_id = ? AND collector_wxid != ?
+                """,
+                (CLOUD_SHARED_ACCOUNT_ID, cid, wxid),
+            ).fetchone()[0]
+            if other_cnt == 0:
+                exclusive_groups.append(cid)
+            else:
+                shared_groups.append(cid)
+
+        for eg in exclusive_groups:
+            for mr in conn.execute(
+                "SELECT contact_id FROM members WHERE account_id = ? AND conversation_id = ?",
+                (CLOUD_SHARED_ACCOUNT_ID, eg),
+            ).fetchall():
+                if mr["contact_id"]:
+                    candidate_contacts.add(str(mr["contact_id"]))
+            for sr in conn.execute(
+                "SELECT DISTINCT sender_id FROM messages WHERE account_id = ? AND conversation_id = ? AND sender_id IS NOT NULL",
+                (CLOUD_SHARED_ACCOUNT_ID, eg),
+            ).fetchall():
+                if sr["sender_id"]:
+                    candidate_contacts.add(str(sr["sender_id"]))
+
+        # 1. Wipe all private conversations of this collector
+        for pr in priv_rows:
+            _wipe_conversation_rows(conn, CLOUD_SHARED_ACCOUNT_ID, str(pr["conversation_id"]))
+            purged_priv_count += 1
+
+        # 2. Wipe all groups exclusively collected by this collector
+        for eg in exclusive_groups:
+            _wipe_conversation_rows(conn, CLOUD_SHARED_ACCOUNT_ID, eg)
+            purged_group_count += 1
+
+        # 3. Detach from shared groups (preserving shared business group messages!)
+        for sg in shared_groups:
+            conn.execute(
+                "DELETE FROM conversation_collectors WHERE account_id = ? AND conversation_id = ? AND collector_wxid = ?",
+                (CLOUD_SHARED_ACCOUNT_ID, sg, wxid),
+            )
+
+        # 4. Wipe remarks, resync tasks, scoped blacklist, and collector seat itself
+        conn.execute("DELETE FROM contact_collector_remarks WHERE collector_wxid = ?", (wxid,))
+        conn.execute("DELETE FROM collector_resync_tasks WHERE collector_wxid = ?", (wxid,))
+        conn.execute("DELETE FROM sync_blacklist WHERE scope_collector_wxid = ?", (wxid,))
+        conn.execute("DELETE FROM collector_accounts WHERE collector_wxid = ?", (wxid,))
+
+        other_operator_wxids = {
+            str(r["collector_wxid"])
+            for r in conn.execute("SELECT collector_wxid FROM collector_accounts").fetchall()
+        }
+        candidate_contacts.add(wxid)
+        candidate_contacts -= other_operator_wxids
+
+        # 5. Scrub orphan contacts & orphan companies that have zero remaining messages/remarks/group memberships
+        affected_companies: set[str] = set()
+        for cid in sorted(candidate_contacts):
+            has_msg = conn.execute(
+                "SELECT 1 FROM messages WHERE account_id = ? AND sender_id = ? LIMIT 1",
+                (CLOUD_SHARED_ACCOUNT_ID, cid),
+            ).fetchone()
+            has_priv_peer = conn.execute(
+                "SELECT 1 FROM conversations WHERE account_id = ? AND peer_contact_id = ? LIMIT 1",
+                (CLOUD_SHARED_ACCOUNT_ID, cid),
+            ).fetchone()
+            has_rem = conn.execute(
+                "SELECT 1 FROM contact_collector_remarks WHERE contact_id = ? LIMIT 1",
+                (cid,),
+            ).fetchone()
+            has_grp_mem = conn.execute(
+                "SELECT 1 FROM members WHERE account_id = ? AND contact_id = ? LIMIT 1",
+                (CLOUD_SHARED_ACCOUNT_ID, cid),
+            ).fetchone()
+            if has_msg or has_priv_peer or has_rem or has_grp_mem:
+                continue
+
+            for cr in conn.execute(
+                "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                (CLOUD_SHARED_ACCOUNT_ID, cid),
+            ).fetchall():
+                affected_companies.add(str(cr["company_id"]))
+
+            for dep_tbl in (
+                "company_contacts",
+                "merchant_cards",
+                "merchant_todos",
+                "merchant_orders",
+                "merchant_followups",
+                "company_links",
+                "contact_profiles",
+                "contact_profile_Meta",
+                "manual_profiles",
+                "contact_scope_overrides",
+                "contact_name_evidence",
+                "contact_names",
+            ):
+                try:
+                    if dep_tbl == "company_links":
+                        conn.execute(
+                            "DELETE FROM company_links WHERE account_id = ? AND (primary_contact_id = ? OR member_contact_id = ?)",
+                            (CLOUD_SHARED_ACCOUNT_ID, cid, cid),
+                        )
+                    else:
+                        conn.execute(
+                            f'DELETE FROM "{dep_tbl}" WHERE account_id = ? AND contact_id = ?',
+                            (CLOUD_SHARED_ACCOUNT_ID, cid),
+                        )
+                except sqlite3.OperationalError:
+                    pass
+
+            del_cur = conn.execute(
+                "DELETE FROM contacts WHERE account_id = ? AND contact_id = ?",
+                (CLOUD_SHARED_ACCOUNT_ID, cid),
+            )
+            if del_cur.rowcount and del_cur.rowcount > 0 and cid != wxid:
+                purged_contact_count += 1
+
+        for coid in sorted(affected_companies):
+            rem_cnt = conn.execute(
+                "SELECT COUNT(*) FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                (CLOUD_SHARED_ACCOUNT_ID, coid),
+            ).fetchone()[0]
+            if rem_cnt == 0:
+                del_co = conn.execute(
+                    "DELETE FROM companies WHERE account_id = ? AND company_id = ?",
+                    (CLOUD_SHARED_ACCOUNT_ID, coid),
+                )
+                if del_co.rowcount and del_co.rowcount > 0:
+                    purged_company_count += 1
+
+    return {
+        "ok": True,
+        "collector_wxid": wxid,
+        "purged_private_conversations": purged_priv_count,
+        "purged_exclusive_groups": purged_group_count,
+        "purged_contacts": purged_contact_count,
+        "purged_companies": purged_company_count,
+    }

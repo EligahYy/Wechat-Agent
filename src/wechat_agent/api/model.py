@@ -7,6 +7,7 @@ from uuid import uuid4
 from fastapi import APIRouter,Request,Query
 from pydantic import BaseModel,ConfigDict,Field,StrictInt
 from ..accounts import authorize_account
+from ..cloud.auth import require_cloud_admin
 from ..model.credentials import CredentialStore
 from ..model.contracts import ModelCallError
 from ..model.settings import ModelSettingsUpdate,read_saved,public_settings,save_settings
@@ -26,7 +27,10 @@ class RevealRequest(BaseModel):
     account_id:str=Field(min_length=1,max_length=512)
 
 def store(request):return request.app.state.services.credential_store or CredentialStore()
-def authorize(conn,request,account):authorize_account(conn,request.app.state.settings,request.app.state.services,account)
+def authorize(conn,request,account,*,admin_only_in_cloud=False):
+    authorize_account(conn,request.app.state.settings,request.app.state.services,account)
+    if admin_only_in_cloud and getattr(request.app.state.settings,'is_cloud_mode',False):
+        require_cloud_admin(request)
 
 @router.get('/api/model')
 def get_model(request:Request,account_id:str=Query(min_length=1,max_length=512)):
@@ -40,7 +44,7 @@ def get_model(request:Request,account_id:str=Query(min_length=1,max_length=512))
 def put_model(request:Request,body:ModelSettingsUpdate):
     try:
         with closing(open_existing_db(request.app.state.database_path)) as conn:
-            authorize(conn,request,body.account_id)
+            authorize(conn,request,body.account_id,admin_only_in_cloud=True)
             return save_settings(conn,body,store(request))
     except ModelCallError as error:raise OperationError(error.code,503) from None
     except sqlite3.Error:raise OperationError('model_settings_write_failed',503) from None
@@ -50,7 +54,7 @@ def reveal_model_key(request:Request,body:RevealRequest):
     try:
         with closing(open_existing_db(request.app.state.database_path,readonly=True)) as conn,conn:
             conn.execute('BEGIN')
-            authorize(conn,request,body.account_id)
+            authorize(conn,request,body.account_id,admin_only_in_cloud=True)
             saved,_=read_saved(conn,body.account_id)
         if saved is None or not saved.get('credential_ref'):
             raise OperationError('model_config_missing',404)
@@ -69,7 +73,7 @@ def check_model(request:Request,body:CheckRequest):
     identifier=str(uuid4());now=time.time()
     try:
         with closing(open_existing_db(request.app.state.database_path)) as conn:
-            authorize(conn,request,body.account_id)
+            authorize(conn,request,body.account_id,admin_only_in_cloud=True)
             with transaction(conn):
                 saved,version=read_saved(conn,body.account_id)
                 if saved is None or version!=body.expected_version:raise OperationError('model_version_conflict',409)
@@ -92,6 +96,6 @@ from ..model.budget import BudgetReview,review_budget
 def confirm_budget(request:Request,body:BudgetReview):
     try:
         with closing(open_existing_db(request.app.state.database_path)) as conn:
-            authorize(conn,request,body.account_id)
+            authorize(conn,request,body.account_id,admin_only_in_cloud=True)
             return review_budget(conn,body)
     except sqlite3.Error:raise OperationError('model_settings_write_failed',503) from None

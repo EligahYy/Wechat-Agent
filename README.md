@@ -1,8 +1,8 @@
 # 半托头程CRM (`v1.0.1`)
 
-面向欧区半托管头程备货运营的本地 macOS 桌面微信跟进工作台（Local Edition `v1.0.1`，SQLite `Schema 42`）。通过只读采集本机桌面微信消息，以**客户公司（Company）**为核心聚合跨私聊与多对接群上下文、管理多店铺与多沟通人、跟进 `EU-FH` 备货批次，并由增量会话路由与 4 步受控业务跟进 Agent 自动维护滚动记忆与行动待办；不代发任何外部消息。
+面向欧区半托管头程备货运营的本地 macOS 桌面微信跟进工作台（Local Edition `v1.0.1`，SQLite `Schema 44`）。通过只读采集本机桌面微信消息，以**客户公司（Company）**为核心聚合跨私聊与多对接群上下文、管理多店铺与多沟通人、跟进 `EU-FH` 备货批次，并由增量会话路由与 4 步受控业务跟进 Agent 自动维护滚动记忆与行动待办；不代发任何外部消息。
 
-## 核心工作台架构（Schema 42）
+## 核心工作台架构（Schema 44）
 
 - **左侧四栏导航（支持一键折叠/展开记忆）**：
   1. **`跟进待办`**：聚焦每日待办清零，按业务动作分为 **`待响应`**、**`破冰与触达`**、**`报价攻坚`**、**`核单与老客`**、**`全部`** 五个场景页签，支持一键完成、记结果、顺延排期、转入`等价卡`池及 **`价卡更新推进`** 0-Token 批量触达。
@@ -20,7 +20,7 @@
 
 ## 快速开始（macOS 本机一键部署与启动）
 
-首次在新 Mac 上初始化环境、编译本机 `wx-cli`（`0.7.4+wechat-agent.2`）、构建前端静态资源并迁移本地 SQLite 数据库至 `Schema 42`：
+首次在新 Mac 上初始化环境、编译本机 `wx-cli`（`0.7.4+wechat-agent.2`）、构建前端静态资源并迁移本地 SQLite 数据库至 `Schema 44`：
 
 ```bash
 bash scripts/deploy-local.sh
@@ -42,7 +42,7 @@ src/wechat_agent/
   v2/                核心业务层：
                        companies_service.py  公司档案/店铺/备货/待办/合并/同群身份治理与启动自愈
                        rolling_engine.py     0-Token 离线信号基线 + L1 增量会话路由 + Agent 优先级队列
-                       business_agent.py     Schema 42 四步受控公司级业务跟进 Agent 与只读查证工具
+                       business_agent.py     Schema 44 四步受控公司级业务跟进 Agent 与只读查证工具
                        auto_pipeline.py      单飞后台自动同步与 Agent 串行协调器
                        effective_comm.py     有效沟通判定、买手工作豁免与表情/验证语降噪
                        shipment_scanner.py   EU-FH 平台单号提取与渠道标准化

@@ -2,6 +2,7 @@
 
 import json
 
+from .cloud.regions import CLOUD_SHARED_ACCOUNT_ID
 from .source.probe import SourceConfig
 
 
@@ -12,6 +13,8 @@ class AccountError(Exception):
 
 
 def selected_account(conn, settings, services):
+    if getattr(settings, "run_mode", "local") == "cloud":
+        return CLOUD_SHARED_ACCOUNT_ID
     binding = None
     if settings.source_config:
         try:

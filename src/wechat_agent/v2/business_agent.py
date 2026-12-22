@@ -44,6 +44,7 @@ from .companies_service import (
 from .company_links import atomic_transaction
 from .effective_comm import is_bare_visual_noise, is_buyer_merchandising_only_message, is_buyer_merchandising_todo, is_friend_verify_only, is_trivial_noise_message
 from .follow_up_rules import VALID_STAGES, normalize_stage
+from ..cloud.regions import extract_regional_orders, normalize_region, normalize_regional_channel
 from .shipment_scanner import extract_eu_fh_orders, normalize_channel
 from .summarizer import extract_json
 
@@ -705,8 +706,36 @@ def resolve_company_rooms(
         for gid in candidate_groups
         if gid in verified_dedicated or gid in spoke_set or gid in mentioned_multi
     ]
-    all_rooms = list(dict.fromkeys([*cids, *kept_groups]))
+    priv_rooms: list[str] = []
+    if cids:
+        conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        cph_p = ",".join("?" for _ in cids)
+        if "peer_contact_id" in conv_cols:
+            for pr in conn.execute(
+                f"SELECT conversation_id FROM conversations WHERE account_id = ? AND kind = 'private' AND peer_contact_id IN ({cph_p})",
+                [account_id, *cids],
+            ).fetchall():
+                priv_rooms.append(str(pr["conversation_id"]))
+        for cid_item in cids:
+            for pr2 in conn.execute(
+                "SELECT conversation_id FROM conversations WHERE account_id = ? AND kind = 'private' AND conversation_id LIKE ?",
+                (account_id, f"priv:%:{cid_item}"),
+            ).fetchall():
+                priv_rooms.append(str(pr2["conversation_id"]))
+    all_rooms = list(dict.fromkeys([*cids, *priv_rooms, *kept_groups]))
     return all_rooms, (multi_groups & set(kept_groups))
+
+
+def load_operator_wxids(conn: sqlite3.Connection) -> dict[str, str]:
+    try:
+        rows = conn.execute("SELECT collector_wxid, display_name FROM collector_accounts").fetchall()
+        return {
+            str(r["collector_wxid"]): str(r["display_name"] or r["collector_wxid"])
+            for r in rows
+            if r["collector_wxid"]
+        }
+    except sqlite3.OperationalError:
+        return {}
 
 
 def filter_company_visible_rows(
@@ -787,21 +816,30 @@ def filter_company_visible_rows(
     return out
 
 
-def _format_msg_row(r: sqlite3.Row, cids_set: set[str], *, max_chars: int = MAX_MSG_CHARS) -> dict[str, str] | None:
+def _format_msg_row(
+    r: sqlite3.Row,
+    cids_set: set[str],
+    *,
+    max_chars: int = MAX_MSG_CHARS,
+    operator_map: dict[str, str] | None = None,
+    is_new_delta: bool | None = None,
+) -> dict[str, Any] | None:
     body = str(r["body"] or "").strip()
     rkind = str(r["kind"] or "text")
     if is_bare_visual_noise(body, rkind):
         return None
     if not body:
         body = f"[{rkind}消息]"
-    if r["is_self"]:
-        speaker_tag = "我方"
-    elif str(r["sender_id"] or "") in cids_set:
+    sid_val = str(r["sender_id"] or "")
+    if r["is_self"] or (operator_map and sid_val in operator_map):
+        op_nm = operator_map.get(sid_val, "") if operator_map else ""
+        speaker_tag = f"我方({op_nm})" if op_nm else "我方"
+    elif sid_val in cids_set:
         nm = (
             str(r["custom_remark"] or "").strip()
             or str(r["remark"] or "").strip()
             or str(r["nickname"] or "").strip()
-            or str(r["sender_id"])
+            or sid_val
         )
         speaker_tag = f"商家:{nm}"
     elif r["role"] == "platform":
@@ -809,13 +847,16 @@ def _format_msg_row(r: sqlite3.Row, cids_set: set[str], *, max_chars: int = MAX_
     else:
         speaker_tag = "服务商/群友"
     room_tag = "私聊" if r["conv_kind"] == "private" else f"群:{r['conv_title'] or r['conversation_id']}"
-    return {
+    item_out: dict[str, Any] = {
         "msg_id": str(r["message_id"]),
         "time": str(r["sent_at"] or ""),
         "room": room_tag,
         "speaker": speaker_tag,
         "text": body[:max_chars],
     }
+    if is_new_delta is not None:
+        item_out["is_new"] = bool(is_new_delta)
+    return item_out
 
 
 def _load_recent_operator_logs(conn: sqlite3.Connection, account_id: str, company_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
@@ -908,7 +949,7 @@ def _execute_agent_tool(
         )
         formatted = []
         for r in visible[-lim:]:
-            fm = _format_msg_row(r, cids_set)
+            fm = _format_msg_row(r, cids_set, operator_map=load_operator_wxids(conn))
             if fm:
                 seen_ids.add(fm["msg_id"])
                 formatted.append(fm)
@@ -971,7 +1012,7 @@ def _execute_agent_tool(
         )
         formatted = []
         for r in visible:
-            fm = _format_msg_row(r, cids_set)
+            fm = _format_msg_row(r, cids_set, operator_map=load_operator_wxids(conn))
             if fm:
                 seen_ids.add(fm["msg_id"])
                 formatted.append(fm)
@@ -1095,22 +1136,136 @@ def _build_company_snapshot(
         ).fetchall()
         return [], list(reversed(r_desc))
 
+    def _fetch_rooms_split_before_ts(
+        rooms_subset: list[str],
+        *,
+        pre_lim: int,
+        delta_lim: int,
+        split_ts: str,
+    ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+        if not rooms_subset:
+            return [], []
+        sub_ph = ",".join("?" for _ in rooms_subset)
+        p_desc = conn.execute(
+            f"""
+            SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+                   v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
+                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+            FROM messages m
+            JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
+            LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+            WHERE m.account_id = ? AND m.conversation_id IN ({sub_ph})
+              AND m.kind NOT IN ('system', 'revoke')
+              AND julianday(m.sent_at) < julianday(?)
+            ORDER BY julianday(m.sent_at) DESC, m.message_id DESC
+            LIMIT ?
+            """,
+            [account_id, *rooms_subset, split_ts, pre_lim],
+        ).fetchall()
+        d_asc = conn.execute(
+            f"""
+            SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+                   v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
+                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+            FROM messages m
+            JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
+            LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+            WHERE m.account_id = ? AND m.conversation_id IN ({sub_ph})
+              AND m.kind NOT IN ('system', 'revoke')
+              AND julianday(m.sent_at) >= julianday(?)
+            ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
+            LIMIT ?
+            """,
+            [account_id, *rooms_subset, split_ts, delta_lim],
+        ).fetchall()
+        return list(reversed(p_desc)), list(d_asc)
+
+    operator_map = load_operator_wxids(conn)
+    co_region = normalize_region(str(co_dict.get("region") or "eu"))
+    msg_cols_snap = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    has_ingest_seq = "ingest_seq" in msg_cols_snap and "last_analyzed_ingest_seq" in co_dict
     last_analyzed_at = None if trigger in ("manual_refresh", "stranded_heal") else co_dict.get("last_analyzed_at")
+    last_analyzed_seq = 0 if trigger in ("manual_refresh", "stranded_heal") else int(co_dict.get("last_analyzed_ingest_seq") or 0)
+
+    max_room_ingest_seq = 0
+    unseen_msg_ids: set[str] = set()
+    max_inbound_seq_by_cid: dict[str, int] = {}
+    max_any_inbound_seq = 0
+    backfill_split_ts: str | None = None
+
+    if has_ingest_seq and all_rooms:
+        max_room_ingest_seq = int(
+            conn.execute(
+                f"SELECT COALESCE(MAX(ingest_seq), 0) FROM messages WHERE account_id = ? AND conversation_id IN ({rph}) AND kind NOT IN ('system', 'revoke')",
+                [account_id, *all_rooms],
+            ).fetchone()[0]
+        )
+        unseen_raw = conn.execute(
+            f"""
+            SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+                   COALESCE(m.ingest_seq, 0) AS ingest_seq, c.is_self, c.role
+            FROM messages m
+            LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+            WHERE m.account_id = ? AND m.conversation_id IN ({rph})
+              AND m.kind NOT IN ('system', 'revoke')
+              AND COALESCE(m.ingest_seq, 0) > ?
+            ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
+            """,
+            [account_id, *all_rooms, last_analyzed_seq],
+        ).fetchall()
+        vis_unseen = filter_company_visible_rows(
+            conn, account_id, unseen_raw, cids_set=cids_set, aliases=aliases, multi_groups=multi_groups
+        )
+        for ur in vis_unseen:
+            umid = str(ur["message_id"])
+            useq = int(ur["ingest_seq"] or 0)
+            usid = str(ur["sender_id"] or "")
+            unseen_msg_ids.add(umid)
+            if (
+                usid in cids_set
+                and not is_bare_visual_noise(str(ur["body"] or ""), str(ur["kind"] or "text"))
+                and not is_friend_verify_only(str(ur["body"] or ""))
+            ):
+                if useq > max_inbound_seq_by_cid.get(usid, 0):
+                    max_inbound_seq_by_cid[usid] = useq
+                if useq > max_any_inbound_seq:
+                    max_any_inbound_seq = useq
+        if last_analyzed_seq > 0 and last_analyzed_at and vis_unseen:
+            earliest_unseen = str(vis_unseen[0]["sent_at"] or "")
+            la_dt = _parse_iso_dt(str(last_analyzed_at))
+            eu_dt = _parse_iso_dt(earliest_unseen)
+            if earliest_unseen and la_dt is not None and eu_dt is not None and eu_dt <= la_dt:
+                backfill_split_ts = earliest_unseen
+
     # Fetch dedicated rooms (1:1 private + dedicated groups) SEPARATELY from multi_groups so busy public groups NEVER crowd out dedicated chats!
-    pri_pre, pri_delta = _fetch_rooms_pre_and_delta(
-        primary_rooms,
-        pre_lim=PRE_CONTEXT_LIMIT * 2,
-        delta_lim=DELTA_MSG_LIMIT * 2,
-        full_lim=55,
-        watermark=last_analyzed_at,
-    )
-    mul_pre_raw, mul_delta_raw = _fetch_rooms_pre_and_delta(
-        multi_rooms_list,
-        pre_lim=PRE_CONTEXT_LIMIT * 6,
-        delta_lim=DELTA_MSG_LIMIT * 6,
-        full_lim=240,
-        watermark=last_analyzed_at,
-    )
+    if backfill_split_ts:
+        pri_pre, pri_delta = _fetch_rooms_split_before_ts(
+            primary_rooms,
+            pre_lim=PRE_CONTEXT_LIMIT * 2,
+            delta_lim=DELTA_MSG_LIMIT * 2,
+            split_ts=backfill_split_ts,
+        )
+        mul_pre_raw, mul_delta_raw = _fetch_rooms_split_before_ts(
+            multi_rooms_list,
+            pre_lim=PRE_CONTEXT_LIMIT * 6,
+            delta_lim=DELTA_MSG_LIMIT * 6,
+            split_ts=backfill_split_ts,
+        )
+    else:
+        pri_pre, pri_delta = _fetch_rooms_pre_and_delta(
+            primary_rooms,
+            pre_lim=PRE_CONTEXT_LIMIT * 2,
+            delta_lim=DELTA_MSG_LIMIT * 2,
+            full_lim=55,
+            watermark=last_analyzed_at,
+        )
+        mul_pre_raw, mul_delta_raw = _fetch_rooms_pre_and_delta(
+            multi_rooms_list,
+            pre_lim=PRE_CONTEXT_LIMIT * 6,
+            delta_lim=DELTA_MSG_LIMIT * 6,
+            full_lim=240,
+            watermark=last_analyzed_at,
+        )
     mul_visible = filter_company_visible_rows(
         conn,
         account_id,
@@ -1151,8 +1306,32 @@ def _build_company_snapshot(
                 ]
                 delta_truncated = len(all_visible_delta) > len(visible_delta)
 
-    pre_lines = [fm for r in visible_pre if (fm := _format_msg_row(r, cids_set)) is not None]
-    delta_lines = [fm for r in visible_delta if (fm := _format_msg_row(r, cids_set)) is not None]
+    pre_lines = [
+        fm
+        for r in visible_pre
+        if (
+            fm := _format_msg_row(
+                r,
+                cids_set,
+                operator_map=operator_map,
+                is_new_delta=(str(r["message_id"]) in unseen_msg_ids) if unseen_msg_ids else None,
+            )
+        )
+        is not None
+    ]
+    delta_lines = [
+        fm
+        for r in visible_delta
+        if (
+            fm := _format_msg_row(
+                r,
+                cids_set,
+                operator_map=operator_map,
+                is_new_delta=(str(r["message_id"]) in unseen_msg_ids) if unseen_msg_ids else True,
+            )
+        )
+        is not None
+    ]
 
     if delta_truncated and visible_delta:
         raw_max_delta_ts = _max_utc_ts(str(visible_delta[-1]["sent_at"] or ""))
@@ -1166,17 +1345,23 @@ def _build_company_snapshot(
         *(str(r["sent_at"] or "") for r in visible_delta),
     )
 
+    eval_new_rows = (
+        [r for r in visible_delta if str(r["message_id"]) in unseen_msg_ids]
+        if (backfill_split_ts and unseen_msg_ids)
+        else visible_delta
+    )
     inbound_merchant_msg = any(
         str(r["sender_id"] or "") in cids_set
         and not is_bare_visual_noise(str(r["body"] or ""), str(r["kind"] or "text"))
         and not is_friend_verify_only(str(r["body"] or ""))
-        for r in visible_delta
+        for r in eval_new_rows
     )
     outbound_self_ts = max(
         (
             str(r["sent_at"] or "")
-            for r in visible_delta
-            if bool(r["is_self"]) and not is_bare_visual_noise(str(r["body"] or ""), str(r["kind"] or "text"))
+            for r in eval_new_rows
+            if (bool(r["is_self"]) or str(r["sender_id"] or "") in operator_map)
+            and not is_bare_visual_noise(str(r["body"] or ""), str(r["kind"] or "text"))
         ),
         default="",
     )
@@ -1198,7 +1383,7 @@ def _build_company_snapshot(
     open_ai_todos = [
         dict(r)
         for r in conn.execute(
-            "SELECT todo_id, kind, title, reason, due_date, due_snoozed_by_user, updated_at FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai'",
+            "SELECT * FROM company_todos WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai'",
             (account_id, company_id),
         ).fetchall()
     ]
@@ -1232,13 +1417,13 @@ def _build_company_snapshot(
         )
 
     new_delta_eu_fh: set[str] = set()
-    for r in visible_delta:
-        for ord_no in extract_eu_fh_orders(str(r["body"] or "")):
+    for r in eval_new_rows:
+        for ord_no in extract_regional_orders(str(r["body"] or ""), co_region):
             new_delta_eu_fh.add(ord_no)
 
     substantive_delta_rows = [
         r
-        for r in visible_delta
+        for r in eval_new_rows
         if not is_bare_visual_noise(str(r["body"] or ""), str(r["kind"] or "text"))
         and not is_friend_verify_only(str(r["body"] or ""))
     ]
@@ -1251,15 +1436,27 @@ def _build_company_snapshot(
         and outbound_self_ts
         and not new_delta_eu_fh
         and all(
-            str(r["conv_kind"] or "") == "private" and bool(r["is_self"])
+            str(r["conv_kind"] or "") == "private"
+            and (bool(r["is_self"]) or str(r["sender_id"] or "") in operator_map)
             for r in substantive_delta_rows
         )
         and any(outbound_self_ts >= str(td.get("updated_at") or "") for td in open_campaign_or_icebreak)
     )
 
+    memory_doc = None
+    if "memory_doc_json" in co_dict:
+        from .memory_ledger import load_company_memory_doc
+
+        memory_doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True, persist_bootstrap=False)
+
     return {
         "status": "ok",
         "trigger": trigger,
+        "region": co_region,
+        "memory_doc": memory_doc,
+        "max_room_ingest_seq": max_room_ingest_seq,
+        "max_inbound_seq_by_cid": max_inbound_seq_by_cid,
+        "max_any_inbound_seq": max_any_inbound_seq,
         "co": co_dict,
         "cids": cids,
         "cids_set": cids_set,
@@ -1669,9 +1866,18 @@ def _apply_short_circuit_or_commit(
             str(snap.get("latest_visible_ts") or ""),
         )
 
+    max_seq_adv = max(int(co.get("last_analyzed_ingest_seq") or 0), int(snap.get("max_room_ingest_seq") or 0))
+    has_seq_cols = "last_analyzed_ingest_seq" in co_keys and "dirty_since" in co_keys
+
     if short_circuit == "empty_delta":
         with atomic_transaction(conn):
-            if watermark_advance and watermark_advance != (co.get("last_analyzed_at") or ""):
+            next_wm_e = watermark_advance or co.get("last_analyzed_at")
+            if has_seq_cols:
+                conn.execute(
+                    "UPDATE companies SET last_analyzed_at = COALESCE(?, last_analyzed_at), last_analyzed_ingest_seq = ?, dirty_since = NULL, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                    (next_wm_e, max_seq_adv, now, account_id, company_id),
+                )
+            elif watermark_advance and watermark_advance != (co.get("last_analyzed_at") or ""):
                 conn.execute(
                     "UPDATE companies SET last_analyzed_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ?",
                     (watermark_advance, now, account_id, company_id),
@@ -1681,8 +1887,9 @@ def _apply_short_circuit_or_commit(
     if short_circuit == "stranded_no_messages":
         with atomic_transaction(conn):
             if "followup_mode" in co_keys:
+                ds_sql = ", dirty_since = NULL" if has_seq_cols else ""
                 conn.execute(
-                    "UPDATE companies SET followup_mode = 'dormant', next_review_at = NULL, pending_agent_trigger = '', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                    f"UPDATE companies SET followup_mode = 'dormant', next_review_at = NULL, pending_agent_trigger = ''{ds_sql}, updated_at = ? WHERE account_id = ? AND company_id = ?",
                     (now, account_id, company_id),
                 )
         return {"updated": False, "reason": "stranded_no_messages", "steps_used": 0}
@@ -1728,29 +1935,32 @@ def _apply_short_circuit_or_commit(
                             (now, now, account_id, td["todo_id"]),
                         )
             wm = watermark_advance or now
+            pc_seq_sql = ", last_analyzed_ingest_seq = ?, dirty_since = NULL" if has_seq_cols else ""
+            pc_seq_vals = [max_seq_adv] if has_seq_cols else []
             conn.execute(
-                """
+                f"""
                 UPDATE companies
                 SET followup_mode = 'price_card_pool',
                     next_review_at = NULL,
                     pending_agent_trigger = '',
                     last_message_at = COALESCE(MAX(last_message_at, ?), last_message_at, ?),
                     last_analyzed_at = ?,
-                    updated_at = ?
+                    updated_at = ?{pc_seq_sql}
                 WHERE account_id = ? AND company_id = ?
                 """,
-                (snap.get("latest_visible_ts") or None, snap.get("latest_visible_ts") or None, wm, now, account_id, company_id),
+                (snap.get("latest_visible_ts") or None, snap.get("latest_visible_ts") or None, wm, now, *pc_seq_vals, account_id, company_id),
             )
         return {"updated": False, "reason": "price_card_outbound_only", "steps_used": 0}
 
     if short_circuit == "silence_cap_parked":
         with atomic_transaction(conn):
+            sc_ds_sql = ", dirty_since = NULL" if has_seq_cols else ""
             conn.execute(
-                """
+                f"""
                 UPDATE companies
                 SET followup_mode = 'price_card_pool',
                     next_review_at = NULL,
-                    pending_agent_trigger = '',
+                    pending_agent_trigger = ''{sc_ds_sql},
                     updated_at = ?
                 WHERE account_id = ? AND company_id = ?
                 """,
@@ -1763,6 +1973,164 @@ def _apply_short_circuit_or_commit(
     trigger = str(snap["trigger"])
     inbound_merchant_msg = bool(snap["inbound_merchant_msg"])
     consumed_wm = watermark_advance or now
+
+    # Fast-path A: `noop` zero-drift commit (leaves memory_doc_json byte-identical!)
+    if isinstance(commit_out, dict) and commit_out.get("action") == "noop":
+        res_ids = [str(x) for x in (commit_out.get("resolve_todo_ids") or []) if x]
+        with atomic_transaction(conn):
+            if res_ids:
+                tph = ",".join("?" for _ in res_ids)
+                conn.execute(
+                    f"UPDATE company_todos SET status = 'done', completion_note = 'Agent检测到对话已跟进闭环', completed_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ? AND source = 'ai' AND status = 'open' AND todo_id IN ({tph})",
+                    [now, now, account_id, company_id, *res_ids],
+                )
+            seq_sql = ", last_analyzed_ingest_seq = ?, dirty_since = NULL" if has_seq_cols else ""
+            seq_vals = [max_seq_adv] if has_seq_cols else []
+            pend_sql = ", pending_agent_trigger = ''" if "pending_agent_trigger" in co_keys else ""
+            conn.execute(
+                f"UPDATE companies SET last_message_at = COALESCE(?, last_message_at), last_analyzed_at = ?, updated_at = ?{seq_sql}{pend_sql} WHERE account_id = ? AND company_id = ?",
+                (snap.get("latest_visible_ts") or None, consumed_wm, now, *seq_vals, account_id, company_id),
+            )
+        return {"updated": True, "reason": "noop", "company_id": company_id}
+
+    # Fast-path B: `MemoryPatchPayload` (`action == 'patch'`) structured CompanyMemoryDoc & unlimited slot todos
+    from .memory_ledger import (
+        MemoryPatchPayload,
+        compact_memory_doc,
+        load_company_memory_doc,
+        save_company_memory_doc,
+        sync_threads_to_unlimited_ai_todos,
+    )
+
+    if isinstance(commit_out, MemoryPatchPayload):
+        with atomic_transaction(conn):
+            doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True)
+            cargo_locks_p: dict[str, bool] = json.loads(co.get("cargo_locks_json") or "{}") if "cargo_locks_json" in co_keys else {}
+
+            if commit_out.resolve_todo_ids:
+                tph = ",".join("?" for _ in commit_out.resolve_todo_ids)
+                conn.execute(
+                    f"UPDATE company_todos SET status = 'done', completion_note = 'Agent检测到对话已跟进闭环', completed_at = ?, updated_at = ? WHERE account_id = ? AND company_id = ? AND source = 'ai' AND status = 'open' AND todo_id IN ({tph})",
+                    [now, now, account_id, company_id, *commit_out.resolve_todo_ids],
+                )
+
+            if commit_out.profile_patch is not None:
+                pp = commit_out.profile_patch
+                if pp.contact_roles:
+                    doc.profile.contact_roles.extend(pp.contact_roles)
+                if pp.cargo_traits:
+                    doc.profile.cargo_traits.extend(pp.cargo_traits)
+                if pp.operation_constraints:
+                    doc.profile.operation_constraints.extend(pp.operation_constraints)
+                for pfield in ("target_markets", "preferred_channels", "cargo_category", "typical_volume"):
+                    if cargo_locks_p.get(pfield):
+                        setattr(doc.profile, pfield, clean_cargo_value(co.get(pfield), 80))
+                    else:
+                        new_pf_val = clean_cargo_value(getattr(pp, pfield, ""), 80)
+                        if new_pf_val:
+                            setattr(doc.profile, pfield, new_pf_val)
+            else:
+                for pfield in ("target_markets", "preferred_channels", "cargo_category", "typical_volume"):
+                    if cargo_locks_p.get(pfield):
+                        setattr(doc.profile, pfield, clean_cargo_value(co.get(pfield), 80))
+
+            if commit_out.quote_upserts:
+                doc.quote_matrix.extend(commit_out.quote_upserts)
+
+            existing_threads_by_tk = {th.topic_key: th for th in doc.active_threads}
+            for uth in commit_out.upsert_threads:
+                prev_th = existing_threads_by_tk.get(uth.topic_key)
+                if prev_th is not None and prev_th.operator_gate.last_action and not uth.operator_gate.last_action:
+                    uth.operator_gate = prev_th.operator_gate
+                existing_threads_by_tk[uth.topic_key] = uth
+
+            closed_tks: set[str] = set()
+            for cth in commit_out.close_threads:
+                closed_tks.add(cth.topic_key)
+                existing_threads_by_tk.pop(cth.topic_key, None)
+                if not cth.closed_at:
+                    cth.closed_at = today_iso
+                doc.recent_outcomes.append(cth)
+
+            doc.active_threads = list(existing_threads_by_tk.values())
+            if commit_out.ui_digest.strip():
+                doc.ui_digest = clean_rolling_memory_text(commit_out.ui_digest, 220)
+
+            doc = compact_memory_doc(doc, bound_contact_ids=snap["cids_set"])
+
+            next_stage_p = str(co["stage"])
+            if not co["stage_locked"] and commit_out.recommended_stage in VALID_STAGES:
+                cand_st = normalize_stage(commit_out.recommended_stage)
+                has_ord_p = co["stage"] == "已下单" or bool(snap["new_delta_eu_fh"])
+                next_stage_p = "已下单" if (has_ord_p and cand_st not in ("已下单", "暂缓")) else cand_st
+
+            open_todo_cnt = sync_threads_to_unlimited_ai_todos(
+                conn,
+                account_id,
+                company_id,
+                doc,
+                primary_contact_id=co.get("primary_contact_id"),
+                next_stage=next_stage_p,
+                max_inbound_merchant_seq_by_contact=snap.get("max_inbound_seq_by_cid") or {},
+                max_any_inbound_merchant_seq=int(snap.get("max_any_inbound_seq") or 0),
+                closed_topic_keys=closed_tks,
+                seen_msg_ids=seen_msg_ids,
+            )
+
+            save_company_memory_doc(conn, account_id, company_id, doc)
+
+            proj_mem = clean_rolling_memory_text(doc.ui_digest, 400) or clean_rolling_memory_text(co.get("rolling_memory") or "", 400)
+            latest_q = doc.quote_matrix[-1].quote_text if doc.quote_matrix else clean_cargo_value(co.get("latest_quote_summary"), 80)
+            if cargo_locks_p.get("latest_quote_summary"):
+                latest_q = clean_cargo_value(co.get("latest_quote_summary"), 80)
+
+            lead_th = next((t for t in doc.active_threads if t.blocker_type or t.blocker_note), None)
+            next_bt = str(co.get("blocker_type") or "") if cargo_locks_p.get("blocker") else (lead_th.blocker_type if lead_th else "")
+            next_bn = str(co.get("blocker_note") or "") if cargo_locks_p.get("blocker") else (lead_th.blocker_note if lead_th else "")
+
+            review_dates = [t.next_review_at for t in doc.active_threads if not t.todo.needed and t.next_review_at]
+            derived_review = min(review_dates) if (open_todo_cnt == 0 and review_dates) else None
+            if next_stage_p == "暂缓" and co["stage_locked"]:
+                derived_mode = "dormant"
+            elif open_todo_cnt > 0 or derived_review:
+                derived_mode = "active"
+            elif next_stage_p == "已下单":
+                derived_mode = "dormant"
+            else:
+                derived_mode = "price_card_pool"
+
+            seq_clause = ", last_analyzed_ingest_seq = ?, dirty_since = NULL" if has_seq_cols else ""
+            seq_args = [max_seq_adv if not snap.get("delta_truncated") else int(co.get("last_analyzed_ingest_seq") or 0)] if has_seq_cols else []
+            conn.execute(
+                f"""
+                UPDATE companies SET
+                    rolling_memory = ?, stage = ?,
+                    target_markets = ?, preferred_channels = ?, cargo_category = ?, typical_volume = ?, latest_quote_summary = ?,
+                    blocker_type = ?, blocker_note = ?, followup_mode = ?, next_review_at = ?, pending_agent_trigger = '',
+                    last_message_at = COALESCE(?, last_message_at), last_analyzed_at = ?, updated_at = ?{seq_clause}
+                WHERE account_id = ? AND company_id = ?
+                """,
+                (
+                    proj_mem,
+                    next_stage_p,
+                    doc.profile.target_markets or clean_cargo_value(co.get("target_markets"), 80),
+                    doc.profile.preferred_channels or clean_cargo_value(co.get("preferred_channels"), 80),
+                    doc.profile.cargo_category or clean_cargo_value(co.get("cargo_category"), 80),
+                    doc.profile.typical_volume or clean_cargo_value(co.get("typical_volume"), 80),
+                    latest_q,
+                    next_bt if next_bt in VALID_BLOCKER_TYPES else "",
+                    next_bn,
+                    derived_mode,
+                    derived_review,
+                    snap.get("latest_visible_ts") or None,
+                    consumed_wm,
+                    now,
+                    *seq_args,
+                    account_id,
+                    company_id,
+                ),
+            )
+        return {"updated": True, "company_id": company_id}
 
     with atomic_transaction(conn):
         # 1. Rolling memory & cargo profile (respecting manual locks)
@@ -1860,10 +2228,11 @@ def _apply_short_circuit_or_commit(
             if _is_ungrounded_template_echo(conn, account_id, snap["all_rooms"], sh.cargo_summary):
                 continue
             st = sh.status if sh.status in VALID_SHIPMENT_STATUSES else "intent"
-            ch = normalize_channel(sh.channel) if sh.channel not in VALID_CHANNELS else sh.channel
-            ord_clean = (sh.order_no or "").strip()
+            co_reg_leg = normalize_region(str(snap.get('region') or co.get('region') or 'eu'))
+            ch = normalize_regional_channel(sh.channel, co_reg_leg) if sh.channel not in VALID_CHANNELS else sh.channel
+            ord_clean = (sh.order_no or '').strip()
             if ord_clean and ord_clean not in verified_orders_in_msgs:
-                canonical_ords = extract_eu_fh_orders(ord_clean)
+                canonical_ords = extract_regional_orders(ord_clean, co_reg_leg)
                 cand_ord = canonical_ords[0] if len(canonical_ords) == 1 and canonical_ords[0] == ord_clean else ""
                 found_for_company = False
                 if cand_ord and snap["all_rooms"]:
@@ -1890,7 +2259,7 @@ def _apply_short_circuit_or_commit(
                         aliases=snap["aliases"],
                         multi_groups=snap["multi_groups"],
                     )
-                    found_for_company = any(cand_ord in extract_eu_fh_orders(str(r["body"] or "")) for r in vis_ord_rows)
+                    found_for_company = any(cand_ord in extract_regional_orders(str(r["body"] or ""), co_reg_leg) for r in vis_ord_rows)
                 if not found_for_company:
                     ord_clean = ""
                     if st == "ordered":
@@ -2131,12 +2500,14 @@ def _apply_short_circuit_or_commit(
                 next_silence,
             ]
 
+        leg_seq_sql = ", last_analyzed_ingest_seq = ?, dirty_since = NULL" if has_seq_cols else ""
+        leg_seq_vals = [max_seq_adv if not snap.get("delta_truncated") else int(co.get("last_analyzed_ingest_seq") or 0)] if has_seq_cols else []
         conn.execute(
             f"""
             UPDATE companies SET
                 rolling_memory = ?, stage = ?, ai_suggested_name = ?,
                 name_evidence_msg_id = ?, last_message_at = COALESCE(?, last_message_at),
-                last_analyzed_at = ?, updated_at = ?{cargo_cols_sql}{schema42_sql}
+                last_analyzed_at = ?, updated_at = ?{cargo_cols_sql}{schema42_sql}{leg_seq_sql}
             WHERE account_id = ? AND company_id = ?
             """,
             (
@@ -2149,10 +2520,15 @@ def _apply_short_circuit_or_commit(
                 now,
                 *cargo_vals,
                 *schema42_vals,
+                *leg_seq_vals,
                 account_id,
                 company_id,
             ),
         )
+        if "memory_doc_json" in co_keys:
+            from .memory_ledger import bootstrap_company_memory_doc
+
+            bootstrap_company_memory_doc(conn, account_id, company_id)
 
     return {"updated": True, "company_id": company_id}
 
@@ -2161,6 +2537,13 @@ _AGENT_TOOL_NAMES = (
     "search_company_messages",
     "get_message_context_window",
     "get_company_full_history",
+)
+_PATCH_PAYLOAD_KEYS = (
+    "profile_patch",
+    "quote_upserts",
+    "upsert_threads",
+    "close_threads",
+    "ui_digest",
 )
 _COMMIT_PAYLOAD_KEYS = (
     "updated_rolling_memory",
@@ -2282,6 +2665,8 @@ async def _drive_agent_loop(
             "recent_operator_logs": snap["operator_logs"],
             "bound_shops": snap["shops"],
             "active_shipments": snap["shipments"],
+            "region": snap.get("region") or "eu",
+            "memory_doc": snap["memory_doc"].model_dump() if snap.get("memory_doc") is not None else {},
             "open_ai_todos": snap["open_ai_todos"],
             "pre_context_messages": snap["pre_lines"],
             "delta_messages": snap["delta_lines"],
@@ -2309,6 +2694,16 @@ async def _drive_agent_loop(
             seen_msg_ids.update(extra_ids)
             observations.append({"step": step, "tool": raw_action, "args": tool_args, "result": res_data})
             continue
+
+        if raw_action == "noop":
+            return {"action": "noop", "resolve_todo_ids": norm_obj.get("resolve_todo_ids") or []}, step, seen_msg_ids
+
+        has_patch_payload = raw_action == "patch" or any(k in norm_obj for k in _PATCH_PAYLOAD_KEYS)
+        if has_patch_payload and raw_action in ("patch", "commit", ""):
+            from .memory_ledger import MemoryPatchPayload
+
+            parsed_patch = MemoryPatchPayload.model_validate({**norm_obj, "action": "patch"})
+            return parsed_patch, step, seen_msg_ids
 
         has_any_msg_ctx = bool(snap["delta_lines"] or snap["pre_lines"])
         if (raw_action == "commit" and (has_commit_payload or not has_any_msg_ctx)) or (

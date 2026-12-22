@@ -1,4 +1,66 @@
 export type Role = "merchant" | "provider" | "platform" | "unknown";
+export type CloudRegion = "eu" | "us";
+export type CloudRole = "admin" | "rep";
+
+export type CloudUserPublic = {
+  user_id: string;
+  username: string;
+  display_name: string;
+  role: CloudRole;
+  allowed_regions: CloudRegion[];
+  active: boolean;
+  created_at?: string;
+  updated_at?: string;
+  owned_company_count?: number;
+  eu_company_count?: number;
+  us_company_count?: number;
+};
+
+export type CloudCollectorSummary = {
+  collector_wxid: string;
+  display_name: string;
+  owner_user_id?: string | null;
+  owner_display_name?: string;
+  default_region: CloudRegion;
+  status: string;
+  wechat_version?: string;
+  client_os?: string;
+  client_hostname?: string;
+  last_heartbeat_at: string | null;
+  last_push_at: string | null;
+  pushed_today_count: number;
+  last_error?: string;
+  active?: boolean;
+};
+
+export type CloudCollectorOnboardingResponse = {
+  bind_token: string;
+  server_origin: string;
+  install_command: string;
+  command_download_url: string;
+  collectors: CloudCollectorSummary[];
+};
+
+export type CloudBlacklistEntry = {
+  target_type: "contact" | "conversation";
+  target_id: string;
+  display_hint: string;
+  reason: string;
+  added_by: string;
+  policy_version: number;
+  active: boolean;
+  updated_at: string;
+};
+
+export type CloudRegionConfig = {
+  region: CloudRegion;
+  label: string;
+  default_receiver_user_id: string | null;
+  default_receiver_display_name?: string;
+  order_prefix_pattern?: string;
+  channels?: string[];
+};
+
 export type ContactKey = { account_id: string; contact_id: string };
 export type ProfileStatus = "no_data" | "pending" | "attempt_failed" | "no_findings" | "manual" | "ready" | "incomplete" | "needs_update";
 export type OrganizationStatus = "queued" | "syncing" | "organizing" | "stop_requested" | "stopped" | "paused"
@@ -51,6 +113,9 @@ export type Preferences = {
 };
 export type AppSettings = {
   account_id: string | null;
+  run_mode?: "local" | "cloud";
+  cloud_user?: CloudUserPublic | null;
+  bound_collectors?: CloudCollectorSummary[];
   preferences: Preferences;
   version: number;
   timezone: string;
@@ -356,11 +421,14 @@ export type V2ContactDirectoryItem = {
   preview_snippet: string;
   alias_hint?: string;
   search_aliases?: string;
+  collector_labels?: string[];
 };
 
 export type V2DirectoryCompanyOption = { company_id: string; company_name: string; stage: V2Stage };
 
 export type V2ContactDirectoryResponse = {
+  scope?: "mine" | "region";
+  my_collector_bound?: boolean;
   companies?: V2DirectoryCompanyOption[];
   hidden_silent_count?: number;
   counts: {
@@ -383,7 +451,6 @@ export type V2RoleUpdateResponse = {
   promoted_primary_card?: V2MerchantCard | null;
   company_by_contact?: Record<string, { company_id: string; company_name: string }>;
 };
-
 
 export type V2MessageSnippetQuote = {
   message_id: string;
@@ -427,7 +494,16 @@ export type V2CompanyMergeSuggestion = {
 };
 
 export type V2ShipmentStatus = "intent" | "ordered" | "external" | "cancelled";
-export type V2ShipmentChannel = "" | "海运" | "班列" | "卡航" | "空派";
+export type V2ShipmentChannel =
+  | ""
+  | "海运"
+  | "班列"
+  | "卡航"
+  | "空派"
+  | "美森"
+  | "以星"
+  | "普船"
+  | "海卡";
 
 export type V2CompanyShipment = {
   shipment_id: string;
@@ -459,6 +535,7 @@ export type V2CompanyTodoKind =
 export type V2CompanyTodo = {
   todo_id: string;
   company_id: string;
+  topic_key?: string;
   contact_id: string | null;
   contact_name: string;
   kind: V2CompanyTodoKind;
@@ -510,6 +587,10 @@ export type V2PriceCardPushResponse = {
 export type V2TodoFeedItem = V2CompanyTodo & {
   company_name: string;
   company_stage: V2Stage;
+  region?: CloudRegion;
+  owner_user_id?: string | null;
+  owner_display_name?: string;
+  lead_source?: string;
   primary_contact_name: string;
   primary_contact_copy?: string;
   blocker_type?: V2BlockerType;
@@ -521,6 +602,27 @@ export type V2TodoFeedItem = V2CompanyTodo & {
   is_scheduled?: boolean;
 };
 
+export type V2CompanyTodoGroup = {
+  company_id: string;
+  company_name: string;
+  company_stage: V2Stage;
+  region?: CloudRegion;
+  owner_user_id?: string | null;
+  owner_display_name?: string;
+  lead_source?: string;
+  primary_contact_name: string;
+  primary_contact_copy?: string;
+  blocker_type?: V2BlockerType;
+  blocker_label?: string;
+  blocker_note?: string;
+  followup_mode?: V2FollowupMode;
+  top_bucket: "immediate" | "quoting" | "verify" | "planned";
+  is_overdue: boolean;
+  is_scheduled: boolean;
+  todo_count: number;
+  todos: V2TodoFeedItem[];
+};
+
 export type V2TodosFeedResponse = {
   today: string;
   total: number;
@@ -528,6 +630,7 @@ export type V2TodosFeedResponse = {
   price_card_pool_count?: number;
   counts: { immediate: number; quoting: number; verify: number; planned: number };
   items: V2TodoFeedItem[];
+  company_groups?: V2CompanyTodoGroup[];
 };
 
 export type V2CargoProfile = {
@@ -538,9 +641,66 @@ export type V2CargoProfile = {
   latest_quote_summary: string;
 };
 
+export type MemoryContactRole = {
+  contact_id: string;
+  name: string;
+  role_note: string;
+};
+
+export type MemoryQuoteEntry = {
+  route_key: string;
+  quote_text: string;
+  quoted_at: string;
+  status: "valid" | "expired" | "rejected";
+};
+
+export type MemoryActiveThread = {
+  topic_key: string;
+  cargo_summary: string;
+  channel: string;
+  target_warehouse: string;
+  status: string;
+  blocker_type: string;
+  blocker_note: string;
+  next_action_kind: string;
+  next_action_title: string;
+  next_action_reason: string;
+  due_date: string | null;
+  evidence_msg_id: string | null;
+};
+
+export type MemoryRecentOutcome = {
+  closed_at: string;
+  topic_key: string;
+  outcome: string;
+  lesson: string;
+};
+
+export type CompanyMemoryDoc = {
+  schema_version: number;
+  profile: {
+    contact_roles: MemoryContactRole[];
+    cargo_traits: string[];
+    operation_constraints: string[];
+    target_markets: string;
+    preferred_channels: string;
+    cargo_category: string;
+    typical_volume: string;
+  };
+  quote_matrix: MemoryQuoteEntry[];
+  active_threads: MemoryActiveThread[];
+  recent_outcomes: MemoryRecentOutcome[];
+  ui_digest: string;
+};
+
 export type V2CompanySummary = {
   company_id: string;
   company_name: string;
+  region?: CloudRegion;
+  owner_user_id?: string | null;
+  owner_display_name?: string;
+  lead_source?: string;
+  memory_doc_version?: number;
   name_confirmed: boolean;
   ai_suggested_name: string;
   name_evidence_msg_id: string | null;
@@ -597,6 +757,7 @@ export type V2CompanyLog = {
 
 export type V2CompanyBentoDetail = {
   company: V2CompanySummary;
+  memory_doc?: CompanyMemoryDoc;
   contacts: V2CompanyContact[];
   merge_suggestions: V2CompanyMergeSuggestion[];
   shops: V2CompanyShop[];

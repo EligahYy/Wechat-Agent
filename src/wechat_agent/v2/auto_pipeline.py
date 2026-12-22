@@ -365,10 +365,11 @@ class AutoPipelineCoordinator:
             self._last_manual_trigger_mono = time.monotonic()
             self._cancel_requested = False
             self._active_cycle_task = asyncio.create_task(self.run_cycle(account_id, manual=True))
+            is_cloud = bool(getattr(self.settings, "is_cloud_mode", False))
             snap = self.status_snapshot(account_id)
             snap["running"] = True
-            snap["phase"] = "sync"
-            snap["progress_text"] = "正在同步微信消息…"
+            snap["phase"] = "patrol" if is_cloud else "sync"
+            snap["progress_text"] = "正在扫描单号与待办线索…" if is_cloud else "正在同步微信消息…"
             snap["throttled"] = False
             return snap
 
@@ -382,12 +383,13 @@ class AutoPipelineCoordinator:
             and (now_m - self._last_completed_mono) < effective_gap
         ):
             return self.status_snapshot(account_id)
+        is_cloud = bool(getattr(self.settings, "is_cloud_mode", False))
         self._cancel_requested = False
         self._active_cycle_task = asyncio.create_task(self.run_cycle(account_id, manual=False))
         snap = self.status_snapshot(account_id)
         snap["running"] = True
-        snap["phase"] = "sync"
-        snap["progress_text"] = "正在同步微信消息…"
+        snap["phase"] = "patrol" if is_cloud else "sync"
+        snap["progress_text"] = "正在扫描单号与待办线索…" if is_cloud else "正在同步微信消息…"
         return snap
 
     async def _periodic_loop(self) -> None:
@@ -424,6 +426,8 @@ class AutoPipelineCoordinator:
     async def _try_local_wechat_sync(self, account_id: str, *, manual: bool = False) -> str:
         if not self._should_continue(account_id, manual=manual):
             return "paused"
+        if getattr(self.settings, "is_cloud_mode", False) or account_id == "cloud_shared":
+            return "cloud_push_mode"
         worker = self.worker_getter()
         if worker is None:
             return "worker_inactive"

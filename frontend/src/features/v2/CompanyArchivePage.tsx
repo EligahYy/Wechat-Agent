@@ -14,6 +14,8 @@ import {
 import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
+  CloudRegion,
+  CloudUserPublic,
   V2CompanyListResponse,
   V2CompanySummary,
   V2Stage,
@@ -25,6 +27,7 @@ const ALL_STAGES: V2Stage[] = ["新建联", "需求沟通", "报价促单", "已
 export type CompanyArchiveViewState = {
   stageFilter: V2Stage | "all";
   query: string;
+  ownerFilter?: string;
   scrollY: number;
   anchorCompanyId: string | null;
   steppedInDetail: boolean;
@@ -33,6 +36,7 @@ export type CompanyArchiveViewState = {
 
 export function CompanyArchivePage({
   settings,
+  region,
   revision,
   viewState,
   onViewStateChange,
@@ -41,6 +45,8 @@ export function CompanyArchivePage({
   notify,
 }: {
   settings: AppSettings;
+  region?: CloudRegion;
+  cloudUsers?: CloudUserPublic[];
   revision: number;
   viewState?: CompanyArchiveViewState;
   onViewStateChange?: (patch: Partial<CompanyArchiveViewState>) => void;
@@ -49,6 +55,10 @@ export function CompanyArchivePage({
   notify: (text: string) => void;
 }) {
   const account = settings.account_id;
+  const isCloudMode = settings.run_mode === "cloud";
+  const effectiveRegion: CloudRegion | undefined =
+    region ?? (isCloudMode ? settings.cloud_user?.allowed_regions?.[0] || "eu" : undefined);
+
   const [companiesData, setCompaniesData] = useState<V2CompanyListResponse | null>(
     viewState?.cachedCompanies ?? null,
   );
@@ -61,17 +71,19 @@ export function CompanyArchivePage({
   const [stageFilter, setStageFilter] = useState<V2Stage | "all">(
     viewState?.stageFilter ?? "all",
   );
-  const prevAccountRef = useRef(account);
+  const prevScopeRef = useRef(`${account || ""}:${effectiveRegion || ""}`);
 
   useEffect(() => {
-    if (prevAccountRef.current !== account) {
-      prevAccountRef.current = account;
+    const scopeKey = `${account || ""}:${effectiveRegion || ""}`;
+    if (prevScopeRef.current !== scopeKey) {
+      prevScopeRef.current = scopeKey;
       restoredScrollRef.current = false;
       setCompaniesData(null);
       setQuery("");
       setStageFilter("all");
+      setSelectedIds(new Set());
     }
-  }, [account]);
+  }, [account, effectiveRegion]);
 
   // Batch manage mode
   const [batchMode, setBatchMode] = useState(false);
@@ -104,6 +116,9 @@ export function CompanyArchivePage({
     setLoading(true);
     setError("");
     const params = new URLSearchParams({ account_id: account });
+    if (effectiveRegion) {
+      params.set("region", effectiveRegion);
+    }
     request<V2CompanyListResponse>(`/api/v2/companies?${params}`, { signal: controller.signal })
       .then((coRes) => {
         if (controller.signal.aborted) return;
@@ -117,7 +132,7 @@ export function CompanyArchivePage({
         setLoading(false);
       });
     return () => controller.abort();
-  }, [account, revision, reload]);
+  }, [account, effectiveRegion, revision, reload]);
 
   useLayoutEffect(() => {
     if (restoredScrollRef.current || !companiesData || !viewState) return;
@@ -143,7 +158,7 @@ export function CompanyArchivePage({
     return list.filter((c) => {
       if (stageFilter !== "all" && c.stage !== stageFilter) return false;
       if (!needle) return true;
-      return `${c.company_name} ${c.ai_suggested_name} ${c.primary_contact_name} ${c.blocker_label || ""} ${c.blocker_note || ""} ${c.cargo_profile_summary || ""} ${c.search_text || ""} ${c.rolling_memory}`
+      return `${c.company_name} ${c.ai_suggested_name} ${c.primary_contact_name} ${c.owner_display_name || ""} ${c.blocker_label || ""} ${c.blocker_note || ""} ${c.cargo_profile_summary || ""} ${c.search_text || ""} ${c.rolling_memory}`
         .toLowerCase()
         .includes(needle);
     });
@@ -179,14 +194,18 @@ export function CompanyArchivePage({
     if (!account || !trimmed || creating) return;
     setCreating(true);
     try {
+      const payload: Record<string, unknown> = {
+        account_id: account,
+        company_name: trimmed,
+        stage: newCompanyStage,
+        manual_note: newCompanyNote.trim(),
+      };
+      if (effectiveRegion && isCloudMode) {
+        payload.region = effectiveRegion;
+      }
       const created = await request<V2CompanySummary>("/api/v2/companies", {
         method: "POST",
-        body: JSON.stringify({
-          account_id: account,
-          company_name: trimmed,
-          stage: newCompanyStage,
-          manual_note: newCompanyNote.trim(),
-        }),
+        body: JSON.stringify(payload),
       });
       setCreateOpen(false);
       setNewCompanyName("");
@@ -224,6 +243,8 @@ export function CompanyArchivePage({
     }
   };
 
+  const orderNoLabel = effectiveRegion === "us" ? "FH单号" : "EU-FH单号";
+
   return (
     <section className="bento-overview-page" aria-label="公司档案管理">
       <header className="bento-overview-topbar">
@@ -244,7 +265,7 @@ export function CompanyArchivePage({
                 setQuery(next);
                 onViewStateChange?.({ query: next, scrollY: 0 });
               }}
-              placeholder="搜索公司名、沟通人、店铺ID、EU-FH单号、货品渠道…"
+              placeholder={`搜索公司名、沟通人、店铺ID、${orderNoLabel}、货品渠道…`}
               aria-label="搜索公司档案"
             />
           </label>
@@ -484,6 +505,9 @@ export function CompanyArchivePage({
                         >
                           {co.company_name}
                         </button>
+                        {co.lead_source === "cross_region" && (
+                          <span className="bento-badge cloud-cross-badge">跨区线索</span>
+                        )}
                         {co.ai_suggested_name && (
                           <span className="bento-badge amber">
                             AI识别: {co.ai_suggested_name}

@@ -1,6 +1,6 @@
 # Mac 一键部署与启动手册（半托头程CRM 本地版 `v1.0.1`）
 
-本指南面向新 Mac 或新团队成员，提供从环境准备、一键初始化（SQLite `Schema 42`）到日常一键启动的完整操作说明。
+本指南面向新 Mac 或新团队成员，提供从环境准备、一键初始化（SQLite `Schema 44`）到日常一键启动的完整操作说明。
 
 ## 1. 硬件与系统前置要求
 
@@ -27,7 +27,7 @@ bash scripts/deploy-local.sh
 3. 执行 `npm --prefix frontend ci --engine-strict` 与 `npm --prefix frontend run build`，产出最新生产前端静态包 `frontend/dist/`；
 4. 拉取并打补丁编译固定版本的本机只读采集器 `wx-cli`（`0.7.4+wechat-agent.2`）至 `.local/tools/wx-cli/`；
 5. 自动探测当前已登录桌面微信的底层 `wxid`（按回车即可一键确认绑定，写入 `.local/config/source.json`）；
-6. 在 `~/Library/Application Support/WeChatAgent/` 初始化或平滑升级本地 SQLite 数据库 `archive.sqlite3` 至最新 **`Schema 42`**。
+6. 在 `~/Library/Application Support/WeChatAgent/` 初始化或平滑升级本地 SQLite 数据库 `archive.sqlite3` 至最新 **`Schema 44`**。
 
 常用可选参数：
 - 非交互自动绑定当前已登录微信：`bash scripts/deploy-local.sh --auto-account`
@@ -60,7 +60,7 @@ bash scripts/start-local.sh
   .venv/bin/wechat-agent doctor
   curl -s http://127.0.0.1:8765/api/health
   ```
-  确认返回 `{"status":"ok","schema_version":42}`。
+  确认返回 `{"status":"ok","schema_version":43}`。
 - **提示“微信尚未就绪 / 数据库未解锁”**：确认 Mac 桌面微信已扫码登录且能正常收发消息，随后重新运行 `bash scripts/start-local.sh`。
 - **顶栏提示“当前登录微信与已绑定工作账号不一致”**：切回工作微信号，或执行 `bash scripts/deploy-local.sh --account 新wxid --overwrite-account` 更新绑定。
 - **聊天原文图片提示需安装 ffmpeg**：执行 `brew install ffmpeg` 后按 `Ctrl + C` 重启一次 `bash scripts/start-local.sh`。

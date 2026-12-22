@@ -20,7 +20,7 @@ from .effective_comm import has_explicit_merchant_remark
 from .privacy_purge import load_purged_contact_ids
 
 VALID_SHIPMENT_STATUSES = {"intent", "ordered", "external", "cancelled"}
-VALID_CHANNELS = {"", "海运", "班列", "卡航", "空派"}
+VALID_CHANNELS = {"", "海运", "班列", "卡航", "空派", "美森", "以星", "普船", "海卡"}
 VALID_TODO_KINDS = {
     "icebreak",
     "reply_inquiry",
@@ -303,8 +303,11 @@ def contact_has_recorded_messages(conn: sqlite3.Connection, account_id: str, con
             return True
 
     # 2) Any real message (including outbound self icebreak) in cid's 1:1 private room
+    conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    peer_col_clause = "OR v.peer_contact_id = ? " if "peer_contact_id" in conv_cols else ""
+    priv_args = [account_id, cid, f"priv:%:{cid}"] + ([cid] if "peer_contact_id" in conv_cols else []) + [cid]
     priv_rows = conn.execute(
-        """
+        f"""
         SELECT m.kind, m.body
         FROM messages m
         JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
@@ -312,6 +315,8 @@ def contact_has_recorded_messages(conn: sqlite3.Connection, account_id: str, con
           AND v.kind = 'private'
           AND (
               v.conversation_id = ?
+              OR v.conversation_id LIKE ?
+              {peer_col_clause}
               OR EXISTS (
                   SELECT 1 FROM members peer
                   WHERE peer.account_id = v.account_id
@@ -322,7 +327,7 @@ def contact_has_recorded_messages(conn: sqlite3.Connection, account_id: str, con
           AND m.kind NOT IN ('system', 'revoke')
         ORDER BY m.sent_at DESC LIMIT 15
         """,
-        (account_id, cid, cid),
+        priv_args,
     ).fetchall()
     for r in priv_rows:
         b = str(r["body"] or "")
@@ -462,11 +467,16 @@ def create_company(
     primary_contact_id: str | None = None,
     manual_note: str = "",
     lock_contact_role: bool = True,
+    region: str = "eu",
+    owner_user_id: str | None = None,
+    lead_source: str = "native",
 ) -> dict[str, Any]:
     name = (company_name or "").strip()
     if not name:
         raise ValueError("company_name_required")
     norm_stage = normalize_stage(stage)
+    norm_region = "us" if (region or "").strip().lower() == "us" else "eu"
+    norm_source = lead_source if lead_source in ("native", "cross_region", "manual") else "native"
     now = _utc_now()
     company_id = generate_company_id()
     with atomic_transaction(conn):
@@ -475,25 +485,50 @@ def create_company(
             (account_id, company_id),
         ).fetchone():
             company_id = generate_company_id()
-        conn.execute(
-            """
-            INSERT INTO companies (
-                account_id, company_id, company_name, name_confirmed,
-                primary_contact_id, stage, stage_locked, rolling_memory,
-                manual_note, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?)
-            """,
-            (
-                account_id,
-                company_id,
-                name,
-                1 if name_confirmed else 0,
-                norm_stage,
-                (manual_note or "").strip(),
-                now,
-                now,
-            ),
-        )
+        co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+        if "region" in co_cols:
+            conn.execute(
+                """
+                INSERT INTO companies (
+                    account_id, company_id, company_name, name_confirmed,
+                    primary_contact_id, stage, stage_locked, rolling_memory,
+                    manual_note, region, owner_user_id, lead_source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    company_id,
+                    name,
+                    1 if name_confirmed else 0,
+                    norm_stage,
+                    (manual_note or "").strip(),
+                    norm_region,
+                    owner_user_id,
+                    norm_source,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO companies (
+                    account_id, company_id, company_name, name_confirmed,
+                    primary_contact_id, stage, stage_locked, rolling_memory,
+                    manual_note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, ?, 0, '', ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    company_id,
+                    name,
+                    1 if name_confirmed else 0,
+                    norm_stage,
+                    (manual_note or "").strip(),
+                    now,
+                    now,
+                ),
+            )
         if primary_contact_id:
             bind_company_contact(conn, account_id, company_id, primary_contact_id, set_primary=True, lock_contact_role=lock_contact_role)
     return get_company_summary(conn, account_id, company_id)
@@ -505,16 +540,26 @@ def ensure_seed_company_for_contact(
     contact_id: str,
     *,
     require_messages: bool = False,
+    region: str = "eu",
+    owner_user_id: str | None = None,
+    lead_source: str = "native",
 ) -> str | None:
-    """Ensure a demand-side merchant contact belongs to a Company; return company_id or None if blocked."""
+    """Ensure a demand-side merchant contact belongs to a Company in `region`; return company_id or None if blocked."""
     cid = (contact_id or "").strip()
     if not cid or cid in load_purged_contact_ids(conn, account_id):
         return None
-
-    existing = conn.execute(
-        "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-        (account_id, cid),
-    ).fetchone()
+    norm_region = "us" if (region or "").strip().lower() == "us" else "eu"
+    cc_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_contacts)").fetchall()}
+    if "region" in cc_cols:
+        existing = conn.execute(
+            "SELECT company_id FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ?",
+            (account_id, norm_region, cid),
+        ).fetchone()
+    else:
+        existing = conn.execute(
+            "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+            (account_id, cid),
+        ).fetchone()
     if existing is not None:
         return str(existing["company_id"])
 
@@ -552,6 +597,9 @@ def ensure_seed_company_for_contact(
             name_confirmed=name_confirmed,
             primary_contact_id=cid,
             lock_contact_role=bool(c_row["role_locked"]),
+            region=norm_region,
+            owner_user_id=owner_user_id,
+            lead_source=lead_source,
         )
         conn.execute(
             "UPDATE companies SET updated_at = ? WHERE account_id = ? AND company_id = ?",
@@ -582,10 +630,19 @@ def bind_company_contact(
         if c_row is None:
             raise KeyError("contact_not_found")
 
-        prev_binding = conn.execute(
-            "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-            (account_id, cid),
-        ).fetchone()
+        co_keys_bind = set(co.keys())
+        has_region_cc = "region" in {r[1] for r in conn.execute("PRAGMA table_info(company_contacts)").fetchall()}
+        co_region = str(co["region"] or "eu") if "region" in co_keys_bind else "eu"
+        if has_region_cc:
+            prev_binding = conn.execute(
+                "SELECT company_id FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ?",
+                (account_id, co_region, cid),
+            ).fetchone()
+        else:
+            prev_binding = conn.execute(
+                "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                (account_id, cid),
+            ).fetchone()
         prev_company_id = str(prev_binding["company_id"]) if prev_binding else None
         pre_other_members = conn.execute(
             "SELECT COUNT(*) FROM company_contacts WHERE account_id = ? AND company_id = ? AND contact_id != ?",
@@ -612,24 +669,40 @@ def bind_company_contact(
                 "UPDATE company_logs SET company_id = ? WHERE account_id = ? AND company_id = ? AND contact_id = ?",
                 (company_id, account_id, prev_company_id, cid),
             )
-            conn.execute(
-                "DELETE FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-                (account_id, cid),
-            )
+            if has_region_cc:
+                conn.execute(
+                    "DELETE FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ?",
+                    (account_id, co_region, cid),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                    (account_id, cid),
+                )
             if _reconcile_primary_contact(conn, account_id, prev_company_id) is None:
                 conn.execute(
                     "DELETE FROM companies WHERE account_id = ? AND company_id = ?",
                     (account_id, prev_company_id),
                 )
 
-        conn.execute(
-            """
-            INSERT INTO company_contacts (account_id, contact_id, company_id, created_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(account_id, contact_id) DO UPDATE SET company_id = excluded.company_id
-            """,
-            (account_id, cid, company_id, now),
-        )
+        if has_region_cc:
+            conn.execute(
+                """
+                INSERT INTO company_contacts (account_id, region, contact_id, company_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, region, contact_id) DO UPDATE SET company_id = excluded.company_id
+                """,
+                (account_id, co_region, cid, company_id, now),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO company_contacts (account_id, contact_id, company_id, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id, contact_id) DO UPDATE SET company_id = excluded.company_id
+                """,
+                (account_id, cid, company_id, now),
+            )
         if lock_contact_role:
             conn.execute(
                 "UPDATE contacts SET role = 'merchant', role_locked = 1, role_source = 'manual', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
@@ -701,8 +774,10 @@ def unbind_company_contact(
                         "UPDATE contacts SET role = 'merchant', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ? AND role != 'merchant'",
                         (account_id, contact_id),
                     )
+                    host_reg = str(host_co["region"] or "eu") if "region" in set(host_co.keys()) else "eu"
+                    host_owner = host_co["owner_user_id"] if "owner_user_id" in set(host_co.keys()) else None
                     restored_company_id = ensure_seed_company_for_contact(
-                        conn, account_id, contact_id, require_messages=False
+                        conn, account_id, contact_id, require_messages=False, region=host_reg, owner_user_id=host_owner
                     )
                 if restored_company_id:
                     _move_todos_to_company_collision_safe(
@@ -796,6 +871,26 @@ def unbind_company_contact(
                                 (host_dk, now, suppressed_host["todo_id"]),
                             )
 
+            if "memory_doc_json" in set(host_co.keys()):
+                from .memory_ledger import (
+                    CompanyMemoryDoc,
+                    MemoryProfileSection,
+                    compact_memory_doc,
+                    detach_contact_from_memory_doc,
+                    load_company_memory_doc,
+                    save_company_memory_doc,
+                )
+
+                host_doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True)
+                cleaned_host_doc, moved_threads, moved_roles = detach_contact_from_memory_doc(host_doc, contact_id)
+                save_company_memory_doc(conn, account_id, company_id, cleaned_host_doc)
+                if restored_company_id and (moved_threads or moved_roles):
+                    split_doc = CompanyMemoryDoc(
+                        profile=MemoryProfileSection(contact_roles=moved_roles),
+                        active_threads=moved_threads,
+                    )
+                    save_company_memory_doc(conn, account_id, restored_company_id, compact_memory_doc(split_doc))
+
             conn.execute(
                 "UPDATE companies SET updated_at = ? WHERE account_id = ? AND company_id = ?",
                 (now, account_id, company_id),
@@ -805,6 +900,7 @@ def unbind_company_contact(
     det = get_company_detail(conn, account_id, company_id)
     if restored_company_id:
         det["restored_company_id"] = restored_company_id
+        det["new_company_id"] = restored_company_id
     return det
 
 
@@ -972,6 +1068,7 @@ def update_company(
     blocker_note: str | None = None,
     followup_mode: str | None = None,
     unlock_blocker: bool = False,
+    owner_user_id: Any = UNSET,
 ) -> dict[str, Any]:
     now = _utc_now()
     with atomic_transaction(conn):
@@ -1081,6 +1178,22 @@ def update_company(
             sets.append("cargo_locks_json = ?")
             vals.append(json.dumps(merged_locks, ensure_ascii=False))
 
+        if owner_user_id is not UNSET and "owner_user_id" in co_keys_all:
+            clean_owner = (str(owner_user_id).strip() or None) if owner_user_id is not None else None
+            if clean_owner is not None:
+                u_chk = conn.execute("SELECT display_name FROM cloud_users WHERE user_id = ? AND active = 1", (clean_owner,)).fetchone()
+                if u_chk is None:
+                    raise ValueError("owner_user_not_found")
+                target_disp = str(u_chk["display_name"])
+            else:
+                target_disp = "待指派公海"
+            sets.append("owner_user_id = ?")
+            vals.append(clean_owner)
+            conn.execute(
+                "INSERT INTO company_logs (account_id, company_id, action_type, note, created_at) VALUES (?, ?, 'handover', ?, ?)",
+                (account_id, company_id, f"指派负责人 → {target_disp}", now),
+            )
+
         if primary_contact_id is not None:
             bound = conn.execute(
                 "SELECT 1 FROM company_contacts WHERE account_id = ? AND company_id = ? AND contact_id = ?",
@@ -1096,6 +1209,10 @@ def update_company(
             f"UPDATE companies SET {', '.join(sets)} WHERE account_id = ? AND company_id = ?",
             vals,
         )
+        if "memory_doc_json" in co_keys_all:
+            from .memory_ledger import sync_manual_company_edits_to_memory_doc
+
+            sync_manual_company_edits_to_memory_doc(conn, account_id, company_id)
     return get_company_summary(conn, account_id, company_id)
 
 
@@ -1114,33 +1231,61 @@ def upsert_company_shop(
         raise ValueError("shop_id_required")
     now = _utc_now()
     with atomic_transaction(conn):
-        _ensure_company_exists(conn, account_id, company_id)
-        owner = conn.execute(
-            "SELECT company_id FROM company_shops WHERE account_id = ? AND shop_id = ?",
-            (account_id, sid),
-        ).fetchone()
+        co_sh = _ensure_company_exists(conn, account_id, company_id)
+        has_region_cs = "region" in {r[1] for r in conn.execute("PRAGMA table_info(company_shops)").fetchall()}
+        sh_region = str(co_sh["region"] or "eu") if "region" in set(co_sh.keys()) else "eu"
+        if has_region_cs:
+            owner = conn.execute(
+                "SELECT company_id FROM company_shops WHERE account_id = ? AND region = ? AND shop_id = ?",
+                (account_id, sh_region, sid),
+            ).fetchone()
+        else:
+            owner = conn.execute(
+                "SELECT company_id FROM company_shops WHERE account_id = ? AND shop_id = ?",
+                (account_id, sid),
+            ).fetchone()
         if owner is not None and str(owner["company_id"]) != company_id:
             raise ValueError("shop_already_bound_to_other_company")
-        conn.execute(
-            """
-            INSERT INTO company_shops (account_id, shop_id, company_id, shop_name, merchant_entity_id, route_note, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(account_id, shop_id) DO UPDATE SET
-                company_id = excluded.company_id,
-                shop_name = excluded.shop_name,
-                merchant_entity_id = excluded.merchant_entity_id,
-                route_note = excluded.route_note
-            """,
-            (account_id, sid, company_id, shop_name.strip(), merchant_entity_id.strip(), route_note.strip(), now),
-        )
+        if has_region_cs:
+            conn.execute(
+                """
+                INSERT INTO company_shops (account_id, region, shop_id, company_id, shop_name, merchant_entity_id, route_note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, region, shop_id) DO UPDATE SET
+                    company_id = excluded.company_id,
+                    shop_name = excluded.shop_name,
+                    merchant_entity_id = excluded.merchant_entity_id,
+                    route_note = excluded.route_note
+                """,
+                (account_id, sh_region, sid, company_id, shop_name.strip(), merchant_entity_id.strip(), route_note.strip(), now),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO company_shops (account_id, shop_id, company_id, shop_name, merchant_entity_id, route_note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id, shop_id) DO UPDATE SET
+                    company_id = excluded.company_id,
+                    shop_name = excluded.shop_name,
+                    merchant_entity_id = excluded.merchant_entity_id,
+                    route_note = excluded.route_note
+                """,
+                (account_id, sid, company_id, shop_name.strip(), merchant_entity_id.strip(), route_note.strip(), now),
+            )
         conn.execute(
             "UPDATE companies SET updated_at = ? WHERE account_id = ? AND company_id = ?",
             (now, account_id, company_id),
         )
-    row = conn.execute(
-        "SELECT * FROM company_shops WHERE account_id = ? AND shop_id = ?",
-        (account_id, sid),
-    ).fetchone()
+    if has_region_cs:
+        row = conn.execute(
+            "SELECT * FROM company_shops WHERE account_id = ? AND region = ? AND shop_id = ?",
+            (account_id, sh_region, sid),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM company_shops WHERE account_id = ? AND shop_id = ?",
+            (account_id, sid),
+        ).fetchone()
     return dict(row)
 
 
@@ -1640,6 +1785,11 @@ def update_company_todo(
             vals,
         )
 
+        if status in ("done", "dismissed") and "memory_doc_json" in co_keys:
+            from .memory_ledger import record_todo_operator_gate
+
+            record_todo_operator_gate(conn, account_id, str(row["company_id"]), row, action=status)
+
         # Lifecycle state transitions on company when todo is parked, dismissed, or completed
         if "followup_mode" in co_keys and status in ("done", "dismissed"):
             rem_open = conn.execute(
@@ -1802,7 +1952,15 @@ def _reconcile_company_todos_on_merge(
         else:
             surviving_ai.append(td)
 
-    if len(surviving_ai) > 1:
+    def _has_explicit_distinct_topics(rows_list: list[sqlite3.Row]) -> bool:
+        if not rows_list or "topic_key" not in set(rows_list[0].keys()):
+            return False
+        tks = [str(r["topic_key"] or "").strip() for r in rows_list]
+        if any(not tk or tk in ("icebreak", "campaign") for tk in tks):
+            return False
+        return len(set(tks)) == len(tks)
+
+    if len(surviving_ai) > 1 and not _has_explicit_distinct_topics(surviving_ai):
         surviving_ai.sort(
             key=lambda r: (
                 _TODO_MERGE_KIND_PRIORITY.get(str(r["kind"] or ""), 9),
@@ -1879,6 +2037,20 @@ def _move_todos_to_company_collision_safe(
         f"UPDATE company_todos SET dedupe_key = NULL WHERE account_id = ? AND company_id = ? AND status = 'open'{where_cid}",
         [account_id, source_company_id, *cid_params],
     )
+    td_cols_mv = {r[1] for r in conn.execute("PRAGMA table_info(company_todos)").fetchall()}
+    if "topic_key" in td_cols_mv:
+        conn.execute(
+            f"""
+            UPDATE company_todos
+            SET topic_key = ''
+            WHERE account_id = ? AND company_id = ? AND status = 'open' AND source = 'ai' AND topic_key != ''{where_cid}
+              AND topic_key IN (
+                  SELECT t2.topic_key FROM company_todos t2
+                  WHERE t2.account_id = ? AND t2.company_id = ? AND t2.status = 'open' AND t2.source = 'ai' AND t2.topic_key != ''
+              )
+            """,
+            [account_id, source_company_id, *cid_params, account_id, target_company_id],
+        )
     conn.execute(
         f"UPDATE company_todos SET company_id = ? WHERE account_id = ? AND company_id = ?{where_cid}",
         [target_company_id, account_id, source_company_id, *cid_params],
@@ -2066,6 +2238,36 @@ def merge_companies(
             """,
             (account_id, target_company_id, f"已合并客户档案「{source['company_name']}」", now),
         )
+        if "memory_doc_json" in t_keys:
+            from .memory_ledger import load_company_memory_doc, merge_memory_docs, save_company_memory_doc
+
+            t_doc = load_company_memory_doc(conn, account_id, target_company_id, auto_bootstrap=True)
+            s_doc = load_company_memory_doc(conn, account_id, source_company_id, auto_bootstrap=True)
+            bound_after = {
+                str(r["contact_id"])
+                for r in conn.execute(
+                    "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                    (account_id, target_company_id),
+                ).fetchall()
+            }
+            merged_doc = merge_memory_docs(t_doc, s_doc, bound_contact_ids=bound_after or None)
+            # Enforce locked cargo overrides on merged_doc
+            t_locks_cur = json.loads(
+                conn.execute(
+                    "SELECT COALESCE(cargo_locks_json, '{}') FROM companies WHERE account_id = ? AND company_id = ?",
+                    (account_id, target_company_id),
+                ).fetchone()[0]
+                or "{}"
+            )
+            t_cur_row = conn.execute(
+                "SELECT * FROM companies WHERE account_id = ? AND company_id = ?",
+                (account_id, target_company_id),
+            ).fetchone()
+            for lk_col in ("target_markets", "preferred_channels", "cargo_category", "typical_volume"):
+                if t_locks_cur.get(lk_col) and t_cur_row is not None:
+                    setattr(merged_doc.profile, lk_col, str(t_cur_row[lk_col] or ""))
+            save_company_memory_doc(conn, account_id, target_company_id, merged_doc)
+
         conn.execute(
             "DELETE FROM companies WHERE account_id = ? AND company_id = ?",
             (account_id, source_company_id),
@@ -2232,6 +2434,7 @@ def _serialize_todo(conn: sqlite3.Connection, account_id: str, row: sqlite3.Row)
     return {
         "todo_id": row["todo_id"],
         "company_id": row["company_id"],
+        "topic_key": str(row["topic_key"] or "") if "topic_key" in set(row.keys()) else "",
         "contact_id": row["contact_id"],
         "contact_name": trigger_name,
         "kind": row["kind"],
@@ -2250,11 +2453,165 @@ def _serialize_todo(conn: sqlite3.Connection, account_id: str, row: sqlite3.Row)
     }
 
 
+
+def _load_cloud_user_names(conn: sqlite3.Connection) -> dict[str, str]:
+    try:
+        rows = conn.execute("SELECT user_id, display_name FROM cloud_users").fetchall()
+        return {str(r["user_id"]): str(r["display_name"] or r["user_id"]) for r in rows if r["user_id"]}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def batch_assign_companies(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_ids: list[str],
+    *,
+    owner_user_id: str | None,
+    actor_name: str = "管理员",
+) -> dict[str, Any]:
+    coids = [c.strip() for c in dict.fromkeys(company_ids or []) if c and c.strip()]
+    if not coids:
+        return {"assigned_count": 0, "owner_user_id": owner_user_id, "owner_display_name": ""}
+    clean_owner = (owner_user_id or "").strip() or None
+    target_name = "待指派公海"
+    if clean_owner is not None:
+        urow = conn.execute(
+            "SELECT display_name FROM cloud_users WHERE user_id = ? AND active = 1",
+            (clean_owner,),
+        ).fetchone()
+        if urow is None:
+            raise ValueError("owner_user_not_found")
+        target_name = str(urow["display_name"])
+    now = _utc_now()
+    ph = ",".join("?" for _ in coids)
+    with atomic_transaction(conn):
+        existing_ids = [
+            str(r["company_id"])
+            for r in conn.execute(
+                f"SELECT company_id FROM companies WHERE account_id = ? AND company_id IN ({ph})",
+                [account_id, *coids],
+            ).fetchall()
+        ]
+        if existing_ids:
+            eph = ",".join("?" for _ in existing_ids)
+            conn.execute(
+                f"UPDATE companies SET owner_user_id = ?, updated_at = ? WHERE account_id = ? AND company_id IN ({eph})",
+                [clean_owner, now, account_id, *existing_ids],
+            )
+            note = f"客户负责人指派 → {target_name}（操作人：{actor_name}）"
+            conn.executemany(
+                "INSERT INTO company_logs (account_id, company_id, action_type, note, created_at) VALUES (?, ?, 'handover', ?, ?)",
+                [(account_id, cid, note, now) for cid in existing_ids],
+            )
+    return {
+        "assigned_count": len(existing_ids),
+        "owner_user_id": clean_owner,
+        "owner_display_name": target_name,
+    }
+
+
+def update_company_memory_doc(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+    *,
+    cargo_traits: list[str] | None = None,
+    operation_constraints: list[str] | None = None,
+    contact_roles: list[dict[str, Any]] | None = None,
+    quote_matrix: list[dict[str, Any]] | None = None,
+    upsert_quotes: list[dict[str, Any]] | None = None,
+    remove_route_keys: list[str] | None = None,
+    recent_outcomes: list[dict[str, Any]] | None = None,
+    ui_digest: str | None = None,
+) -> dict[str, Any]:
+    from .memory_ledger import (
+        ContactRoleEntry,
+        QuoteMatrixEntry,
+        RecentOutcomeEntry,
+        compact_memory_doc,
+        load_company_memory_doc,
+        save_company_memory_doc,
+    )
+
+    now = _utc_now()
+    with atomic_transaction(conn):
+        co = _ensure_company_exists(conn, account_id, company_id)
+        bound_cids = {
+            str(r["contact_id"])
+            for r in conn.execute(
+                "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                (account_id, company_id),
+            ).fetchall()
+        }
+        doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True)
+        if cargo_traits is not None:
+            doc.profile.cargo_traits = [str(x).strip()[:48] for x in cargo_traits if str(x).strip()]
+        if operation_constraints is not None:
+            doc.profile.operation_constraints = [str(x).strip()[:64] for x in operation_constraints if str(x).strip()]
+        if contact_roles is not None:
+            doc.profile.contact_roles = [ContactRoleEntry.model_validate(x) for x in contact_roles]
+        if quote_matrix is not None:
+            doc.quote_matrix = [QuoteMatrixEntry.model_validate(x) for x in quote_matrix]
+        if remove_route_keys:
+            rm_set = {str(k).strip() for k in remove_route_keys if str(k).strip()}
+            doc.quote_matrix = [q for q in doc.quote_matrix if q.route_key not in rm_set]
+        if upsert_quotes:
+            doc.quote_matrix.extend(QuoteMatrixEntry.model_validate(x) for x in upsert_quotes)
+        if recent_outcomes is not None:
+            doc.recent_outcomes = [RecentOutcomeEntry.model_validate(x) for x in recent_outcomes]
+        if ui_digest is not None:
+            doc.ui_digest = clean_rolling_memory_text(ui_digest, 220)
+            conn.execute(
+                "UPDATE companies SET rolling_memory = ?, updated_at = ? WHERE account_id = ? AND company_id = ?",
+                (doc.ui_digest, now, account_id, company_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE companies SET updated_at = ? WHERE account_id = ? AND company_id = ?",
+                (now, account_id, company_id),
+            )
+        doc = compact_memory_doc(doc, bound_contact_ids=bound_cids or None)
+        save_company_memory_doc(conn, account_id, company_id, doc)
+    return {"company_id": company_id, "memory_doc": doc.model_dump()}
+
+
 def get_company_summary(conn: sqlite3.Connection, account_id: str, company_id: str) -> dict[str, Any]:
     res = list_companies(conn, account_id, company_id_only=company_id)
     if not res["items"]:
         raise KeyError("company_not_found")
     return res["items"][0]
+
+
+def _apply_region_and_owner_sql_filters(
+    co_cols: set[str],
+    where: list[str],
+    params: list[Any],
+    *,
+    table_alias: str = "",
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
+) -> None:
+    pfx = f"{table_alias}." if table_alias else ""
+    if "region" in co_cols:
+        reg_clean = (region or "").strip().lower()
+        if reg_clean in ("eu", "us"):
+            where.append(f"{pfx}region = ?")
+            params.append(reg_clean)
+        elif allowed_regions:
+            valid_regs = [r for r in allowed_regions if r in ("eu", "us")]
+            if valid_regs:
+                rph = ",".join("?" for _ in valid_regs)
+                where.append(f"{pfx}region IN ({rph})")
+                params.extend(valid_regs)
+    if "owner_user_id" in co_cols and owner_user_id is not None:
+        own_clean = owner_user_id.strip()
+        if own_clean == "unassigned":
+            where.append(f"COALESCE({pfx}owner_user_id, '') = ''")
+        elif own_clean and own_clean != "all":
+            where.append(f"{pfx}owner_user_id = ?")
+            params.append(own_clean)
 
 
 def list_companies(
@@ -2264,13 +2621,27 @@ def list_companies(
     stage: str | None = None,
     q: str = "",
     company_id_only: str | None = None,
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
 ) -> dict[str, Any]:
     funnel_counts = {s: 0 for s in ("新建联", "需求沟通", "报价促单", "已下单", "暂缓")}
+    co_cols_schema = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    user_names = _load_cloud_user_names(conn)
     where = ["account_id = ?"]
     params: list[Any] = [account_id]
     if company_id_only:
         where.append("company_id = ?")
         params.append(company_id_only)
+    else:
+        _apply_region_and_owner_sql_filters(
+            co_cols_schema,
+            where,
+            params,
+            region=region,
+            allowed_regions=allowed_regions,
+            owner_user_id=owner_user_id,
+        )
     rows = conn.execute(
         f"SELECT * FROM companies WHERE {' AND '.join(where)} ORDER BY COALESCE(last_message_at, updated_at) DESC, company_name ASC",
         params,
@@ -2450,6 +2821,10 @@ def list_companies(
             {
                 "company_id": cid,
                 "company_name": co["company_name"],
+                "region": str(co["region"] or "eu") if "region" in co_col_keys else "eu",
+                "owner_user_id": co["owner_user_id"] if "owner_user_id" in co_col_keys else None,
+                "owner_display_name": user_names.get(str(co["owner_user_id"] or ""), "") if "owner_user_id" in co_col_keys else "",
+                "lead_source": str(co["lead_source"] or "native") if "lead_source" in co_col_keys else "native",
                 "name_confirmed": bool(co["name_confirmed"]),
                 "ai_suggested_name": co["ai_suggested_name"],
                 "name_evidence_msg_id": co["name_evidence_msg_id"],
@@ -2719,9 +3094,15 @@ def get_company_detail(conn: sqlite3.Connection, account_id: str, company_id: st
         ).fetchall()
     ]
 
+    from .memory_ledger import load_company_memory_doc
+
+    memory_doc = load_company_memory_doc(
+        conn, account_id, company_id, auto_bootstrap=True, persist_bootstrap=False
+    ).model_dump()
     name_evidence = _load_message_snippet(conn, account_id, co_row["name_evidence_msg_id"])
     return {
         "company": {**co_summary, "name_evidence_snippet": name_evidence},
+        "memory_doc": memory_doc,
         "contacts": contacts,
         "merge_suggestions": merge_suggestions,
         "shops": shops,
@@ -2736,26 +3117,57 @@ def list_todos_feed(
     account_id: str,
     *,
     include_scheduled: bool = True,
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
 ) -> dict[str, Any]:
     today_iso = beijing_today().isoformat()
     co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    user_names = _load_cloud_user_names(conn)
     has_v42 = "blocker_type" in co_cols
+    has_v43 = "region" in co_cols and "owner_user_id" in co_cols
     extra_select = (
         ", co.blocker_type, co.blocker_note, co.followup_mode"
         if has_v42
         else ", '' AS blocker_type, '' AS blocker_note, 'active' AS followup_mode"
     )
+    v43_select = (
+        ", co.region AS co_region, co.owner_user_id AS co_owner_user_id, co.lead_source AS co_lead_source"
+        if has_v43
+        else ", 'eu' AS co_region, NULL AS co_owner_user_id, 'native' AS co_lead_source"
+    )
+    where = ["t.account_id = ?", "t.status = 'open'"]
+    params: list[Any] = [account_id]
+    _apply_region_and_owner_sql_filters(
+        co_cols,
+        where,
+        params,
+        table_alias="co",
+        region=region,
+        allowed_regions=allowed_regions,
+        owner_user_id=owner_user_id,
+    )
     rows = conn.execute(
         f"""
-        SELECT t.*, co.company_name, co.stage, co.primary_contact_id{extra_select}
+        SELECT t.*, co.company_name, co.stage, co.primary_contact_id{extra_select}{v43_select}
         FROM company_todos t
         JOIN companies co ON co.account_id = t.account_id AND co.company_id = t.company_id
-        WHERE t.account_id = ? AND t.status = 'open'
+        WHERE {' AND '.join(where)}
         """,
-        (account_id,),
+        params,
     ).fetchall()
 
-    price_card_pool_count = _count_unpushed_price_card_pool(conn, account_id) if has_v42 else 0
+    price_card_pool_count = (
+        _count_unpushed_price_card_pool(
+            conn,
+            account_id,
+            region=region,
+            allowed_regions=allowed_regions,
+            owner_user_id=owner_user_id,
+        )
+        if has_v42
+        else 0
+    )
 
     bucket_rank = {
         "immediate": 0,
@@ -2828,6 +3240,10 @@ def list_todos_feed(
                 **serialized,
                 "company_name": r["company_name"],
                 "company_stage": r["stage"],
+                "region": str(r["co_region"] or "eu"),
+                "owner_user_id": r["co_owner_user_id"],
+                "owner_display_name": user_names.get(str(r["co_owner_user_id"] or ""), ""),
+                "lead_source": str(r["co_lead_source"] or "native"),
                 "primary_contact_name": primary_name,
                 "primary_contact_copy": primary_copy,
                 "blocker_type": bt,
@@ -2854,9 +3270,42 @@ def list_todos_feed(
     for it in items:
         it.pop("_sort", None)
 
+    grouped_map: dict[str, list[dict[str, Any]]] = {}
+    for it in items:
+        grouped_map.setdefault(str(it["company_id"]), []).append(it)
+
+    company_groups: list[dict[str, Any]] = []
+    for co_id, co_todos in grouped_map.items():
+        first = co_todos[0]
+        company_groups.append(
+            {
+                "company_id": co_id,
+                "company_name": first["company_name"],
+                "company_stage": first["company_stage"],
+                "region": first["region"],
+                "owner_user_id": first["owner_user_id"],
+                "owner_display_name": first["owner_display_name"],
+                "lead_source": first["lead_source"],
+                "primary_contact_id": first.get("contact_id"),
+                "primary_contact_name": first["primary_contact_name"],
+                "primary_contact_copy": first["primary_contact_copy"],
+                "blocker_type": first["blocker_type"],
+                "blocker_label": first["blocker_label"],
+                "blocker_note": first["blocker_note"],
+                "followup_mode": first["followup_mode"],
+                "top_bucket": first["bucket"],
+                "buckets": list(dict.fromkeys(t["bucket"] for t in co_todos)),
+                "open_todo_count": len(co_todos),
+                "has_overdue": any(t["is_overdue"] for t in co_todos),
+                "all_scheduled": all(t["is_scheduled"] for t in co_todos),
+                "todos": co_todos,
+            }
+        )
+
     return {
         "today": today_iso,
         "total": len(items),
+        "company_group_count": len(company_groups),
         "scheduled_count": scheduled_count,
         "price_card_pool_count": price_card_pool_count,
         "counts": {
@@ -2865,6 +3314,7 @@ def list_todos_feed(
             "verify": sum(1 for x in items if x["bucket"] == "verify"),
             "planned": sum(1 for x in items if x["bucket"] == "planned"),
         },
+        "company_groups": company_groups,
         "items": items,
     }
 
@@ -3143,23 +3593,33 @@ def batch_update_company_todos(
     return {"updated_count": int(cur.rowcount or 0), "action": action}
 
 
-def _count_unpushed_price_card_pool(conn: sqlite3.Connection, account_id: str) -> int:
+def _count_unpushed_price_card_pool(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
+) -> int:
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    where = [
+        "c.account_id = ?",
+        "c.stage IN ('新建联', '需求沟通', '报价促单')",
+        "c.followup_mode = 'price_card_pool'",
+        "NOT EXISTS (SELECT 1 FROM company_todos td WHERE td.account_id = c.account_id AND td.company_id = c.company_id AND td.status = 'open')",
+    ]
+    params: list[Any] = [account_id]
+    _apply_region_and_owner_sql_filters(
+        co_cols,
+        where,
+        params,
+        table_alias="c",
+        region=region,
+        allowed_regions=allowed_regions,
+        owner_user_id=owner_user_id,
+    )
     return int(
-        conn.execute(
-            """
-            SELECT COUNT(*) FROM companies c
-            WHERE c.account_id = ?
-              AND c.stage IN ('新建联', '需求沟通', '报价促单')
-              AND c.followup_mode = 'price_card_pool'
-              AND NOT EXISTS (
-                  SELECT 1 FROM company_todos td
-                  WHERE td.account_id = c.account_id
-                    AND td.company_id = c.company_id
-                    AND td.status = 'open'
-              )
-            """,
-            (account_id,),
-        ).fetchone()[0]
+        conn.execute(f"SELECT COUNT(*) FROM companies c WHERE {' AND '.join(where)}", params).fetchone()[0]
     )
 
 
@@ -3188,14 +3648,28 @@ def _classify_price_card_candidates(
     account_id: str,
     *,
     refresh_in_progress: bool = False,
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
 ) -> dict[str, Any]:
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    where = ["account_id = ?", "stage IN ('新建联', '需求沟通', '报价促单')"]
+    params: list[Any] = [account_id]
+    _apply_region_and_owner_sql_filters(
+        co_cols,
+        where,
+        params,
+        region=region,
+        allowed_regions=allowed_regions,
+        owner_user_id=owner_user_id,
+    )
     unconverted = conn.execute(
-        """
+        f"""
         SELECT * FROM companies
-        WHERE account_id = ? AND stage IN ('新建联', '需求沟通', '报价促单')
+        WHERE {' AND '.join(where)}
         ORDER BY COALESCE(last_message_at, updated_at) DESC, company_name ASC
         """,
-        (account_id,),
+        params,
     ).fetchall()
     if not unconverted:
         return {
@@ -3250,9 +3724,20 @@ def _classify_price_card_candidates(
     }
 
 
-def preview_price_card_push(conn: sqlite3.Connection, account_id: str) -> dict[str, Any]:
-    info = _classify_price_card_candidates(conn, account_id, refresh_in_progress=False)
-    pool_cnt = _count_unpushed_price_card_pool(conn, account_id)
+def preview_price_card_push(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
+) -> dict[str, Any]:
+    info = _classify_price_card_candidates(
+        conn, account_id, refresh_in_progress=False, region=region, allowed_regions=allowed_regions, owner_user_id=owner_user_id
+    )
+    pool_cnt = _count_unpushed_price_card_pool(
+        conn, account_id, region=region, allowed_regions=allowed_regions, owner_user_id=owner_user_id
+    )
     return {
         "unconverted_total": info["unconverted_total"],
         "eligible_count": len(info["eligible"]),
@@ -3269,6 +3754,9 @@ def push_price_card_to_unconverted(
     *,
     note: str = "",
     refresh_in_progress: bool = False,
+    region: str | None = None,
+    allowed_regions: list[str] | None = None,
+    owner_user_id: str | None = None,
 ) -> dict[str, Any]:
     """0-Token batch price-card push across unconverted companies, skipping already-pushed open campaigns unless refresh_in_progress=True."""
     clean_note = re.sub(r"\s+", " ", (note or "").strip())[:80]
@@ -3277,7 +3765,7 @@ def push_price_card_to_unconverted(
     title = f"新价卡触达推进：{clean_note}" if clean_note else "新价卡触达推进：同步最新欧区头程运价并摸底近期货盘"
 
     with atomic_transaction(conn):
-        info = _classify_price_card_candidates(conn, account_id, refresh_in_progress=refresh_in_progress)
+        info = _classify_price_card_candidates(conn, account_id, refresh_in_progress=refresh_in_progress, region=region, allowed_regions=allowed_regions, owner_user_id=owner_user_id)
         pushed = 0
         for co, replaceable in info["eligible"]:
             co_keys = set(co.keys())

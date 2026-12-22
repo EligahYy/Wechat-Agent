@@ -6,7 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 44
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -78,6 +78,47 @@ def _reconcile_profile_agent_v23(conn: sqlite3.Connection) -> None:
         _run_sql_migration(conn, "023_profile_agent.sql")
         return
     raise RuntimeError("database_schema_23_unrecognized: incomplete or mixed profile Agent schema")
+
+
+
+def _migrate_v43_cloud_multi_region_and_memory_ledger(conn: sqlite3.Connection) -> None:
+    """Schema 43: Apply 043_cloud_multi_region_and_collectors.sql and 0-Token bootstrap CompanyMemoryDoc
+    plus last_analyzed_ingest_seq / conversation_watermarks.last_scanned_ingest_seq for existing records.
+    """
+    from ..v2.memory_ledger import bootstrap_company_memory_doc
+
+    _run_sql_migration(conn, "043_cloud_multi_region_and_collectors.sql")
+
+    conn.execute(
+        """
+        UPDATE conversation_watermarks
+        SET last_scanned_ingest_seq = COALESCE(
+            (
+                SELECT m.ingest_seq FROM messages m
+                WHERE m.account_id = conversation_watermarks.account_id
+                  AND m.message_id = conversation_watermarks.last_scanned_msg_id
+            ),
+            0
+        )
+        WHERE last_scanned_msg_id IS NOT NULL AND last_scanned_ingest_seq = 0
+        """
+    )
+    conn.execute(
+        """
+        UPDATE companies
+        SET last_analyzed_ingest_seq = COALESCE(
+            (
+                SELECT MAX(m.ingest_seq) FROM messages m
+                WHERE m.account_id = companies.account_id
+                  AND julianday(m.sent_at) <= julianday(companies.last_analyzed_at)
+            ),
+            0
+        )
+        WHERE last_analyzed_at IS NOT NULL AND last_analyzed_ingest_seq = 0
+        """
+    )
+    for r in conn.execute("SELECT account_id, company_id FROM companies").fetchall():
+        bootstrap_company_memory_doc(conn, str(r["account_id"]), str(r["company_id"]))
 
 
 def _migrate_v42_business_agent_and_lifecycle(conn: sqlite3.Connection) -> None:
@@ -467,6 +508,8 @@ _MIGRATIONS = (
     (40, _migrate_v40_effective_comm_and_company_cleanup),
     (41, _migrate_v41_structured_cargo_profile),
     (42, _migrate_v42_business_agent_and_lifecycle),
+    (43, _migrate_v43_cloud_multi_region_and_memory_ledger),
+    (44, "044_cloud_self_bind_and_provenance.sql"),
 )
 
 

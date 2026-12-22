@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from contextlib import closing
 import sqlite3
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..accounts import authorize_account
+from ..cloud.auth import CloudUser, require_cloud_user
 from ..model.contracts import ModelCallError
 from ..model.credentials import CredentialStore
 from ..operations.service import OperationError
@@ -22,6 +23,7 @@ from ..storage.db import open_existing_db
 from ..v2.companies_service import (
     UNSET,
     add_company_log,
+    batch_assign_companies,
     batch_update_company_todos,
     bind_company_contact,
     create_company,
@@ -41,6 +43,7 @@ from ..v2.companies_service import (
     resolve_merge_suggestion,
     unbind_company_contact,
     update_company,
+    update_company_memory_doc,
     update_company_todo,
     upsert_company_shop,
 )
@@ -56,8 +59,73 @@ from ..v2.summarizer import _load_model_request_config
 router = APIRouter(prefix="/api/v2", tags=["v2-companies"])
 
 
-def _auth(conn, request: Request, account_id: str) -> None:
+def _auth(conn, request: Request, account_id: str) -> CloudUser:
     authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+    return require_cloud_user(request)
+
+
+def _is_cloud(request: Request) -> bool:
+    return bool(getattr(request.app.state.settings, "is_cloud_mode", False))
+
+
+def _resolve_list_scope(
+    request: Request,
+    user: CloudUser,
+    *,
+    region: str | None = None,
+    owner_user_id: str | None = None,
+) -> tuple[str | None, list[str] | None, str | None]:
+    reg_clean = (region or "").strip().lower()
+    if reg_clean and reg_clean not in ("eu", "us", "all"):
+        raise OperationError("invalid_region", 422)
+    eff_reg = reg_clean if reg_clean in ("eu", "us") else None
+    if not _is_cloud(request):
+        return eff_reg, None, (owner_user_id if owner_user_id else None)
+
+    if user.role != "admin":
+        if eff_reg and eff_reg not in user.allowed_regions:
+            raise OperationError("forbidden_region", 403)
+        return eff_reg, list(user.allowed_regions), None
+
+    return eff_reg, None, (owner_user_id if owner_user_id else None)
+
+
+def _authorize_company_access(conn, request: Request, account_id: str, company_id: str) -> CloudUser:
+    user = _auth(conn, request, account_id)
+    if not _is_cloud(request) or user.role == "admin":
+        return user
+    row = conn.execute(
+        "SELECT region FROM companies WHERE account_id = ? AND company_id = ?",
+        (account_id, company_id),
+    ).fetchone()
+    if row is None:
+        raise OperationError("company_not_found", 404)
+    co_reg = str(row["region"] or "eu")
+    if co_reg not in user.allowed_regions:
+        raise OperationError("forbidden_company_access", 403)
+    return user
+
+
+def _authorize_todo_ids_access(conn, request: Request, account_id: str, todo_ids: list[str]) -> CloudUser:
+    user = _auth(conn, request, account_id)
+    if not _is_cloud(request) or user.role == "admin" or not todo_ids:
+        return user
+    ph = ",".join("?" for _ in todo_ids)
+    rows = conn.execute(
+        f"""
+        SELECT co.region
+        FROM company_todos t
+        JOIN companies co ON co.account_id = t.account_id AND co.company_id = t.company_id
+        WHERE t.account_id = ? AND t.todo_id IN ({ph})
+        """,
+        [account_id, *todo_ids],
+    ).fetchall()
+    if not rows:
+        raise OperationError("todo_not_found", 404)
+    for r in rows:
+        if str(r["region"] or "eu") not in user.allowed_regions:
+            raise OperationError("forbidden_company_access", 403)
+    return user
 
 
 def _translate_err(exc: Exception) -> OperationError:
@@ -77,6 +145,8 @@ class CreateCompanyBody(BaseModel):
     stage: str = "新建联"
     primary_contact_id: str | None = None
     manual_note: str = ""
+    region: Literal["eu", "us"] = "eu"
+    owner_user_id: str | None = None
 
 
 class PatchCompanyBody(BaseModel):
@@ -98,6 +168,8 @@ class PatchCompanyBody(BaseModel):
     blocker_note: str | None = None
     followup_mode: str | None = None
     unlock_blocker: bool = False
+    owner_user_id: str | None = None
+    clear_owner: bool = False
 
 
 class MergeCompanyBody(BaseModel):
@@ -203,6 +275,28 @@ class PriceCardPushBody(BaseModel):
     account_id: str = Field(min_length=1, max_length=512)
     note: str = Field(default="", max_length=120)
     refresh_existing: bool = False
+    region: str | None = None
+    owner_user_id: str | None = None
+
+
+class BatchAssignCompaniesBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    company_ids: list[str] = Field(min_length=1, max_length=500)
+    owner_user_id: str | None = None
+
+
+class PatchMemoryDocBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    cargo_traits: list[str] | None = None
+    operation_constraints: list[str] | None = None
+    contact_roles: list[dict[str, Any]] | None = None
+    quote_matrix: list[dict[str, Any]] | None = None
+    upsert_quotes: list[dict[str, Any]] | None = None
+    remove_route_keys: list[str] | None = None
+    recent_outcomes: list[dict[str, Any]] | None = None
+    ui_digest: str | None = None
 
 
 class CreateLogBody(BaseModel):
@@ -222,27 +316,60 @@ def get_todos_feed(
     request: Request,
     account_id: str = Query(min_length=1, max_length=512),
     include_scheduled: bool = Query(default=True),
+    region: str | None = Query(default=None, max_length=16),
+    owner_user_id: str | None = Query(default=None, max_length=128),
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        _auth(conn, request, account_id)
-        return list_todos_feed(conn, account_id, include_scheduled=include_scheduled)
+        user = _auth(conn, request, account_id)
+        eff_reg, allowed_regs, eff_owner = _resolve_list_scope(
+            request, user, region=region, owner_user_id=owner_user_id
+        )
+        return list_todos_feed(
+            conn,
+            account_id,
+            include_scheduled=include_scheduled,
+            region=eff_reg,
+            allowed_regions=allowed_regs,
+            owner_user_id=eff_owner,
+        )
 
 
 @router.get("/campaigns/price-card-preview")
-def get_price_card_preview(request: Request, account_id: str = Query(min_length=1, max_length=512)):
+def get_price_card_preview(
+    request: Request,
+    account_id: str = Query(min_length=1, max_length=512),
+    region: str | None = Query(default=None, max_length=16),
+    owner_user_id: str | None = Query(default=None, max_length=128),
+):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        _auth(conn, request, account_id)
-        return preview_price_card_push(conn, account_id)
+        user = _auth(conn, request, account_id)
+        eff_reg, allowed_regs, eff_owner = _resolve_list_scope(
+            request, user, region=region, owner_user_id=owner_user_id
+        )
+        return preview_price_card_push(
+            conn, account_id, region=eff_reg, allowed_regions=allowed_regs, owner_user_id=eff_owner
+        )
 
 
 @router.post("/campaigns/price-card-push")
 def post_price_card_push(request: Request, body: PriceCardPushBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        user = _auth(conn, request, body.account_id)
+        eff_reg, allowed_regs, eff_owner = _resolve_list_scope(
+            request, user, region=body.region, owner_user_id=body.owner_user_id
+        )
         try:
-            return push_price_card_to_unconverted(conn, body.account_id, note=body.note, refresh_in_progress=body.refresh_existing)
+            return push_price_card_to_unconverted(
+                conn,
+                body.account_id,
+                note=body.note,
+                refresh_in_progress=body.refresh_existing,
+                region=eff_reg,
+                allowed_regions=allowed_regs,
+                owner_user_id=eff_owner,
+            )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
 
@@ -253,17 +380,36 @@ def get_companies_list(
     account_id: str = Query(min_length=1, max_length=512),
     stage: str = Query(default="all", max_length=32),
     q: str = Query(default="", max_length=200),
+    region: str | None = Query(default=None, max_length=16),
+    owner_user_id: str | None = Query(default=None, max_length=128),
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        _auth(conn, request, account_id)
-        return list_companies(conn, account_id, stage=stage, q=q)
+        user = _auth(conn, request, account_id)
+        eff_reg, allowed_regs, eff_owner = _resolve_list_scope(
+            request, user, region=region, owner_user_id=owner_user_id
+        )
+        return list_companies(
+            conn,
+            account_id,
+            stage=stage,
+            q=q,
+            region=eff_reg,
+            allowed_regions=allowed_regs,
+            owner_user_id=eff_owner,
+        )
 
 
 @router.post("/companies")
 def post_create_company(request: Request, body: CreateCompanyBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        user = _auth(conn, request, body.account_id)
+        eff_region = body.region
+        eff_owner = body.owner_user_id
+        if _is_cloud(request) and user.role == "rep":
+            if eff_region not in user.allowed_regions:
+                eff_region = user.allowed_regions[0] if user.allowed_regions else "eu"
+            eff_owner = user.user_id
         try:
             return create_company(
                 conn,
@@ -273,6 +419,26 @@ def post_create_company(request: Request, body: CreateCompanyBody):
                 name_confirmed=True,
                 primary_contact_id=body.primary_contact_id,
                 manual_note=body.manual_note,
+                region=eff_region,
+                owner_user_id=eff_owner,
+            )
+        except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
+            raise _translate_err(exc) from None
+
+
+@router.post("/companies/batch-assign")
+def post_batch_assign_companies(request: Request, body: BatchAssignCompaniesBody):
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        user = _auth(conn, request, body.account_id)
+        if _is_cloud(request) and user.role != "admin":
+            raise OperationError("forbidden_admin_only", 403)
+        try:
+            return batch_assign_companies(
+                conn,
+                body.account_id,
+                body.company_ids,
+                owner_user_id=body.owner_user_id,
+                actor_name=user.display_name,
             )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
@@ -281,7 +447,8 @@ def post_create_company(request: Request, body: CreateCompanyBody):
 @router.post("/companies/batch-delete")
 def post_batch_delete_companies(request: Request, body: BatchDeleteCompaniesBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        for cid in body.company_ids:
+            _authorize_company_access(conn, request, body.account_id, cid)
         return delete_companies(
             conn,
             body.account_id,
@@ -299,9 +466,48 @@ def get_company_bento_room(
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        _auth(conn, request, account_id)
+        _authorize_company_access(conn, request, account_id, company_id)
         try:
             return get_company_detail(conn, account_id, company_id)
+        except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
+            raise _translate_err(exc) from None
+
+
+@router.get("/companies/{company_id}/memory-doc")
+def get_company_memory_doc_route(
+    request: Request,
+    company_id: str,
+    account_id: str = Query(min_length=1, max_length=512),
+):
+    from ..v2.memory_ledger import load_company_memory_doc
+
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        _authorize_company_access(conn, request, account_id, company_id)
+        if conn.execute("SELECT 1 FROM companies WHERE account_id = ? AND company_id = ?", (account_id, company_id)).fetchone() is None:
+            raise OperationError("company_not_found", 404)
+        doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True, persist_bootstrap=False)
+        return {"company_id": company_id, "memory_doc": doc.model_dump()}
+
+
+@router.patch("/companies/{company_id}/memory-doc")
+def patch_company_memory_doc_route(request: Request, company_id: str, body: PatchMemoryDocBody):
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        _authorize_company_access(conn, request, body.account_id, company_id)
+        try:
+            return update_company_memory_doc(
+                conn,
+                body.account_id,
+                company_id,
+                cargo_traits=body.cargo_traits,
+                operation_constraints=body.operation_constraints,
+                contact_roles=body.contact_roles,
+                quote_matrix=body.quote_matrix,
+                upsert_quotes=body.upsert_quotes,
+                remove_route_keys=body.remove_route_keys,
+                recent_outcomes=body.recent_outcomes,
+                ui_digest=body.ui_digest,
+            )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
 
@@ -309,7 +515,12 @@ def get_company_bento_room(
 @router.patch("/companies/{company_id}")
 def patch_company(request: Request, company_id: str, body: PatchCompanyBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        user = _authorize_company_access(conn, request, body.account_id, company_id)
+        owner_arg: Any = UNSET
+        if body.clear_owner or body.owner_user_id is not None:
+            if _is_cloud(request) and user.role != "admin":
+                raise OperationError("forbidden_admin_only", 403)
+            owner_arg = None if body.clear_owner else body.owner_user_id
         try:
             return update_company(
                 conn,
@@ -331,6 +542,7 @@ def patch_company(request: Request, company_id: str, body: PatchCompanyBody):
                 blocker_note=body.blocker_note,
                 followup_mode=body.followup_mode,
                 unlock_blocker=body.unlock_blocker,
+                owner_user_id=owner_arg,
             )
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
             raise _translate_err(exc) from None
@@ -345,14 +557,15 @@ def delete_single_company(
 ):
     role_opt = mark_contacts_role if mark_contacts_role in ("provider", "platform", "unknown") else None
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, account_id)
+        _authorize_company_access(conn, request, account_id, company_id)
         return delete_companies(conn, account_id, [company_id], mark_contacts_role=role_opt, exclude_groups=True)
 
 
 @router.post("/companies/{company_id}/merge")
 def post_merge_company(request: Request, company_id: str, body: MergeCompanyBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
+        _authorize_company_access(conn, request, body.account_id, body.source_company_id)
         try:
             res = merge_companies(conn, body.account_id, company_id, body.source_company_id)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
@@ -381,7 +594,7 @@ async def post_refresh_company(request: Request, company_id: str, body: RefreshC
     primary_cid = ""
     bound_cids: list[str] = []
     with closing(open_existing_db(db_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         co_row = conn.execute(
             "SELECT primary_contact_id FROM companies WHERE account_id = ? AND company_id = ?",
             (body.account_id, company_id),
@@ -433,7 +646,7 @@ def get_company_contact_candidates(
 ):
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
-        _auth(conn, request, account_id)
+        _authorize_company_access(conn, request, account_id, company_id)
         try:
             return {"items": list_contact_candidates(conn, account_id, company_id, q=q, scope=scope)}
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
@@ -443,7 +656,7 @@ def get_company_contact_candidates(
 @router.post("/companies/{company_id}/contacts")
 def post_bind_contact(request: Request, company_id: str, body: BindContactBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             res = bind_company_contact(
                 conn, body.account_id, company_id, body.contact_id, set_primary=body.set_primary
@@ -462,7 +675,7 @@ def delete_unbind_contact(
     account_id: str = Query(min_length=1, max_length=512),
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, account_id)
+        _authorize_company_access(conn, request, account_id, company_id)
         try:
             return unbind_company_contact(conn, account_id, company_id, contact_id)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
@@ -476,7 +689,7 @@ def post_dismiss_all_merge_suggestions(
     body: DismissAllMergeSuggestionsBody,
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             return dismiss_all_merge_suggestions(conn, body.account_id, company_id)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
@@ -491,7 +704,7 @@ def post_resolve_merge_suggestion(
     body: ResolveMergeSuggestionBody,
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             res = resolve_merge_suggestion(conn, body.account_id, company_id, contact_id, body.action)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:
@@ -504,7 +717,7 @@ def post_resolve_merge_suggestion(
 @router.post("/companies/{company_id}/shops")
 def post_upsert_shop(request: Request, company_id: str, body: UpsertShopBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             return upsert_company_shop(
                 conn,
@@ -522,7 +735,7 @@ def post_upsert_shop(request: Request, company_id: str, body: UpsertShopBody):
 @router.patch("/companies/{company_id}/shops/{shop_id}")
 def patch_shop(request: Request, company_id: str, shop_id: str, body: PatchShopBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             return upsert_company_shop(
                 conn,
@@ -545,7 +758,7 @@ def delete_shop_route(
     account_id: str = Query(min_length=1, max_length=512),
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, account_id)
+        _authorize_company_access(conn, request, account_id, company_id)
         try:
             delete_company_shop(conn, account_id, company_id, shop_id)
             return {"deleted": True, "shop_id": shop_id}
@@ -556,7 +769,7 @@ def delete_shop_route(
 @router.post("/companies/{company_id}/shipments")
 def post_create_shipment(request: Request, company_id: str, body: CreateShipmentBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             return create_or_update_shipment(
                 conn,
@@ -580,7 +793,7 @@ def post_create_shipment(request: Request, company_id: str, body: CreateShipment
 @router.patch("/companies/{company_id}/shipments/{shipment_id}")
 def patch_shipment_route(request: Request, company_id: str, shipment_id: str, body: PatchShipmentBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             return create_or_update_shipment(
                 conn,
@@ -609,7 +822,7 @@ def delete_shipment_route(
     account_id: str = Query(min_length=1, max_length=512),
 ):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, account_id)
+        _authorize_company_access(conn, request, account_id, company_id)
         try:
             delete_company_shipment(conn, account_id, company_id, shipment_id)
             return {"deleted": True, "shipment_id": shipment_id}
@@ -620,7 +833,7 @@ def delete_shipment_route(
 @router.post("/companies/{company_id}/todos")
 def post_create_todo(request: Request, company_id: str, body: CreateTodoBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             return create_company_todo(
                 conn,
@@ -649,7 +862,7 @@ class BatchCompanyTodosBody(BaseModel):
 @router.post("/company-todos/batch")
 def post_batch_company_todos(request: Request, body: BatchCompanyTodosBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_todo_ids_access(conn, request, body.account_id, body.todo_ids)
         try:
             res = batch_update_company_todos(
                 conn,
@@ -669,7 +882,7 @@ def post_batch_company_todos(request: Request, body: BatchCompanyTodosBody):
 def patch_company_todo_route(request: Request, todo_id: str, body: PatchTodoBody):
     due_arg = None if body.clear_due_date else (body.due_date if body.due_date is not None else UNSET)
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_todo_ids_access(conn, request, body.account_id, [todo_id])
         try:
             res = update_company_todo(
                 conn,
@@ -691,7 +904,7 @@ def patch_company_todo_route(request: Request, todo_id: str, body: PatchTodoBody
 @router.post("/companies/{company_id}/logs")
 def post_create_log(request: Request, company_id: str, body: CreateLogBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
-        _auth(conn, request, body.account_id)
+        _authorize_company_access(conn, request, body.account_id, company_id)
         try:
             res = add_company_log(conn, body.account_id, company_id, note=body.note, action_type=body.action_type)
         except (KeyError, ValueError, sqlite3.IntegrityError) as exc:

@@ -16,6 +16,7 @@ import {
 import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
+  CloudRegion,
   Role,
   V2ContactDirectoryItem,
   V2ContactDirectoryResponse,
@@ -47,6 +48,7 @@ const SPRING_PILL = { type: "spring" as const, stiffness: 500, damping: 38, mass
 export type IdentityDirectoryViewState = {
   roleFilter: V2DirectoryRoleFilter;
   includeSilent: boolean;
+  directoryScope?: "mine" | "region";
   query: string;
   activeId: string | null;
   cachedDirectory: V2ContactDirectoryResponse | null;
@@ -54,6 +56,7 @@ export type IdentityDirectoryViewState = {
 
 export function V2IdentityDirectoryPage({
   settings,
+  region,
   revision,
   viewState,
   onViewStateChange,
@@ -63,6 +66,7 @@ export function V2IdentityDirectoryPage({
   notify,
 }: {
   settings: AppSettings;
+  region?: CloudRegion;
   revision: number;
   viewState?: IdentityDirectoryViewState;
   onViewStateChange?: (patch: Partial<IdentityDirectoryViewState>) => void;
@@ -72,17 +76,24 @@ export function V2IdentityDirectoryPage({
   notify: (text: string) => void;
 }) {
   const account = settings.account_id;
+  const isCloudMode = settings.run_mode === "cloud";
+  const effectiveRegion: CloudRegion | undefined =
+    region ?? (isCloudMode ? settings.cloud_user?.allowed_regions?.[0] || "eu" : undefined);
   const [localRoleFilter, setLocalRoleFilter] = useState<V2DirectoryRoleFilter>(
     viewState?.roleFilter ?? "all",
   );
   const [localIncludeSilent, setLocalIncludeSilent] = useState<boolean>(
     viewState?.includeSilent ?? false,
   );
+  const [localDirectoryScope, setLocalDirectoryScope] = useState<"mine" | "region">(
+    viewState?.directoryScope ?? "mine",
+  );
   const [localQuery, setLocalQuery] = useState<string>(viewState?.query ?? "");
   const [localActiveId, setLocalActiveId] = useState<string | null>(viewState?.activeId ?? null);
 
   const roleFilter = viewState ? viewState.roleFilter : localRoleFilter;
   const includeSilent = viewState ? viewState.includeSilent : localIncludeSilent;
+  const directoryScope = viewState?.directoryScope ?? localDirectoryScope;
   const query = viewState ? viewState.query : localQuery;
   const activeId = viewState ? viewState.activeId : localActiveId;
 
@@ -93,6 +104,10 @@ export function V2IdentityDirectoryPage({
   const setIncludeSilent = (next: boolean) => {
     setLocalIncludeSilent(next);
     onViewStateChange?.({ includeSilent: next });
+  };
+  const setDirectoryScope = (next: "mine" | "region") => {
+    setLocalDirectoryScope(next);
+    onViewStateChange?.({ directoryScope: next });
   };
   const setQuery = (next: string) => {
     setLocalQuery(next);
@@ -148,6 +163,12 @@ export function V2IdentityDirectoryPage({
       account_id: account,
       direct_only: includeSilent ? "false" : "true",
     });
+    if (isCloudMode) {
+      params.set("scope", directoryScope);
+      if (effectiveRegion) {
+        params.set("region", effectiveRegion);
+      }
+    }
     request<V2ContactDirectoryResponse>(`/api/v2/contacts/directory?${params}`, {
       signal: controller.signal,
     })
@@ -168,7 +189,7 @@ export function V2IdentityDirectoryPage({
         }
       });
     return () => controller.abort();
-  }, [account, revision, reload, includeSilent]);
+  }, [account, revision, reload, includeSilent, isCloudMode, directoryScope, effectiveRegion]);
 
   const filteredItems = useMemo(() => {
     const all = data?.items || [];
@@ -202,7 +223,7 @@ export function V2IdentityDirectoryPage({
 
   useEffect(() => {
     setRenderLimit(120);
-  }, [roleFilter, query, includeSilent]);
+  }, [roleFilter, query, includeSilent, directoryScope]);
 
   useEffect(() => {
     setCheckedIds((prev) => {
@@ -558,6 +579,28 @@ export function V2IdentityDirectoryPage({
           </div>
 
           <div className="ag-command-right">
+            {isCloudMode && (
+              <div className="crm-scope-segmented" role="group" aria-label="微信来源范围">
+                <button
+                  type="button"
+                  aria-pressed={directoryScope === "mine"}
+                  className={`crm-scope-seg-btn${directoryScope === "mine" ? " is-active" : ""}`}
+                  title="仅展示你本人已绑定工作微信上的活跃联系人"
+                  onClick={() => setDirectoryScope("mine")}
+                >
+                  我的微信
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={directoryScope === "region"}
+                  className={`crm-scope-seg-btn${directoryScope === "region" ? " is-active" : ""}`}
+                  title="展示当前大区团队全部工作微信同步的活跃联系人"
+                  onClick={() => setDirectoryScope("region")}
+                >
+                  本区全部
+                </button>
+              </div>
+            )}
             {((data?.hidden_silent_count ?? 0) > 0 || includeSilent) && (
               <div className="crm-scope-segmented" role="group" aria-label="沟通范围筛选">
                 <button
@@ -668,11 +711,26 @@ export function V2IdentityDirectoryPage({
               <span>正在加载联系人名录…</span>
             </div>
           ) : !visibleItems.length ? (
-            <div className="ag-empty">
-              <Users size={22} />
-              <strong>暂无符合筛选条件的联系人</strong>
-              <p>可切换顶部身份分类或调整搜索关键词。</p>
-            </div>
+            isCloudMode && directoryScope === "mine" && data?.my_collector_bound === false ? (
+              <div className="ag-empty">
+                <Users size={22} />
+                <strong>尚未绑定你的工作微信</strong>
+                <p>安装并启动 Mac 工作微信采集器后，这里默认只展示你本人微信上的活跃联系人。</p>
+                <button
+                  type="button"
+                  className="ag-btn ghost"
+                  onClick={() => setDirectoryScope("region")}
+                >
+                  查看本区全部联系人
+                </button>
+              </div>
+            ) : (
+              <div className="ag-empty">
+                <Users size={22} />
+                <strong>暂无符合筛选条件的联系人</strong>
+                <p>可切换顶部身份分类或调整搜索关键词。</p>
+              </div>
+            )
           ) : (
             <div className="ag-queue-list" role="listbox" aria-label="联系人列表">
               {visibleItems.map((item) => {
@@ -714,6 +772,14 @@ export function V2IdentityDirectoryPage({
                           公司：{item.company_name || item.primary_display_name}
                         </span>
                       )}
+                      {isCloudMode &&
+                        directoryScope === "region" &&
+                        item.collector_labels &&
+                        item.collector_labels.length > 0 && (
+                          <span className="ag-dir-source" title="联系人来源工作微信">
+                            来自：{item.collector_labels.join(" / ")}
+                          </span>
+                        )}
                       {item.stage && !(item.company_name || item.primary_display_name) && (
                         <span className="ag-mini-stage">{formatStageLabel(item.stage)}</span>
                       )}

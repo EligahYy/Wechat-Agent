@@ -17,3 +17,7 @@ class Services:
     model: object | None = None
 
     analysis_factory: Callable | None = None
+
+    @property
+    def credentials(self) -> object | None:
+        return self.credential_store

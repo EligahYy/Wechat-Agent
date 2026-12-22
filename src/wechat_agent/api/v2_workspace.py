@@ -625,6 +625,29 @@ def list_v2_merchants(
     q: str = Query(default="", max_length=256),
 ):
     """返回转化漏斗计数、四态跟进计数、今日必跟数与按优先级排序的业务商家列表。"""
+    if getattr(request.app.state.settings, "is_cloud_mode", False):
+        with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
+            conn.execute("BEGIN")
+            authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+            cols = conn.execute("SELECT COUNT(*) AS total, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active, MAX(last_push_at) AS last_push FROM collector_accounts").fetchone()
+            total_c = int(cols["total"] or 0) if cols else 0
+            active_c = int(cols["active"] or 0) if cols else 0
+            last_push = cols["last_push"] if cols else None
+        return {
+            "status": "ready" if active_c > 0 else "unconfigured",
+            "wechat_version": "",
+            "wx_cli_reachable": active_c > 0,
+            "wx_cli_version": "cloud-collector-v2",
+            "identity_patch_verified": True,
+            "configured": total_c > 0,
+            "base_url": "cloud://collector-push",
+            "bound_account_name": f"云端共享池（{active_c} 台工作微信采集端）",
+            "last_sync_at": last_push,
+            "headline": f"云端推送采集正常（已绑定 {active_c} 个工作微信）" if active_c > 0 else "待在「团队与采集」添加工作微信采集席位",
+            "detail": "各成员 Mac 守护进程静默增量推送纯文本消息至云端共享池。",
+            "fix_command": "",
+        }
+
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
@@ -1104,6 +1127,8 @@ async def _try_sync_merchant_cluster_messages(
     cluster_ids: list[str],
 ) -> None:
     """单卡刷新前轻量增量拉取该商家及同公司成员关联会话的本机 wx-cli 新消息并扫描单号；离线静默降级。"""
+    if getattr(app.state.settings, "is_cloud_mode", False):
+        return
     db_path = app.state.database_path
     try:
         with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
@@ -2090,32 +2115,107 @@ def list_v2_contacts_directory(
     account_id: str = Query(min_length=1, max_length=512),
     direct_only: bool = Query(default=True),
     q: str = Query(default="", max_length=256),
+    scope: str = Query(default="mine", max_length=16),
+    region: str | None = Query(default=None, max_length=16),
 ):
-    """v2 联系人身份快捷维护名录：默认仅展示有直接沟通或已归类业务身份的联系人，过滤大群零互动潜水路人。"""
+    """v2 联系人身份快捷维护名录：云端模式下默认仅看「我的微信」(scope=mine)，支持切换「本区全部」(scope=region)。"""
     needle = q.strip().lower()
+    is_cloud = bool(getattr(request.app.state.settings, "is_cloud_mode", False))
+    eff_scope = "mine" if (is_cloud and scope != "region") else "region"
+
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
+
+        col_map: dict[str, dict] = {}
+        contact_collectors: dict[str, set[str]] = {}
+        my_cols: set[str] = set()
+        reg_cols: set[str] = set()
+        my_collector_bound = True
+        eff_region: str | None = None
+
+        if is_cloud:
+            from ..cloud.auth import require_cloud_user
+
+            cu = require_cloud_user(request)
+            reg_clean = (region or "").strip().lower()
+            if reg_clean in ("eu", "us"):
+                if cu.role != "admin" and reg_clean not in cu.allowed_regions:
+                    raise HTTPException(status_code=403, detail="无权访问该大区联系人名录")
+                eff_region = reg_clean
+            else:
+                eff_region = (cu.allowed_regions or ["eu"])[0]
+
+            for cr in conn.execute(
+                "SELECT collector_wxid, display_name, owner_user_id, default_region FROM collector_accounts WHERE enabled = 1"
+            ).fetchall():
+                cwx = str(cr["collector_wxid"])
+                col_map[cwx] = dict(cr)
+                if cr["owner_user_id"] == cu.user_id:
+                    my_cols.add(cwx)
+                if cr["default_region"] == eff_region:
+                    reg_cols.add(cwx)
+            my_collector_bound = len(my_cols) > 0
+
+            for rr in conn.execute("SELECT collector_wxid, contact_id FROM contact_collector_remarks").fetchall():
+                contact_collectors.setdefault(str(rr["contact_id"]), set()).add(str(rr["collector_wxid"]))
+            for pr in conn.execute(
+                "SELECT collector_wxid, peer_contact_id FROM conversations WHERE account_id = ? AND kind = 'private' AND collector_wxid != '' AND peer_contact_id IS NOT NULL",
+                (account_id,),
+            ).fetchall():
+                contact_collectors.setdefault(str(pr["peer_contact_id"]), set()).add(str(pr["collector_wxid"]))
+            for mr in conn.execute(
+                """
+                SELECT cc.collector_wxid, m.contact_id
+                FROM conversation_collectors cc
+                JOIN members m ON m.account_id = cc.account_id AND m.conversation_id = cc.conversation_id
+                WHERE cc.account_id = ?
+                """,
+                (account_id,),
+            ).fetchall():
+                contact_collectors.setdefault(str(mr["contact_id"]), set()).add(str(mr["collector_wxid"]))
+            try:
+                for ir in conn.execute(
+                    "SELECT DISTINCT ingested_by_wxid, sender_id FROM messages WHERE account_id = ? AND ingested_by_wxid != '' AND sender_id IS NOT NULL",
+                    (account_id,),
+                ).fetchall():
+                    contact_collectors.setdefault(str(ir["sender_id"]), set()).add(str(ir["ingested_by_wxid"]))
+            except sqlite3.OperationalError:
+                pass
 
         from ..v2.companies_service import format_contact_alias_hint, load_contact_aliases_and_groups
         from ..v2.effective_comm import has_explicit_merchant_remark
         direct_profiles = collect_effective_communications(conn, account_id)
         aliases_by_cid, groups_by_cid = load_contact_aliases_and_groups(conn, account_id)
         member_to_primary, _ = load_company_link_maps(conn, account_id)
-        co_by_cid = {
-            r["contact_id"]: (r["company_id"], r["company_name"])
-            for r in conn.execute(
-                "SELECT cc.contact_id, co.company_id, co.company_name FROM company_contacts cc JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id WHERE cc.account_id = ?",
-                (account_id,),
-            ).fetchall()
-        }
-        all_companies_opts = [
-            {"company_id": r["company_id"], "company_name": r["company_name"], "stage": r["stage"]}
-            for r in conn.execute(
-                "SELECT company_id, company_name, stage FROM companies WHERE account_id = ? ORDER BY updated_at DESC, company_name ASC",
-                (account_id,),
-            ).fetchall()
-        ]
+
+        co_sql = "SELECT cc.contact_id, co.company_id, co.company_name, COALESCE(co.region, 'eu') AS co_region FROM company_contacts cc JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id WHERE cc.account_id = ?"
+        co_rows = conn.execute(co_sql, (account_id,)).fetchall()
+        co_by_cid: dict[str, tuple[str, str]] = {}
+        co_regions_by_cid: dict[str, set[str]] = {}
+        for cr in co_rows:
+            cid_k = str(cr["contact_id"])
+            creg = str(cr["co_region"] or "eu")
+            co_regions_by_cid.setdefault(cid_k, set()).add(creg)
+            if not eff_region or creg == eff_region or cid_k not in co_by_cid:
+                co_by_cid[cid_k] = (str(cr["company_id"]), str(cr["company_name"]))
+
+        if is_cloud and eff_region:
+            all_companies_opts = [
+                {"company_id": r["company_id"], "company_name": r["company_name"], "stage": r["stage"]}
+                for r in conn.execute(
+                    "SELECT company_id, company_name, stage FROM companies WHERE account_id = ? AND region = ? ORDER BY updated_at DESC, company_name ASC",
+                    (account_id, eff_region),
+                ).fetchall()
+            ]
+        else:
+            all_companies_opts = [
+                {"company_id": r["company_id"], "company_name": r["company_name"], "stage": r["stage"]}
+                for r in conn.execute(
+                    "SELECT company_id, company_name, stage FROM companies WHERE account_id = ? ORDER BY updated_at DESC, company_name ASC",
+                    (account_id,),
+                ).fetchall()
+            ]
 
         rows = conn.execute(
             """
@@ -2159,8 +2259,24 @@ def list_v2_contacts_directory(
         items: list[dict] = []
         hidden_silent_count = 0
 
+        all_operator_wxids = set(col_map.keys())
         for r in rows:
             cid = r["contact_id"]
+            if is_cloud:
+                if cid in all_operator_wxids:
+                    continue
+                c_cols = contact_collectors.get(cid, set())
+                if eff_scope == "mine":
+                    if not my_collector_bound or not (c_cols & my_cols):
+                        continue
+                else:
+                    in_reg_co = eff_region in co_regions_by_cid.get(cid, set()) if eff_region else True
+                    in_reg_col = bool(c_cols & reg_cols)
+                    if col_map:
+                        if not in_reg_co and not in_reg_col:
+                            continue
+                    elif eff_region and co_regions_by_cid.get(cid) and not in_reg_co:
+                        continue
             role = r["role"] or "unknown"
             locked = bool(r["role_locked"])
             prof = direct_profiles.get(cid)
@@ -2255,6 +2371,13 @@ def list_v2_contacts_directory(
                     "preview_snippet": preview[:120],
                     "alias_hint": alias_hint_str,
                     "search_aliases": search_aliases_str,
+                    "collector_labels": [
+                        str(col_map[wx]["display_name"] or wx)
+                        for wx in sorted(contact_collectors.get(cid, set()))
+                        if wx in col_map
+                    ]
+                    if is_cloud
+                    else [],
                 }
             )
 
@@ -2268,6 +2391,8 @@ def list_v2_contacts_directory(
         )
 
         return {
+            "scope": eff_scope,
+            "my_collector_bound": my_collector_bound,
             "counts": counts,
             "hidden_silent_count": hidden_silent_count,
             "companies": all_companies_opts,
@@ -2472,20 +2597,62 @@ def purge_v2_contacts(request: Request, body: ContactsPurgeBody):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
         try:
-            result = purge_contacts(
-                conn,
-                body.account_id,
-                body.contact_ids,
-                confirm_phrase=body.confirm_phrase,
-                now=now,
-                data_dir=request.app.state.settings.data_dir,
-            )
+            if getattr(request.app.state.settings, "run_mode", "local") == "cloud":
+                from ..cloud.auth import require_cloud_user
+                from ..cloud.blacklist import add_to_cloud_blacklist, purge_contact_for_user_collectors
+
+                cloud_u = require_cloud_user(request)
+                if (body.confirm_phrase or "").strip() != CONFIRM_PURGE_PHRASE:
+                    raise ValueError("confirm_phrase_mismatch")
+                if cloud_u.role == "admin":
+                    for cid_item in body.contact_ids:
+                        add_to_cloud_blacklist(
+                            conn,
+                            target_type="contact",
+                            target_id=cid_item,
+                            reason="directory_permanent_purge",
+                            actor=cloud_u.display_name,
+                        )
+                else:
+                    my_col_ids = [
+                        str(r["collector_wxid"])
+                        for r in conn.execute(
+                            "SELECT collector_wxid FROM collector_accounts WHERE owner_user_id = ?",
+                            (cloud_u.user_id,),
+                        ).fetchall()
+                    ]
+                    for cid_item in body.contact_ids:
+                        purge_contact_for_user_collectors(
+                            conn,
+                            contact_id=cid_item,
+                            collector_wxids=my_col_ids,
+                            actor=cloud_u.display_name,
+                        )
+                result = {
+                    "purged_count": len(body.contact_ids),
+                    "purged_contact_ids": list(body.contact_ids),
+                    "promoted_primary_ids": [],
+                }
+            else:
+                result = purge_contacts(
+                    conn,
+                    body.account_id,
+                    body.contact_ids,
+                    confirm_phrase=body.confirm_phrase,
+                    now=now,
+                    data_dir=request.app.state.settings.data_dir,
+                )
         except ValueError as exc:
             code = str(exc)
             if code == "confirm_phrase_mismatch":
                 raise HTTPException(
                     status_code=422,
                     detail=f"确认口令不匹配，请输入「{CONFIRM_PURGE_PHRASE}」",
+                ) from None
+            if code == "no_bound_collector":
+                raise HTTPException(
+                    status_code=400,
+                    detail="no_bound_collector: 当前账号尚未绑定工作微信采集席位，无法执行个人联系人移除",
                 ) from None
             raise HTTPException(status_code=422, detail="所选目标不可执行永久移除（不能移除当前登录账号自身或群会话）") from None
         return result
@@ -2591,12 +2758,151 @@ def detect_local_ffmpeg() -> bool:
     return False
 
 
+def _resolve_best_iso_timestamp(values: list[str | None]) -> str | None:
+    best_dt: datetime | None = None
+    fallback_raw: str | None = None
+    for raw in values:
+        if not raw or not isinstance(raw, str):
+            continue
+        text = raw.strip()
+        if not text:
+            continue
+        fallback_raw = text
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            else:
+                parsed = parsed.astimezone(timezone.utc)
+            if best_dt is None or parsed > best_dt:
+                best_dt = parsed
+        except ValueError:
+            continue
+    if best_dt is not None:
+        return best_dt.isoformat().replace("+00:00", "Z")
+    return fallback_raw
+
+
+def _build_cloud_source_status(
+    conn: sqlite3.Connection,
+    request: Request,
+    account_id: str,
+    bound_account_name: str,
+    base_last_sync_at: str | None,
+) -> dict:
+    from ..cloud.auth import resolve_request_cloud_user
+
+    cu = resolve_request_cloud_user(request)
+    try:
+        all_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT collector_wxid, display_name, owner_user_id, default_region,
+                       status, active_wechat_wxid, wechat_version, collector_version,
+                       last_heartbeat_at, last_push_at
+                FROM collector_accounts
+                WHERE enabled = 1
+                ORDER BY created_at ASC
+                """
+            ).fetchall()
+        ]
+    except sqlite3.OperationalError:
+        all_rows = []
+
+    is_admin = cu is None or cu.role == "admin"
+    if is_admin:
+        scoped_rows = all_rows
+        mismatch_rows = [r for r in scoped_rows if r.get("status") == "account_mismatch"]
+    else:
+        own_rows = [r for r in all_rows if r.get("owner_user_id") == cu.user_id]
+        mismatch_rows = [r for r in own_rows if r.get("status") == "account_mismatch"]
+        allowed_regs = set(cu.allowed_regions or ["eu"])
+        scoped_rows = own_rows if own_rows else [r for r in all_rows if r.get("default_region") in allowed_regs]
+
+    ts_candidates: list[str | None] = [base_last_sync_at]
+    for row in scoped_rows or all_rows:
+        ts_candidates.append(row.get("last_push_at"))
+        ts_candidates.append(row.get("last_heartbeat_at"))
+    cloud_last_sync = _resolve_best_iso_timestamp(ts_candidates)
+
+    configured = len(scoped_rows) > 0
+    ready = False
+    warning_level = "none"
+    cli_version = ""
+    wechat_ver = ""
+    active_account_id = ""
+    active_account_name = ""
+
+    if not scoped_rows:
+        message = (
+            "暂未登记工作微信采集席位，可在「团队与采集」签发 Mac 采集器令牌"
+            if is_admin
+            else "暂未绑定工作微信采集席位，请联系管理员分配"
+        )
+    elif mismatch_rows:
+        m = mismatch_rows[0]
+        seat_name = str(m.get("display_name") or m.get("collector_wxid") or "").strip()
+        expected_wxid = str(m.get("collector_wxid") or "").strip()
+        actual_wxid = str(m.get("active_wechat_wxid") or "非绑定账号").strip()
+        warning_level = "account_mismatch"
+        active_account_id = actual_wxid
+        active_account_name = seat_name
+        wechat_ver = str(m.get("wechat_version") or "").strip()
+        cli_version = str(m.get("collector_version") or "").strip()
+        message = f"采集席位「{seat_name}」当前登录微信号（{actual_wxid}）与绑定工作号（{expected_wxid}）不一致，已自动熔断暂停推送"
+    else:
+        online_rows = [r for r in scoped_rows if r.get("status") == "online"]
+        if online_rows:
+            ready = True
+            warning_level = "none"
+            first_on = online_rows[0]
+            cli_version = str(first_on.get("collector_version") or "cloud-collector").strip()
+            wechat_ver = str(first_on.get("wechat_version") or "").strip()
+            active_account_id = str(first_on.get("collector_wxid") or "").strip()
+            active_account_name = (
+                f"{len(online_rows)}/{len(scoped_rows)} 采集席位在线"
+                if len(scoped_rows) > 1
+                else str(first_on.get("display_name") or first_on.get("collector_wxid") or "").strip()
+            )
+            message = f"云端采集在线 · {len(online_rows)}/{len(scoped_rows)} 个工作微信席位正常推送"
+        else:
+            warning_level = "offline"
+            locked_rows = [r for r in scoped_rows if r.get("status") == "wechat_locked"]
+            if locked_rows:
+                lk = locked_rows[0]
+                seat_name = str(lk.get("display_name") or lk.get("collector_wxid") or "").strip()
+                message = f"采集席位「{seat_name}」桌面微信处于锁定或未登录状态，解锁后自动恢复推送"
+            else:
+                message = f"已登记 {len(scoped_rows)} 个工作微信席位，等待 Mac 采集端连接推送"
+
+    return {
+        "configured": configured,
+        "base_url": "cloud://push",
+        "reachable": True,
+        "ready": ready,
+        "warning_level": warning_level,
+        "cli_version": cli_version,
+        "active_account_id": active_account_id,
+        "active_account_name": active_account_name,
+        "wechat_installed": False,
+        "wechat_version": wechat_ver,
+        "wechat_is_app_store": None,
+        "ffmpeg_available": False,
+        "bound_account_id": account_id,
+        "bound_account_name": bound_account_name or "云端共用工作池",
+        "last_sync_at": cloud_last_sync,
+        "message": message,
+    }
+
+
 @router.get("/source/status")
 async def get_v2_source_status(
     request: Request,
     account_id: str = Query(min_length=1, max_length=512),
 ):
-    """只读探测本机微信版本与 wx-cli 服务兼容性状态（2s 超时容错，离线返回 200 而非 500）。"""
+    """只读探测本机微信版本与 wx-cli 服务兼容性状态（云端模式读取已注册采集器席位，绝不探测宿主机 127.0.0.1:9100）。"""
+    is_cloud = bool(getattr(request.app.state.settings, "is_cloud_mode", False))
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
         authorize_account(conn, request.app.state.settings, request.app.state.services, account_id)
@@ -2617,6 +2923,8 @@ async def get_v2_source_status(
             (self_row[0] if self_row and self_row[0] else "")
             or (acct_row[0] if acct_row and acct_row[0] else "")
         )
+        if is_cloud:
+            return _build_cloud_source_status(conn, request, account_id, bound_account_name, last_sync_at)
 
     wechat_info = detect_macos_wechat_app(DEFAULT_WECHAT_APP_PATH)
     wechat_ver = wechat_info["version"]

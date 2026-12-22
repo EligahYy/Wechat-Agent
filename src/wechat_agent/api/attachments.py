@@ -67,6 +67,14 @@ async def _fetch_live_wx_cli_media(
     attachment_id: str,
     media_format: Literal["ogg", "mp3"] | None,
 ) -> AttachmentFetch | None:
+    if getattr(request.app.state.settings, "is_cloud_mode", False):
+        return AttachmentFetch(
+            attachment_id=attachment_id,
+            state="unavailable",
+            content=None,
+            mime=None,
+            reason="cloud_text_only_phase1",
+        )
     services = request.app.state.services
     if services.source is not None and getattr(services.source, "account_id", None) == account_id:
         fetch_fn = getattr(services.source, "fetch_attachment", None)

@@ -9,6 +9,8 @@ import sqlite3
 from fastapi import APIRouter, Query, Request
 
 from .archive_access import authorize_archive
+from ..cloud.auth import require_cloud_user
+from ..v2.business_agent import load_operator_wxids
 from ..contacts.names import load_catalog, resolve_name
 from ..operations.service import OperationError
 from ..source.wx_cli import parse_wx_cli_media_attachment_id
@@ -208,11 +210,16 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
         placeholders=','.join('?' for _ in rows)
         for attachment in conn.execute(f'SELECT * FROM attachments WHERE account_id=? AND message_id IN ({placeholders}) ORDER BY attachment_id',[account_id,*[row['message_id'] for row in rows]]):
             attachment_map.setdefault(attachment['message_id'],[]).append(attachment)
+    operator_map=load_operator_wxids(conn)
     items=[]
     for row in rows:
+        sid_str=str(row['sender_id'] or '')
         person=people.get(row['sender_id'])
         if row['sender_id'] is None:
             sender={'contact_id':None,'display_name':'系统消息','role':None,'is_self':False,'identity_state':'unassigned'}
+        elif sid_str in operator_map:
+            op_disp=operator_map[sid_str]
+            sender={'contact_id':sid_str,'display_name':f'我方（{op_disp}）' if op_disp else '我方','role':None,'is_self':True,'identity_state':'active','name_status':'resolved'}
         elif person is None or person['identity_state']!='active':
             sender={'contact_id':None,'display_name':'归属待核实','role':None,'is_self':False,'identity_state':'quarantined'}
         else:
@@ -230,6 +237,60 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
 
 
 
+
+def _authorize_cloud_timeline_scope(conn, request: Request, account_id: str, contact_id: str) -> None:
+    if not getattr(request.app.state.settings, "is_cloud_mode", False):
+        return
+    user = require_cloud_user(request)
+    if user.role == "admin":
+        return
+    regs = [r for r in user.allowed_regions if r in ("eu", "us")] or ["eu"]
+    if isinstance(contact_id, str) and contact_id.startswith("company:"):
+        co_id = contact_id[len("company:") :].strip()
+        row = conn.execute(
+            "SELECT region FROM companies WHERE account_id = ? AND company_id = ?",
+            (account_id, co_id),
+        ).fetchone()
+        if row is None:
+            raise OperationError("messages_not_found", 404)
+        if str(row["region"] or "eu") not in regs:
+            raise OperationError("forbidden_company_access", 403)
+        return
+    rph = ",".join("?" for _ in regs)
+    in_allowed_co = conn.execute(
+        f"""
+        SELECT 1
+        FROM company_contacts cc
+        JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id
+        WHERE cc.account_id = ? AND cc.contact_id = ? AND co.region IN ({rph})
+        LIMIT 1
+        """,
+        [account_id, contact_id, *regs],
+    ).fetchone()
+    if in_allowed_co is not None:
+        return
+    in_allowed_col = conn.execute(
+        f"""
+        SELECT 1
+        FROM collector_accounts ca
+        WHERE (ca.owner_user_id = ? OR ca.default_region IN ({rph}))
+          AND (
+            EXISTS (SELECT 1 FROM contact_collector_remarks r WHERE r.collector_wxid = ca.collector_wxid AND r.contact_id = ?)
+            OR EXISTS (SELECT 1 FROM conversations cv WHERE cv.account_id = ? AND cv.collector_wxid = ca.collector_wxid AND cv.peer_contact_id = ?)
+            OR EXISTS (
+              SELECT 1 FROM conversation_collectors cc2
+              JOIN members m ON m.account_id = cc2.account_id AND m.conversation_id = cc2.conversation_id
+              WHERE cc2.account_id = ? AND cc2.collector_wxid = ca.collector_wxid AND m.contact_id = ?
+            )
+          )
+        LIMIT 1
+        """,
+        [user.user_id, *regs, contact_id, account_id, contact_id, account_id, contact_id],
+    ).fetchone()
+    if in_allowed_col is None:
+        raise OperationError("forbidden_company_access", 403)
+
+
 @router.get('/api/contacts/{contact_id}/messages')
 def messages(request:Request,contact_id:str,account_id:str=Query(min_length=1,max_length=512),q:str=Query(default='',max_length=256),
              conversation_id:str|None=Query(default=None,min_length=1,max_length=512),page_size:int=Query(default=50,ge=1,le=50),
@@ -237,7 +298,7 @@ def messages(request:Request,contact_id:str,account_id:str=Query(min_length=1,ma
              focus_id:str|None=Query(default=None,max_length=2048),focus_latest:bool=False,day:str|None=Query(default=None,max_length=10),date_latest:bool=False):
     try:
         with closing(open_existing_db(request.app.state.database_path,readonly=True)) as conn,conn:
-            conn.execute('BEGIN');authorize_archive(conn,request,account_id)
+            conn.execute('BEGIN');authorize_archive(conn,request,account_id);_authorize_cloud_timeline_scope(conn,request,account_id,contact_id)
             return read_timeline(conn,account_id,contact_id,q=q,conversation_id=conversation_id,page_size=page_size,cursor=cursor,before_cursor=before_cursor,focus_id=focus_id,focus_latest=focus_latest,day=day,date_latest=date_latest)
     except sqlite3.Error:
         raise OperationError('database_unavailable',503) from None
@@ -246,6 +307,6 @@ def messages(request:Request,contact_id:str,account_id:str=Query(min_length=1,ma
 def calendar(request:Request,contact_id:str,account_id:str=Query(min_length=1,max_length=512),month:str=Query(pattern=r'^\d{4}-\d{2}$'),conversation_id:str|None=Query(default=None,min_length=1,max_length=512)):
     try:
         with closing(open_existing_db(request.app.state.database_path,readonly=True)) as conn,conn:
-            conn.execute('BEGIN');authorize_archive(conn,request,account_id)
+            conn.execute('BEGIN');authorize_archive(conn,request,account_id);_authorize_cloud_timeline_scope(conn,request,account_id,contact_id)
             return read_calendar(conn,account_id,contact_id,month,conversation_id=conversation_id)
     except sqlite3.Error:raise OperationError('database_unavailable',503) from None

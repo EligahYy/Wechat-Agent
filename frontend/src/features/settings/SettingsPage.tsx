@@ -1,17 +1,28 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
+  Copy,
   Cpu,
+  Eye,
+  EyeOff,
   ExternalLink,
+  KeyRound,
+  LogOut,
   Monitor,
   RefreshCw,
   RotateCcw,
+  ShieldBan,
   ShieldCheck,
+  Trash2,
   Upload,
+  UserCheck,
   UserX,
 } from "lucide-react";
 import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
+  CloudCollectorOnboardingResponse,
+  CloudCollectorSummary,
   Preferences,
   V2AutoPipelineStatus,
   V2PurgedContactItem,
@@ -45,6 +56,7 @@ export function SettingsPage({
   onAutoConfigChanged,
   onManualSync,
   onSourceStatusUpdated,
+  onLoggedOut,
 }: {
   settings: AppSettings;
   saving: boolean;
@@ -57,7 +69,43 @@ export function SettingsPage({
   onAutoConfigChanged?: (snap: V2AutoPipelineStatus) => void;
   onManualSync?: () => Promise<void> | void;
   onSourceStatusUpdated?: (status: V2SourceLiveStatus) => void;
+  onLoggedOut?: () => void;
 }) {
+  const isCloudMode = settings.run_mode === "cloud";
+  const cloudUser = settings.cloud_user || null;
+
+  const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPwdFields, setShowPwdFields] = useState(false);
+  const [pwdSaving, setPwdSaving] = useState(false);
+  const [pwdMsg, setPwdMsg] = useState("");
+  const [pwdErr, setPwdErr] = useState("");
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  const [onboarding, setOnboarding] = useState<CloudCollectorOnboardingResponse | null>(null);
+  const [onboardingLoading, setOnboardingLoading] = useState(false);
+  const [cmdCopied, setCmdCopied] = useState(false);
+  const [unbindTarget, setUnbindTarget] = useState<CloudCollectorSummary | null>(null);
+  const [unbinding, setUnbinding] = useState(false);
+  const [unbindErr, setUnbindErr] = useState("");
+
+  const [personalBlItems, setPersonalBlItems] = useState<
+    Array<{
+      entry_id: string;
+      target_type: "contact" | "group";
+      target_id: string;
+      match_name: string;
+      reason: string;
+    }>
+  >([]);
+  const [blType, setBlType] = useState<"contact" | "group">("contact");
+  const [blMatchName, setBlMatchName] = useState("");
+  const [blTargetId, setBlTargetId] = useState("");
+  const [blBusy, setBlBusy] = useState(false);
+  const [blErr, setBlErr] = useState("");
+
   const [modelOpen, setModelOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -80,7 +128,7 @@ export function SettingsPage({
   onSourceStatusUpdatedRef.current = onSourceStatusUpdated;
 
   const probeSource = useCallback(async () => {
-    if (!accountId) return;
+    if (!accountId || isCloudMode) return;
     setProbing(true);
     setProbeError("");
     try {
@@ -94,10 +142,10 @@ export function SettingsPage({
     } finally {
       setProbing(false);
     }
-  }, [accountId]);
+  }, [accountId, isCloudMode]);
 
   const loadAutoConfig = useCallback(async () => {
-    if (!accountId) return;
+    if (!accountId || isCloudMode) return;
     try {
       const snap = await request<V2AutoPipelineStatus>(
         `/api/v2/pipeline/auto-status?${new URLSearchParams({ account_id: accountId })}`,
@@ -106,10 +154,10 @@ export function SettingsPage({
         setIntervalMinutes(snap.interval_minutes);
       }
     } catch {}
-  }, [accountId]);
+  }, [accountId, isCloudMode]);
 
   const loadPurgedList = useCallback(async () => {
-    if (!accountId) return;
+    if (!accountId || isCloudMode) return;
     setPurgedLoading(true);
     setPurgedError("");
     try {
@@ -122,23 +170,629 @@ export function SettingsPage({
     } finally {
       setPurgedLoading(false);
     }
-  }, [accountId]);
+  }, [accountId, isCloudMode]);
+
+  const loadPersonalBlacklist = useCallback(async () => {
+    if (!isCloudMode) return;
+    try {
+      const res = await request<{
+        items: Array<{
+          entry_id: string;
+          target_type: "contact" | "group";
+          target_id: string;
+          match_name: string;
+          reason: string;
+        }>;
+      }>("/api/cloud/me/blacklist");
+      setPersonalBlItems(Array.isArray(res?.items) ? res.items : []);
+    } catch {}
+  }, [isCloudMode]);
+
+  const loadCloudOnboarding = useCallback(async () => {
+    if (!isCloudMode) return;
+    setOnboardingLoading(true);
+    try {
+      const [res] = await Promise.all([
+        request<CloudCollectorOnboardingResponse>("/api/cloud/me/collector-onboarding"),
+        loadPersonalBlacklist(),
+      ]);
+      if (res && typeof res.install_command === "string") {
+        setOnboarding(res);
+      }
+    } catch {} finally {
+      setOnboardingLoading(false);
+    }
+  }, [isCloudMode, loadPersonalBlacklist]);
 
   useEffect(() => {
+    if (isCloudMode) {
+      void loadCloudOnboarding();
+      return;
+    }
     void probeSource();
     void loadAutoConfig();
     void loadPurgedList();
-  }, [probeSource, loadAutoConfig, loadPurgedList, revision, syncCompletedSeq]);
+  }, [
+    isCloudMode,
+    loadCloudOnboarding,
+    probeSource,
+    loadAutoConfig,
+    loadPurgedList,
+    revision,
+    syncCompletedSeq,
+  ]);
 
   const prevActiveRef = useRef(active);
   useEffect(() => {
     if (active && !prevActiveRef.current) {
-      void probeSource();
-      void loadAutoConfig();
-      void loadPurgedList();
+      if (isCloudMode) {
+        void loadCloudOnboarding();
+      } else {
+        void probeSource();
+        void loadAutoConfig();
+        void loadPurgedList();
+      }
     }
     prevActiveRef.current = active;
-  }, [active, probeSource, loadAutoConfig, loadPurgedList]);
+  }, [isCloudMode, active, loadCloudOnboarding, probeSource, loadAutoConfig, loadPurgedList]);
+
+  const handlePasswordChange = async (ev: FormEvent) => {
+    ev.preventDefault();
+    if (!oldPassword || newPassword.length < 6 || pwdSaving) return;
+    if (newPassword !== confirmPassword) {
+      setPwdErr("两次输入的新密码不一致");
+      return;
+    }
+    setPwdSaving(true);
+    setPwdErr("");
+    setPwdMsg("");
+    try {
+      await request("/api/cloud/auth/password", {
+        method: "POST",
+        body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
+      });
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPwdModalOpen(false);
+      setPwdMsg("密码已更新（其他设备登录会话已自动下线）");
+    } catch (err) {
+      setPwdErr(messageFor(err));
+    } finally {
+      setPwdSaving(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await request("/api/cloud/auth/logout", { method: "POST" });
+    } catch {}
+    setLoggingOut(false);
+    onLoggedOut?.();
+  };
+
+  const confirmSelfUnbindPurge = async () => {
+    if (!unbindTarget || unbinding) return;
+    setUnbinding(true);
+    setUnbindErr("");
+    try {
+      await request(
+        `/api/cloud/me/collectors/${encodeURIComponent(unbindTarget.collector_wxid)}/unbind-purge`,
+        { method: "POST" },
+      );
+      setUnbindTarget(null);
+      await loadCloudOnboarding();
+      onImported?.();
+    } catch (err) {
+      const msg = messageFor(err);
+      if (msg.includes("不存在") || msg.includes("已解绑") || msg.includes("404")) {
+        setUnbindTarget(null);
+        await loadCloudOnboarding();
+        onImported?.();
+      } else {
+        setUnbindErr(msg);
+      }
+    } finally {
+      setUnbinding(false);
+    }
+  };
+
+  const handleAddPersonalBlacklist = async (ev: FormEvent) => {
+    ev.preventDefault();
+    if ((!blMatchName.trim() && !blTargetId.trim()) || blBusy) return;
+    setBlBusy(true);
+    setBlErr("");
+    try {
+      await request("/api/cloud/me/blacklist", {
+        method: "POST",
+        body: JSON.stringify({
+          target_type: blType,
+          match_name: blMatchName.trim(),
+          target_id: blTargetId.trim(),
+        }),
+      });
+      setBlMatchName("");
+      setBlTargetId("");
+      await loadPersonalBlacklist();
+      onImported?.();
+    } catch (err) {
+      setBlErr(messageFor(err));
+    } finally {
+      setBlBusy(false);
+    }
+  };
+
+  const handleRemovePersonalBlacklist = async (entryId: string) => {
+    if (blBusy) return;
+    setBlBusy(true);
+    setBlErr("");
+    try {
+      await request(`/api/cloud/me/blacklist/${encodeURIComponent(entryId)}`, {
+        method: "DELETE",
+      });
+      await loadPersonalBlacklist();
+      onImported?.();
+    } catch (err) {
+      setBlErr(messageFor(err));
+    } finally {
+      setBlBusy(false);
+    }
+  };
+
+  if (isCloudMode) {
+    const collectors = settings.bound_collectors || [];
+    return (
+      <div className="ag-settings-bento">
+        {/* 1. 个人云端账号与登录安全 */}
+        <section className="ag-settings-card">
+          <header className="ag-settings-card-head">
+            <span className="ag-settings-card-title">
+              <UserCheck size={18} aria-hidden="true" />
+              个人账号与登录安全
+            </span>
+            <span className="ag-status-badge ok">
+              {cloudUser?.role === "admin" ? "管理员" : "业务跟进"}
+            </span>
+          </header>
+
+          <div className="ag-kv-list">
+            <div className="ag-kv-row">
+              <span>姓名 / 登录名</span>
+              <strong>
+                {cloudUser ? `${cloudUser.display_name}（@${cloudUser.username}）` : "—"}
+              </strong>
+            </div>
+            <div className="ag-kv-row">
+              <span>可访问工作区</span>
+              <strong>
+                {(cloudUser?.allowed_regions || ["eu"])
+                  .map((r) => (r === "us" ? "美区 (GLO)" : "欧区 (EU)"))
+                  .join(" · ")}
+              </strong>
+            </div>
+            <div className="ag-kv-row">
+              <span>登录密码安全</span>
+              <strong>已启用</strong>
+            </div>
+          </div>
+
+          {pwdMsg && (
+            <p className="field-hint" role="status">
+              {pwdMsg}
+            </p>
+          )}
+
+          <div className="ag-settings-actions">
+            <button
+              type="button"
+              className="button secondary ag-settings-btn"
+              onClick={() => {
+                setOldPassword("");
+                setNewPassword("");
+                setConfirmPassword("");
+                setShowPwdFields(false);
+                setPwdErr("");
+                setPwdModalOpen(true);
+              }}
+            >
+              <KeyRound size={13.5} />
+              修改登录密码
+            </button>
+            <button
+              type="button"
+              className="button secondary ag-settings-btn"
+              disabled={loggingOut}
+              onClick={() => void handleLogout()}
+            >
+              <LogOut size={13.5} />
+              {loggingOut ? "正在退出…" : "退出登录"}
+            </button>
+          </div>
+
+          {pwdModalOpen && (
+          <Dialog
+            open
+            title="修改登录密码"
+            onClose={() => !pwdSaving && setPwdModalOpen(false)}
+            footer={
+              <div className="cloud-modal-footer-actions">
+                <button
+                  type="button"
+                  aria-label="取消修改密码"
+                  className="bento-btn ghost sm"
+                  disabled={pwdSaving}
+                  onClick={() => setPwdModalOpen(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  form="cloud-self-pwd-form"
+                  className="bento-btn primary sm"
+                  disabled={
+                    !oldPassword ||
+                    newPassword.length < 6 ||
+                    newPassword !== confirmPassword ||
+                    pwdSaving
+                  }
+                >
+                  {pwdSaving ? "正在保存…" : "保存新密码"}
+                </button>
+              </div>
+            }
+          >
+            <form
+              id="cloud-self-pwd-form"
+              className="cloud-modal-form"
+              onSubmit={(ev) => void handlePasswordChange(ev)}
+            >
+              <label className="cloud-form-field">
+                <span>当前密码</span>
+                <div className="cloud-pwd-input-wrap">
+                  <input
+                    type={showPwdFields ? "text" : "password"}
+                    autoFocus
+                    value={oldPassword}
+                    onChange={(e) => setOldPassword(e.target.value)}
+                    placeholder="请输入当前登录密码"
+                    aria-label="当前密码"
+                  />
+                  <button
+                    type="button"
+                    className="cloud-pwd-eye-btn"
+                    aria-label={showPwdFields ? "隐藏密码明文" : "显示密码明文"}
+                    onClick={() => setShowPwdFields((v) => !v)}
+                  >
+                    {showPwdFields ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              </label>
+              <label className="cloud-form-field">
+                <span>新密码（至少 6 位）</span>
+                <input
+                  type={showPwdFields ? "text" : "password"}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="请输入至少 6 位新密码"
+                  aria-label="新密码"
+                />
+              </label>
+              <label className="cloud-form-field">
+                <span>确认新密码</span>
+                <input
+                  type={showPwdFields ? "text" : "password"}
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="请再次输入新密码"
+                  aria-label="确认新密码"
+                />
+              </label>
+              {confirmPassword && newPassword !== confirmPassword && (
+                <p className="ag-purge-error" role="alert">
+                  两次输入的新密码不一致，请核对。
+                </p>
+              )}
+              {pwdErr && (
+                <p className="ag-purge-error" role="alert">
+                  {pwdErr}
+                </p>
+              )}
+            </form>
+          </Dialog>
+          )}
+        </section>
+
+        {/* 2. 名下绑定工作微信采集状态 */}
+        <section className="ag-settings-card">
+          <header className="ag-settings-card-head">
+            <span className="ag-settings-card-title">
+              <ShieldCheck size={18} aria-hidden="true" />
+              我的工作微信采集状态
+            </span>
+            <span className={`ag-status-badge ${collectors.some((c) => c.status === "online") ? "ok" : "off"}`}>
+              {collectors.length > 0 ? `已绑定 ${collectors.length} 个工作号` : "待安装绑定"}
+            </span>
+          </header>
+
+          {collectors.length === 0 ? (
+            <>
+              {onboarding?.install_command && (
+                <div className="cloud-install-cmd-banner" style={{ margin: "8px 0 10px" }}>
+                  <div>
+                    <strong>Mac 终端一键安装并自动绑定命令：</strong>
+                    <code>{onboarding.install_command}</code>
+                  </div>
+                </div>
+              )}
+              <div className="ag-settings-actions">
+                {onboarding?.install_command && (
+                  <button
+                    type="button"
+                    className="button primary ag-settings-btn"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(onboarding.install_command);
+                      setCmdCopied(true);
+                    }}
+                  >
+                    <Copy size={13.5} />
+                    {cmdCopied ? "已复制（请打开 Mac 终端粘贴回车）" : "一键复制安装命令"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button secondary ag-settings-btn"
+                  disabled={onboardingLoading}
+                  onClick={() => {
+                    void loadCloudOnboarding();
+                    onImported?.();
+                  }}
+                >
+                  <RefreshCw size={13.5} className={onboardingLoading ? "spin" : undefined} />
+                  刷新绑定状态
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="ag-kv-list">
+              {collectors.map((col) => (
+                <div key={col.collector_wxid} className="ag-kv-row" style={{ flexWrap: "wrap", gap: "8px" }}>
+                  <div>
+                    <strong>{col.display_name || col.collector_wxid}</strong>{" "}
+                    <span className="crm-muted">({col.collector_wxid})</span>
+                    {col.wechat_version ? ` · 微信 v${col.wechat_version}` : ""}
+                    <div className="field-hint" style={{ marginTop: 2 }}>
+                      {col.status === "online"
+                        ? `在线推送中（今日 ${col.pushed_today_count} 条）`
+                        : col.status === "account_mismatch"
+                          ? "切号熔断暂停（请切回已绑定的工作微信号）"
+                          : col.last_heartbeat_at
+                            ? `最近心跳 ${formatBeijingShortTime(col.last_heartbeat_at)}`
+                            : "等待首次连接"}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="button secondary ag-settings-btn"
+                    onClick={() => {
+                      setUnbindErr("");
+                      setUnbindTarget(col);
+                    }}
+                  >
+                    <Trash2 size={13} />
+                    选错微信号？解绑并清除该号上云数据
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+        </section>
+
+        {/* 3. 个人同步黑名单（每个成员独立维护自己微信不采集的私人好友与非业务群） */}
+        <section className="ag-settings-card" aria-label="我的同步黑名单">
+          <header className="ag-settings-card-head">
+            <span className="ag-settings-card-title">
+              <ShieldBan size={18} aria-hidden="true" />
+              我的同步黑名单
+            </span>
+            <span className="ag-status-badge off">{personalBlItems.length} 项</span>
+          </header>
+
+          <form
+            className="cloud-personal-bl-form"
+            onSubmit={(ev) => void handleAddPersonalBlacklist(ev)}
+          >
+            <div className="bento-role-segment" role="group" aria-label="黑名单目标类型">
+              <button
+                type="button"
+                aria-label="黑名单类型联系人"
+                className={`bento-seg-btn${blType === "contact" ? " is-active" : ""}`}
+                onClick={() => setBlType("contact")}
+              >
+                个人联系人
+              </button>
+              <button
+                type="button"
+                aria-label="黑名单类型群聊"
+                className={`bento-seg-btn${blType === "group" ? " is-active" : ""}`}
+                onClick={() => setBlType("group")}
+              >
+                微信群聊
+              </button>
+            </div>
+            <input
+              type="text"
+              value={blMatchName}
+              onChange={(e) => setBlMatchName(e.target.value)}
+              placeholder={blType === "group" ? "群名称（如：家人群）" : "备注名或微信昵称"}
+              aria-label="黑名单备注或群名"
+            />
+            <input
+              type="text"
+              value={blTargetId}
+              onChange={(e) => setBlTargetId(e.target.value)}
+              placeholder={blType === "group" ? "群 ID（选填）" : "wxid（选填）"}
+              aria-label="黑名单微信ID选填"
+            />
+            <button
+              type="submit"
+              className="bento-btn danger sm"
+              disabled={(!blMatchName.trim() && !blTargetId.trim()) || blBusy}
+            >
+              <ShieldBan size={13} />
+              <span>添加黑名单</span>
+            </button>
+          </form>
+
+          {blErr && (
+            <p className="ag-purge-error" role="alert">
+              {blErr}
+            </p>
+          )}
+
+          {personalBlItems.length === 0 ? (
+            <div className="field-hint">当前未设置同步黑名单。</div>
+          ) : (
+            <div className="ag-kv-list">
+              {personalBlItems.map((b) => (
+                <div key={b.entry_id} className="ag-kv-row" style={{ gap: 8 }}>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span className="bento-badge muted">
+                      {b.target_type === "group" ? "群聊" : "联系人"}
+                    </span>
+                    <strong>{b.match_name || b.target_id}</strong>
+                    {b.match_name && b.target_id && (
+                      <code className="crm-muted" style={{ fontSize: 12 }}>{b.target_id}</code>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="bento-btn ghost xs"
+                    aria-label={`移出黑名单 ${b.entry_id}`}
+                    disabled={blBusy}
+                    onClick={() => void handleRemovePersonalBlacklist(b.entry_id)}
+                  >
+                    <RotateCcw size={12} />
+                    <span>移出</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* 4. 个人界面偏好 */}
+        <section className="ag-settings-card">
+          <header className="ag-settings-card-head">
+            <span className="ag-settings-card-title">
+              <Monitor size={18} aria-hidden="true" />
+              个人界面外观
+            </span>
+          </header>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <strong>主题外观</strong>
+            </div>
+            <div inert={disabled}>
+              <SegmentedControl
+                label="外观主题"
+                value={settings.preferences.appearance}
+                onChange={(appearance) => void onSave({ appearance }).catch(() => {})}
+                options={[
+                  { value: "system", label: "跟随系统" },
+                  { value: "light", label: "浅色" },
+                  { value: "dark", label: "深色" },
+                ]}
+              />
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <strong>减少动态效果</strong>
+            </div>
+            <button
+              type="button"
+              className="switch"
+              role="switch"
+              aria-label="减少动态效果"
+              aria-checked={settings.preferences.reduce_motion}
+              disabled={disabled}
+              onClick={() =>
+                void onSave({
+                  reduce_motion: !settings.preferences.reduce_motion,
+                }).catch(() => {})
+              }
+            >
+              <span />
+            </button>
+          </div>
+        </section>
+
+        {unbindTarget && (
+          <div
+            className="ag-purge-modal-backdrop"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget && !unbinding) setUnbindTarget(null);
+            }}
+          >
+            <div
+              className="ag-purge-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="解绑微信号并清空上云记录"
+            >
+              <div className="ag-purge-modal-head">
+                <span className="ag-purge-warn-icon" aria-hidden="true">
+                  <AlertTriangle size={18} />
+                </span>
+                <div>
+                  <h3>解绑微信号并清空该号上云记录</h3>
+                  <p>
+                    目标微信号：
+                    <strong>
+                      {unbindTarget.display_name || unbindTarget.collector_wxid}（{unbindTarget.collector_wxid}）
+                    </strong>
+                  </p>
+                </div>
+              </div>
+              <ul className="ag-purge-consequences">
+                <li>立即吊销该微信号的采集推送令牌，本机采集器停止继续上传；</li>
+                <li>物理删除该微信号已上传云端的全部私聊记录、专属群聊、全文检索索引及仅关联该号的孤立联系人与空壳公司（其他同事共有的业务群不受影响）；</li>
+                <li>清理完成后，你可重新运行一键安装脚本按昵称选择正确的工作微信号。</li>
+              </ul>
+              {unbindErr && (
+                <p className="ag-purge-error" role="alert">
+                  {unbindErr}
+                </p>
+              )}
+              <div className="ag-purge-modal-foot">
+                <button
+                  type="button"
+                  className="ag-btn ghost"
+                  disabled={unbinding}
+                  onClick={() => setUnbindTarget(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="ag-btn danger-solid"
+                  disabled={unbinding}
+                  onClick={() => void confirmSelfUnbindPurge()}
+                >
+                  {unbinding ? "正在解绑并清库…" : "确认解绑并清空云端记录"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   const handleIntervalChange = async (nextMinutes: number) => {
     if (!accountId || savingInterval) return;

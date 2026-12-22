@@ -22,23 +22,30 @@ export async function request<T>(
       ...init.headers,
     },
   });
-  let data;
+  let data: any;
   try {
     data = await response.json();
   } catch {
     throw new ApiError("invalid_api_response", response.status);
   }
-  if (!response.ok)
-    throw new ApiError(
-      data.code || "request_failed",
-      response.status,
-      data.details || {},
-      typeof data.message === "string"
+  if (!response.ok) {
+    const nestedDetail =
+      data && typeof data.detail === "object" && data.detail !== null ? data.detail : null;
+    const errCode =
+      (typeof data?.code === "string" && data.code) ||
+      (typeof nestedDetail?.code === "string" && nestedDetail.code) ||
+      "request_failed";
+    const errDetails = data?.details || nestedDetail?.details || {};
+    const errMsg =
+      typeof data?.message === "string"
         ? data.message
-        : typeof data.detail === "string"
-          ? data.detail
-          : "",
-    );
+        : typeof nestedDetail?.message === "string"
+          ? nestedDetail.message
+          : typeof data?.detail === "string"
+            ? data.detail
+            : "";
+    throw new ApiError(errCode, response.status, errDetails, errMsg);
+  }
   return data as T;
 }
 export type AttachmentFailureDiagnosis = {
@@ -142,6 +149,15 @@ export const messageFor = (error: unknown) => {
   }
   return error instanceof ApiError
     ? {
+        auth_required: "请先登录云端工作台",
+        invalid_credentials: "账号或密码错误",
+        invalid_old_password: "原密码不正确",
+        admin_required: "仅管理员可执行此操作",
+        forbidden_admin_only: "仅管理员可执行此操作",
+        forbidden_company_access: "无权访问他人负责的客户档案",
+        forbidden_region: "当前账号未开通该大区权限",
+        collector_account_mismatch: "采集器登录微信号与绑定工作号不一致，已自动熔断暂停",
+        invalid_region: "无效的大区参数",
         message_cursor_stale: "原文已更新，请重新加载",
         message_cursor_invalid: "分页信息已失效，请重新加载",
         messages_not_found: "该联系人的原文不可用",
@@ -214,6 +230,5 @@ export const messageFor = (error: unknown) => {
         invalid_shipment_status: "无效的备货状态",
         invalid_todo_status: "无效的待办状态",
       }[error.code] || error.serverMessage || "操作未完成，请重试"
-    : "连接失败，请确认本地服务已启动";
-
-}
+    : "连接失败，请确认服务已启动";
+};

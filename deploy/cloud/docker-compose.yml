@@ -1,0 +1,38 @@
+services:
+  crm-api:
+    build:
+      context: ../..
+      dockerfile: deploy/cloud/Dockerfile
+    container_name: temucrm-api
+    restart: unless-stopped
+    mem_limit: 900m
+    memswap_limit: 1800m
+    environment:
+      CRM_MODE: "cloud"
+      WECHAT_AGENT_DATA_DIR: "/data/crm"
+      CRM_ADMIN_INIT_USERNAME: "${CRM_ADMIN_INIT_USERNAME:-admin}"
+      CRM_ADMIN_INIT_PASSWORD: "${CRM_ADMIN_INIT_PASSWORD}"
+      CRM_SESSION_SECRET: "${CRM_SESSION_SECRET}"
+      CRM_COOKIE_SECURE: "${CRM_COOKIE_SECURE:-true}"
+      TZ: "Asia/Shanghai"
+    volumes:
+      - ../../.cloud-data/crm:/data/crm
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: temucrm-caddy
+    restart: unless-stopped
+    mem_limit: 192m
+    depends_on:
+      - crm-api
+    environment:
+      CRM_PUBLIC_IP: "${CRM_PUBLIC_IP:-127.0.0.1}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../../.cloud-data/caddy_data:/data
+      - ../../.cloud-data/caddy_config:/config

@@ -4,24 +4,31 @@ import {
   Building2,
   ListTodo,
   Settings as SettingsIcon,
+  Shield,
   Sun,
   Moon,
   RefreshCw,
   Pause,
   Play,
   AlertTriangle,
+  Copy,
   PanelLeftClose,
+  Terminal,
   PanelLeftOpen,
   Users,
 } from "lucide-react";
 import { MotionConfig, motion } from "motion/react";
-import { request, messageFor } from "../api/client";
+import { ApiError, request, messageFor } from "../api/client";
 import type {
   AppSettings,
+  CloudCollectorOnboardingResponse,
+  CloudRegion,
   Preferences,
   V2AutoPipelineStatus,
   V2SourceLiveStatus,
 } from "../api/types";
+import { LoginPage } from "../features/cloud/LoginPage";
+import { TeamAndCollectorsPage } from "../features/cloud/TeamAndCollectorsPage";
 import type { MessageJumpTarget } from "../features/messages/MessageBrowser";
 import {
   CompanyArchivePage,
@@ -58,6 +65,19 @@ export function App() {
       return next;
     });
   }, []);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [activeRegion, setActiveRegion] = useState<CloudRegion>(() => {
+    try {
+      return localStorage.getItem("crm-cloud-region") === "us" ? "us" : "eu";
+    } catch {
+      return "eu";
+    }
+  });
+  const [collectorOnboarding, setCollectorOnboarding] =
+    useState<CloudCollectorOnboardingResponse | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [onboardingCmdCopied, setOnboardingCmdCopied] = useState(false);
+
   const [returnToPage, setReturnToPage] = useState<"todos" | "companies">("companies");
   const [activeCompanyId, setActiveCompanyId] = useState<string | null>(null);
   const [companyQueueIds, setCompanyQueueIds] = useState<string[]>([]);
@@ -90,7 +110,7 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null),
     [loadError, setLoadError] = useState(""),
     [prefError, setPrefError] = useState(""),
-    [page, setPage] = useState<"todos" | "companies" | "contacts" | "settings">("todos"),
+    [page, setPage] = useState<"todos" | "companies" | "contacts" | "team" | "settings">("todos"),
     [revision, setRevision] = useState(0),
     [syncCompletedSeq, setSyncCompletedSeq] = useState(0),
     [saving, setSaving] = useState(false),
@@ -103,14 +123,60 @@ export function App() {
       const result = await request<AppSettings>("/api/settings");
       settingsRef.current = result;
       setSettings(result);
+      setAuthRequired(false);
       setLoadError("");
     } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 401) {
+        settingsRef.current = null;
+        setSettings(null);
+        setAuthRequired(true);
+        setLoadError("");
+        return;
+      }
       setLoadError(messageFor(reason));
     }
   }, []);
   useEffect(() => {
     void loadSettings();
   }, [loadSettings]);
+
+  useEffect(() => {
+    if (settings?.run_mode !== "cloud" || !settings.cloud_user) {
+      setCollectorOnboarding(null);
+      return;
+    }
+    const allowed = settings.cloud_user.allowed_regions || ["eu"];
+    if (!allowed.includes(activeRegion)) {
+      setActiveRegion(allowed[0] || "eu");
+    }
+    if ((settings.bound_collectors || []).length > 0) {
+      setCollectorOnboarding(null);
+      return;
+    }
+    let cancelled = false;
+    void request<CloudCollectorOnboardingResponse>("/api/cloud/me/collector-onboarding")
+      .then((res) => {
+        if (!cancelled && res && typeof res.install_command === "string") {
+          setCollectorOnboarding(res);
+        }
+      })
+      .catch(() => {});
+    // Auto-poll settings every 6s while unbound so binding in Terminal immediately updates the web UI
+    const bindPollTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void loadSettings();
+    }, 6000);
+    return () => {
+      cancelled = true;
+      clearInterval(bindPollTimer);
+    };
+  }, [
+    settings?.run_mode,
+    settings?.cloud_user?.user_id,
+    settings?.bound_collectors?.length,
+    revision,
+  ]);
+
   const finished = useCallback(() => {
     setRevision((value) => value + 1);
     setSyncCompletedSeq((value) => value + 1);
@@ -120,6 +186,22 @@ export function App() {
 
   const [sourceLive, setSourceLive] = useState<V2SourceLiveStatus | null>(null);
   const [dismissedWarningMsg, setDismissedWarningMsg] = useState("");
+  const lastCloudSyncAtRef = useRef<string | null | undefined>(undefined);
+  const prevBoundSigRef = useRef<string | null>(null);
+  const boundCollectorsSig = (settings?.bound_collectors || [])
+    .map((c) => `${c.collector_wxid}:${c.status}:${c.pushed_today_count ?? 0}:${c.last_push_at || ""}`)
+    .join("|");
+
+  useEffect(() => {
+    if (!settings || settings.run_mode !== "cloud") {
+      prevBoundSigRef.current = null;
+      return;
+    }
+    if (prevBoundSigRef.current !== null && prevBoundSigRef.current !== boundCollectorsSig) {
+      setRevision((v) => v + 1);
+    }
+    prevBoundSigRef.current = boundCollectorsSig;
+  }, [settings?.run_mode, boundCollectorsSig]);
 
   useEffect(() => {
     const accountId = settings?.account_id || null;
@@ -156,21 +238,42 @@ export function App() {
     const accountId = settings?.account_id;
     if (!accountId) {
       setSourceLive(null);
+      lastCloudSyncAtRef.current = undefined;
       return;
     }
     let cancelled = false;
+    const isCloud = settings?.run_mode === "cloud";
     const params = new URLSearchParams({ account_id: accountId });
-    void request<V2SourceLiveStatus>(`/api/v2/source/status?${params}`)
-      .then((res) => {
-        if (!cancelled && res && typeof res.ready === "boolean") {
-          setSourceLive(res);
-        }
-      })
-      .catch(() => {});
+    const fetchStatus = () => {
+      void request<V2SourceLiveStatus>(`/api/v2/source/status?${params}`)
+        .then((res) => {
+          if (!cancelled && res && typeof res.ready === "boolean") {
+            setSourceLive(res);
+            if (isCloud) {
+              const prevTs = lastCloudSyncAtRef.current;
+              const nextTs = res.last_sync_at ?? null;
+              lastCloudSyncAtRef.current = nextTs;
+              if (prevTs !== undefined && nextTs && nextTs !== prevTs) {
+                setRevision((v) => v + 1);
+                void loadSettings();
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    };
+    fetchStatus();
+    const pollTimer = isCloud
+      ? setInterval(() => {
+          if (typeof document !== "undefined" && document.hidden) return;
+          fetchStatus();
+        }, 15000)
+      : null;
     return () => {
       cancelled = true;
+      if (pollTimer) clearInterval(pollTimer);
     };
-  }, [settings?.account_id, syncCompletedSeq]);
+  }, [settings?.account_id, settings?.run_mode, boundCollectorsSig, syncCompletedSeq, revision, loadSettings]);
 
   const [autoEnabled, setAutoEnabled] = useState(true);
   const [autoRunning, setAutoRunning] = useState(false);
@@ -372,6 +475,17 @@ export function App() {
     }
   };
 
+  if (authRequired) {
+    return (
+      <LoginPage
+        onLoggedIn={async () => {
+          setAuthRequired(false);
+          await loadSettings();
+        }}
+      />
+    );
+  }
+
   if (!settings)
     return (
       <main className="app-loading">
@@ -392,6 +506,15 @@ export function App() {
         )}
       </main>
     );
+
+  const isCloudMode = settings.run_mode === "cloud";
+  const isCloudAdmin = isCloudMode && settings.cloud_user?.role === "admin";
+  const collectorCheckPage: "team" | "settings" = isCloudAdmin ? "team" : "settings";
+  const collectorCheckLabel = isCloudAdmin ? "前往应用后台管理检查" : "前往设置检查";
+  const allowedRegions: CloudRegion[] = isCloudMode
+    ? settings.cloud_user?.allowed_regions || ["eu"]
+    : ["eu"];
+  const effectiveRegion: CloudRegion | undefined = isCloudMode ? activeRegion : undefined;
 
   const effectiveReduceMotion = Boolean(
     settings.preferences.reduce_motion || systemReduceMotion,
@@ -436,7 +559,9 @@ export function App() {
               <div className="ag-brand-title">
                 <strong>半托头程CRM</strong>
               </div>
-              <small>欧区头程跟进工作台</small>
+              <small>
+                {isCloudMode && activeRegion === "us" ? "美区头程跟进工作台" : "欧区头程跟进工作台"}
+              </small>
             </div>
             <button
               type="button"
@@ -448,14 +573,77 @@ export function App() {
               {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
             </button>
           </div>
+
+          {isCloudMode && allowedRegions.length > 1 && (
+            <div
+              className={`cloud-region-switcher${sidebarCollapsed ? " is-collapsed" : ""}`}
+              role="group"
+              aria-label="大区工作台切换"
+            >
+              {(["eu", "us"] as const).map((reg) => {
+                const isCurrent = activeRegion === reg;
+                const label = reg === "eu" ? "欧区" : "美区";
+                const code = reg === "eu" ? "EU" : "GLO";
+                return (
+                  <button
+                    key={reg}
+                    type="button"
+                    aria-label={`切换${label}工作台`}
+                    title={sidebarCollapsed ? `${label}工作台 (${code})` : undefined}
+                    aria-pressed={isCurrent}
+                    className={`cloud-region-btn${isCurrent ? " is-active" : ""}`}
+                    onClick={() => {
+                      if (activeRegion === reg) return;
+                      setActiveRegion(reg);
+                      try {
+                        localStorage.setItem("crm-cloud-region", reg);
+                      } catch {}
+                      setActiveCompanyId(null);
+                      setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev));
+                      setTodoViewState((prev) => ({
+                        ...prev,
+                        anchorCompanyId: null,
+                        steppedInDetail: false,
+                        cachedFeed: null,
+                      }));
+                      setArchiveViewState((prev) => ({
+                        ...prev,
+                        anchorCompanyId: null,
+                        steppedInDetail: false,
+                        cachedCompanies: null,
+                      }));
+                      setDirectoryViewState((prev) => ({
+                        ...prev,
+                        activeId: null,
+                        cachedDirectory: null,
+                      }));
+                    }}
+                  >
+                    {sidebarCollapsed ? (
+                      <span className="cloud-region-code-pill">{code}</span>
+                    ) : (
+                      <>
+                        <span>{label}</span>
+                        <small>{code}</small>
+                      </>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <nav aria-label="主导航">
             {(
               [
-                { value: "todos", label: "跟进待办", icon: ListTodo },
-                { value: "companies", label: "公司档案", icon: Building2 },
-                { value: "contacts", label: "联系人身份", icon: Users },
-                { value: "settings", label: "设置", icon: SettingsIcon },
-              ] as const
+                { value: "todos" as const, label: "跟进待办", icon: ListTodo },
+                { value: "companies" as const, label: "公司档案", icon: Building2 },
+                { value: "contacts" as const, label: "联系人身份", icon: Users },
+                ...(isCloudMode && settings.cloud_user?.role === "admin"
+                  ? [{ value: "team" as const, label: "应用后台管理", icon: Shield }]
+                  : []),
+                { value: "settings" as const, label: "设置", icon: SettingsIcon },
+              ]
             ).map((item) => (
               <button
                 type="button"
@@ -499,20 +687,27 @@ export function App() {
                   : isOffline
                     ? ""
                     : " online";
+              const isZeroCloudSeats = isCloudMode && sourceLive !== null && !sourceLive.configured && !hasHardWarn;
               const statusText = !settings.account_id
                 ? "未绑定微信"
                 : hasHardWarn
                   ? "采集异常 · 请检查"
-                  : isOffline
-                    ? "采集服务未就绪"
-                    : "本机微信已连接";
+                  : isZeroCloudSeats
+                    ? "待接入采集席位"
+                    : isOffline
+                      ? isCloudMode
+                        ? "采集器待连接"
+                        : "采集服务未就绪"
+                      : isCloudMode
+                        ? `${sourceLive?.active_account_name || settings.cloud_user?.display_name || "云端在线"}`
+                        : "本机微信已连接";
               const titleTip = sourceLive?.message || settings.account_id || "未绑定工作微信";
               return (
                 <button
                   type="button"
                   className="ag-sidebar-status ag-sidebar-status-btn"
                   title={`${statusText} · ${titleTip}`}
-                  onClick={() => setPage("settings")}
+                  onClick={() => setPage(collectorCheckPage)}
                 >
                   <span className={`ag-status-dot${dotClass}`} />
                   <span className="ag-status-label">{statusText}</span>
@@ -576,13 +771,13 @@ export function App() {
                   <span>{sourceLive.message}</span>
                 </div>
                 <div className="ag-source-warning-actions">
-                  {page !== "settings" && (
+                  {page !== collectorCheckPage && (
                     <button
                       type="button"
                       className="ag-btn ghost ag-btn-xs"
-                      onClick={() => setPage("settings")}
+                      onClick={() => setPage(collectorCheckPage)}
                     >
-                      前往设置检查
+                      {collectorCheckLabel}
                     </button>
                   )}
                   <button
@@ -594,6 +789,53 @@ export function App() {
                   </button>
                 </div>
               </div>
+            )}
+          {isCloudMode &&
+            (settings.bound_collectors || []).length === 0 &&
+            !onboardingDismissed &&
+            page !== "settings" && (
+              <section
+                className="cloud-onboarding-strip"
+                aria-label="工作微信采集器自助绑定引导"
+              >
+                <div className="cloud-onboarding-copy">
+                  <Terminal size={15} aria-hidden="true" />
+                  <span>
+                    <strong>一键安装 Mac 工作微信采集器：</strong>
+                    ① 点击右侧复制命令 → ② 按 <kbd>⌘+空格</kbd> 打开「终端」粘贴并回车 → ③ 按昵称确认工作微信即自动完成绑定
+                  </span>
+                </div>
+                <div className="cloud-onboarding-actions">
+                  {collectorOnboarding?.install_command && (
+                    <button
+                      type="button"
+                      className="ag-btn primary ag-btn-xs"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(collectorOnboarding.install_command);
+                        setOnboardingCmdCopied(true);
+                        setToast("已复制安装命令！请按 ⌘+空格 打开 Mac「终端」粘贴并回车");
+                      }}
+                    >
+                      <Copy size={12} />
+                      <span>{onboardingCmdCopied ? "已复制（去终端粘贴回车）" : "一键复制安装命令"}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setPage("settings")}
+                  >
+                    查看完整命令
+                  </button>
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => setOnboardingDismissed(true)}
+                  >
+                    稍后
+                  </button>
+                </div>
+              </section>
             )}
           {prefError && (
             <div className="error-banner" role="alert">
@@ -611,7 +853,7 @@ export function App() {
                   className="ag-sync-now-btn"
                   disabled={manualSyncing || autoRunning || !settings.account_id}
                   onClick={() => void triggerManualSync()}
-                  title="立即增量拉取微信新消息并整理待办（最快间隔 30 秒）"
+                  title="立即触发待办与记忆整理（最快间隔 30 秒）"
                 >
                   <RefreshCw size={12} className={manualSyncing ? "spin" : undefined} />
                   <span>立即同步</span>
@@ -647,6 +889,7 @@ export function App() {
                   <div className="page-enter">
                     <WorkspaceOverviewPage
                       settings={settings}
+                      region={effectiveRegion}
                       revision={revision}
                       viewState={todoViewState}
                       onViewStateChange={(patch) =>
@@ -674,6 +917,10 @@ export function App() {
                         setChatDrawer((prev) => (prev.open ? { ...prev, open: false } : prev))
                       }
                       autoSyncControl={autoSyncControls}
+                      autoEnabled={autoEnabled}
+                      onOpenAdminModelConfig={
+                        isCloudMode && isCloudAdmin ? () => setPage("team") : undefined
+                      }
                       notify={setToast}
                     />
                   </div>
@@ -780,6 +1027,7 @@ export function App() {
                     ) : (
                       <CompanyArchivePage
                         settings={settings}
+                        region={effectiveRegion}
                         revision={revision}
                         viewState={archiveViewState}
                         onViewStateChange={(patch) =>
@@ -803,6 +1051,7 @@ export function App() {
                   <div className="page-enter">
                     <V2IdentityDirectoryPage
                       settings={settings}
+                      region={effectiveRegion}
                       revision={revision}
                       viewState={directoryViewState}
                       onViewStateChange={(patch) =>
@@ -822,6 +1071,16 @@ export function App() {
                         setPage("companies");
                       }}
                       autoSyncControl={autoSyncControls}
+                      notify={setToast}
+                    />
+                  </div>
+                )}
+                {page === "team" && isCloudMode && settings.cloud_user?.role === "admin" && (
+                  <div className="page-enter">
+                    <TeamAndCollectorsPage
+                      settings={settings}
+                      onUsersChanged={finished}
+                      onModelChanged={() => void loadSettings()}
                       notify={setToast}
                     />
                   </div>
@@ -854,6 +1113,13 @@ export function App() {
               onAutoConfigChanged={applyAutoSnapshot}
               onManualSync={triggerManualSync}
               onSourceStatusUpdated={setSourceLive}
+              onLoggedOut={() => {
+                settingsRef.current = null;
+                setSettings(null);
+                setCollectorOnboarding(null);
+                setOnboardingDismissed(false);
+                setAuthRequired(true);
+              }}
             />
           </div>
         </main>

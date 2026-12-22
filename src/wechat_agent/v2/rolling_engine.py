@@ -28,6 +28,14 @@ from ..model.credentials import CredentialStore
 from ..storage.db import open_existing_db
 from ..time_utils import beijing_day_str, beijing_today
 from .company_links import atomic_transaction
+from datetime import timedelta
+from ..cloud.regions import (
+    CLOUD_SHARED_ACCOUNT_ID,
+    detect_cross_region_signals,
+    extract_regional_orders,
+    normalize_region,
+    normalize_regional_channel,
+)
 from .business_agent import (
     _coerce_null_dict_fields,
     _extract_reply_to_msg_id,
@@ -35,6 +43,7 @@ from .business_agent import (
     _parse_iso_dt,
     heal_bound_company_group_watermarks,
     load_company_contact_aliases,
+    load_operator_wxids,
     message_mentions_aliases,
     resolve_company_rooms,
     run_company_business_agent,
@@ -84,7 +93,7 @@ L1_ROUTER_PROMPT = """你是跨境头程促单工作台的全量会话路由器�
    - `internal_group`: 平台内部同事工作群、项目沟通群
    - `noise`: 亲友生活、纯外部广告营销、与跨境/Temu业务完全无关的闲聊群（**注意：买手较多或类目对接群如“XX类目对接群”内往往有真实跨境商家，绝不能标为 `noise`！应按单商家/多商家归为 `dedicated_group` 或 `multi_merchant_group`，仅在下述 `demand_merchants` 提取时按单条消息过滤非头程事项**）
 2. 严格区分【头程物流买方货主（demand_merchants）】、【平台买手/运营同事（platform_ids）】与【卖方物流货代（supply_or_internal_ids）】：
-   - 只有明确发起或讨论【自家中国→欧洲头程干线物流需求】（询问海运/班列/卡航/空派运费时效、报自家待发货盘箱数/体积/重量/柜型、沟通提货清关或 `EU-FH` 头程建单）的具体卖家发言人 `sender_id`，才放入 `demand_merchants`！
+   - 只有明确发起或讨论【自家中国→欧洲/美国头程干线物流需求】（询问海运/班列/卡航/空派/美森/以星/普船/海卡运费时效、报自家待发货盘箱数/体积/重量/柜型、沟通提货清关或 `EU-FH` / `FH` 头程建单）的具体卖家发言人 `sender_id`，才放入 `demand_merchants`！
    - **平台买手/运营识别（放入 `platform_ids`，严禁放入 `demand_merchants`）**：昵称含内部花名工号（`xxx.yyy` 或 `姓名(xxx.yy)`）、`站点咨询`、`半模式`、`邀请码`、`XX日出差信息稍晚回`，或在群内拉群介绍“@头程同事 帮忙对接下这个商家”、审批开站/加站/商品核价的平台买手与运营人员，必须放入 `platform_ids`！
    - **买手侧工作豁免**：仅发送 `Sku ID / Spu ID`、亚马逊等外站竞品`参考链接`、商品供货核价、开站点上架、活动报名的卖家或买手，**严禁**放入 `demand_merchants`！
    - 发布运价表（如“本周卡航特价xx/KG”）、播报清关轨迹、提供物流报价的货代业务员，放入 `supply_or_internal_ids`，**严禁**放入 `demand_merchants`！
@@ -290,6 +299,84 @@ def _make_default_llm_caller(config: dict) -> LlmCaller:
     return _call
 
 
+
+def _region_default_receiver(conn: sqlite3.Connection, region: str) -> str | None:
+    try:
+        row = conn.execute(
+            "SELECT default_receiver_user_id FROM region_configs WHERE region = ?",
+            (normalize_region(region),),
+        ).fetchone()
+        return str(row["default_receiver_user_id"]) if (row and row["default_receiver_user_id"]) else None
+    except sqlite3.OperationalError:
+        return None
+
+
+def _resolve_conv_region_and_owner(
+    conn: sqlite3.Connection,
+    account_id: str,
+    conv_id: str,
+    collector_wxid: str = "",
+) -> tuple[str, str | None]:
+    cwx = (collector_wxid or "").strip()
+    if not cwx and conv_id.startswith("priv:"):
+        parts = conv_id.split(":", 2)
+        if len(parts) == 3:
+            cwx = parts[1].strip()
+    try:
+        if cwx:
+            row = conn.execute(
+                "SELECT default_region, owner_user_id FROM collector_accounts WHERE collector_wxid = ?",
+                (cwx,),
+            ).fetchone()
+            if row is not None:
+                reg = normalize_region(str(row["default_region"] or "eu"))
+                own = str(row["owner_user_id"]) if row["owner_user_id"] else _region_default_receiver(conn, reg)
+                return reg, own
+        grp_row = conn.execute(
+            """
+            SELECT ca.default_region, ca.owner_user_id
+            FROM conversation_collectors cc
+            JOIN collector_accounts ca ON ca.collector_wxid = cc.collector_wxid
+            WHERE cc.account_id = ? AND cc.conversation_id = ?
+            ORDER BY cc.first_seen_at ASC, cc.collector_wxid ASC
+            LIMIT 1
+            """,
+            (account_id, conv_id),
+        ).fetchone()
+        if grp_row is not None:
+            reg = normalize_region(str(grp_row["default_region"] or "eu"))
+            own = str(grp_row["owner_user_id"]) if grp_row["owner_user_id"] else _region_default_receiver(conn, reg)
+            return reg, own
+    except sqlite3.OperationalError:
+        pass
+    return "eu", _region_default_receiver(conn, "eu")
+
+
+def _resolve_private_peer_cid(conv_id: str, peer_contact_id: str = "") -> str:
+    pc = (peer_contact_id or "").strip()
+    if pc:
+        return pc
+    if conv_id.startswith("priv:"):
+        parts = conv_id.split(":", 2)
+        if len(parts) == 3 and parts[2].strip():
+            return parts[2].strip()
+    return conv_id
+
+
+def _stamp_dirty_companies(conn: sqlite3.Connection, account_id: str, dirty_ids: set[str], now: str) -> None:
+    if not dirty_ids:
+        return
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    if "dirty_since" not in co_cols:
+        return
+    dph = ",".join("?" for _ in dirty_ids)
+    with atomic_transaction(conn):
+        conn.execute(
+            f"UPDATE companies SET dirty_since = COALESCE(dirty_since, ?) WHERE account_id = ? AND company_id IN ({dph})",
+            [now, account_id, *sorted(dirty_ids)],
+        )
+
+
 def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> dict[str, int]:
     """Zero-token deterministic baseline:
     1) Ensure all active role='merchant' contacts belong to a Company;
@@ -298,11 +385,45 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
     """
     heal_bound_company_group_watermarks(conn, account_id)
     purged = load_purged_contact_ids(conn, account_id)
+    operator_map = load_operator_wxids(conn)
     seeded_count = 0
     orders_captured = 0
     todos_seeded = 0
     today_iso = beijing_today().isoformat()
     now = _utc_now()
+
+    from .effective_comm import has_explicit_merchant_remark
+
+    unknown_candidates = conn.execute(
+        """
+        SELECT contact_id, custom_remark, remark, nickname
+        FROM contacts
+        WHERE account_id = ? AND is_self = 0 AND identity_state = 'active' AND role = 'unknown' AND role_locked = 0
+        """,
+        (account_id,),
+    ).fetchall()
+    promoted_ids: list[str] = []
+    for ur in unknown_candidates:
+        ucid = str(ur["contact_id"])
+        if ucid in purged or ucid in operator_map:
+            continue
+        if has_explicit_merchant_remark(ur["custom_remark"], ur["remark"], ur["nickname"]):
+            promoted_ids.append(ucid)
+    if promoted_ids:
+        with atomic_transaction(conn):
+            for ucid in promoted_ids:
+                conn.execute(
+                    """
+                    UPDATE contacts
+                    SET role = 'merchant',
+                        role_source = 'rule',
+                        role_reason = '备注显式标记商家',
+                        role_classified_at = ?,
+                        role_version = role_version + 1
+                    WHERE account_id = ? AND contact_id = ? AND role = 'unknown' AND role_locked = 0
+                    """,
+                    (now, account_id, ucid),
+                )
 
     merchant_cids = [
         str(r["contact_id"])
@@ -313,7 +434,7 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
             """,
             (account_id,),
         ).fetchall()
-        if r["contact_id"] not in purged
+        if r["contact_id"] not in purged and str(r["contact_id"]) not in operator_map
     ]
     pending_merge_cids = {
         str(r[0])
@@ -350,9 +471,11 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
         if not cids:
             continue
         cids_set = set(cids)
+        co_region = normalize_region(str(co["region"] or "eu")) if "region" in co.keys() else "eu"
         all_rooms, multi_groups = resolve_company_rooms(conn, account_id, cids, company_id=co_id)
         primary_rooms = [rm for rm in all_rooms if rm not in multi_groups] or list(cids)
-        ded_group_ids = set(primary_rooms) - cids_set
+        priv_room_set = {rm for rm in primary_rooms if rm in cids_set or rm.startswith("priv:")}
+        ded_group_ids = set(primary_rooms) - priv_room_set
         rph = ",".join("?" for _ in primary_rooms)
         cph = ",".join("?" for _ in cids)
         prev_wm = str(co["last_message_at"] or "")
@@ -398,13 +521,13 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
                     (latest_ts, account_id, co_id),
                 )
 
-            # Deterministic EU-FH order capture
+            # Deterministic EU-FH / US-FH regional order capture
             for m in reversed(msgs):
                 body_txt = str(m["body"] or "")
-                orders = extract_eu_fh_orders(body_txt)
+                orders = extract_regional_orders(body_txt, co_region)
                 if not orders:
                     continue
-                ch = normalize_channel(body_txt)
+                ch = normalize_regional_channel(body_txt, co_region)
                 ev_day = beijing_day_str(str(m["sent_at"])) if m["sent_at"] else today_iso
                 for ord_no in orders:
                     ex = conn.execute(
@@ -433,7 +556,7 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
 
             co_keys = set(co.keys())
             fmode = str(co["followup_mode"] or "active") if "followup_mode" in co_keys else "active"
-            priv_msgs = [m for m in msgs if m["conversation_id"] in cids]
+            priv_msgs = [m for m in msgs if str(m["conversation_id"]) in priv_room_set]
 
             # 0-Token price_card_pool outbound auto-close: ONLY when ALL new messages across ALL rooms are 1:1 private
             # outbound messages from self closing an open campaign/icebreak todo (zero group activity, zero non-self speakers)
@@ -446,8 +569,8 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
             if (
                 fmode == "price_card_pool"
                 and non_noise_msgs
-                and all(str(m["conversation_id"]) in cids_set and bool(m["is_self"]) for m in non_noise_msgs)
-                and not any(extract_eu_fh_orders(str(m["body"] or "")) for m in non_noise_msgs)
+                and all(str(m["conversation_id"]) in priv_room_set and (bool(m["is_self"]) or str(m["sender_id"]) in operator_map) for m in non_noise_msgs)
+                and not any(extract_regional_orders(str(m["body"] or ""), co_region) for m in non_noise_msgs)
             ):
                 latest_self_ts = max((str(m["sent_at"] or "") for m in non_noise_msgs), default="")
                 if latest_self_ts:
@@ -534,7 +657,7 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
                             anchor_idx = idx_m
                             break
                         # If a subsequent non-merchant message already quoted concrete prices or an EU-FH order, inquiry was answered!
-                        if _concrete_price_re.search(cand_body) or extract_eu_fh_orders(cand_body):
+                        if _concrete_price_re.search(cand_body) or extract_regional_orders(cand_body, co_region):
                             break
                     if anchor_idx is not None:
                         last_ded = same_conv_ded[anchor_idx]
@@ -618,336 +741,365 @@ async def scan_incremental_conversations(
     max_conversations: int = 40,
     max_concurrency: int = MAX_AGENT_CONCURRENCY,
 ) -> dict[str, Any]:
-    """L1 full-conversation incremental watermark scanner (private + ALL groups, zero direct_comm blind spots)."""
+    """L1 full-conversation incremental watermark scanner with 30-day forward initial pagination,
+    multi-operator `'我方(同事名)'` formatting, private `priv:*` peer mapping, and EU/US cross-region spillover.
+    """
     heal_bound_company_group_watermarks(conn, account_id)
     purged = load_purged_contact_ids(conn, account_id)
+    operator_map = load_operator_wxids(conn)
     now = _utc_now()
+    conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    has_priv_meta = "collector_wxid" in conv_cols and "peer_contact_id" in conv_cols
+    cc_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_contacts)").fetchall()}
+    has_cc_region = "region" in cc_cols
 
-    convs = conn.execute(
-        """
-        SELECT v.conversation_id, v.kind, COALESCE(v.title, '') AS title,
-               wm.scene_type, COALESCE(wm.scene_locked, 0) AS scene_locked,
-               COALESCE(wm.excluded, 0) AS excluded, wm.last_scanned_msg_id, wm.last_scanned_at,
-               CASE
-                   WHEN v.kind = 'private' AND EXISTS (
-                       SELECT 1 FROM company_contacts cc
-                       WHERE cc.account_id = v.account_id AND cc.contact_id = v.conversation_id
-                   ) THEN 0
-                   WHEN v.kind = 'group' AND EXISTS (
-                       SELECT 1 FROM members mem
-                       JOIN company_contacts cc ON cc.account_id = mem.account_id AND cc.contact_id = mem.contact_id
-                       WHERE mem.account_id = v.account_id AND mem.conversation_id = v.conversation_id
-                   ) THEN 0
-                   ELSE 1
-               END AS company_priority
-        FROM conversations v
-        LEFT JOIN conversation_watermarks wm
-          ON wm.account_id = v.account_id AND wm.conversation_id = v.conversation_id
-        WHERE v.account_id = ?
-          AND COALESCE(wm.excluded, 0) = 0
-          AND EXISTS (
-              SELECT 1 FROM messages m_any
-              WHERE m_any.account_id = v.account_id
-                AND m_any.conversation_id = v.conversation_id
-                AND m_any.kind NOT IN ('system', 'revoke')
-          )
-          AND (
-              wm.last_scanned_msg_id IS NULL
-              OR COALESCE(
-                  (
-                      SELECT m_lat.message_id
-                      FROM messages m_lat
-                      WHERE m_lat.account_id = v.account_id
-                        AND m_lat.conversation_id = v.conversation_id
-                        AND m_lat.kind NOT IN ('system', 'revoke')
-                      ORDER BY m_lat.sent_at DESC, m_lat.message_id DESC
-                      LIMIT 1
-                  ),
-                  ''
-              ) != wm.last_scanned_msg_id
-          )
-        ORDER BY
-            company_priority ASC,
-            CASE WHEN wm.last_scanned_at IS NULL THEN 0 ELSE 1 END ASC,
-            wm.last_scanned_at ASC,
-            v.conversation_id ASC
-        """,
+    # Compute 30-day initial L1 lookback cutoff
+    max_msg_row = conn.execute(
+        "SELECT MAX(sent_at) AS max_ts FROM messages WHERE account_id = ? AND kind NOT IN ('system', 'revoke')",
         (account_id,),
-    ).fetchall()
+    ).fetchone()
+    max_msg_dt = _parse_iso_dt(str(max_msg_row["max_ts"] or "")) if max_msg_row else None
+    if account_id == CLOUD_SHARED_ACCOUNT_ID or operator_map:
+        now_dt = datetime.now(timezone.utc)
+        ref_dt = max(now_dt, max_msg_dt) if max_msg_dt is not None else now_dt
+    else:
+        ref_dt = max_msg_dt
+    cutoff_30d_iso = (
+        (ref_dt - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        if ref_dt is not None
+        else None
+    )
 
     conversations_scanned = 0
     companies_seeded = 0
     merge_suggestions_added = 0
     dirty_company_ids: set[str] = set()
-    pending_l1_jobs: list[dict[str, Any]] = []
+    total_l1_calls = 0
 
-    for cv in convs:
-        if len(pending_l1_jobs) >= max_conversations and cv["kind"] != "private":
+    priv_select_sql = (
+        "COALESCE(v.collector_wxid, '') AS collector_wxid, COALESCE(v.peer_contact_id, '') AS peer_contact_id,"
+        if has_priv_meta
+        else "'' AS collector_wxid, '' AS peer_contact_id,"
+    )
+    priv_prio_match = (
+        "(cc.contact_id = v.conversation_id OR (COALESCE(v.peer_contact_id, '') != '' AND cc.contact_id = v.peer_contact_id))"
+        if has_priv_meta
+        else "cc.contact_id = v.conversation_id"
+    )
+
+    def _check_and_seed_cross_region(
+        sid: str,
+        conv_region: str,
+        msgs_for_sid: list[sqlite3.Row],
+        *,
+        already_bound_in_conv_region: bool,
+    ) -> tuple[bool, int]:
+        """Inspect messages authored by `sid` for opposite-region head-haul signals.
+        Returns `(pure_opposite_for_unbound, newly_seeded_count)`.
+        """
+        nonlocal companies_seeded
+        if not has_cc_region or not (account_id == CLOUD_SHARED_ACCOUNT_ID or operator_map):
+            return False, 0
+        other_reg = "us" if conv_region == "eu" else "eu"
+        combined_signals: set[str] = set()
+        has_sub = False
+        for m_item in msgs_for_sid:
+            b_txt = str(m_item["body"] or "")
+            m_k = str(m_item["kind"] or "text")
+            if is_trivial_noise_message(b_txt, m_k) or is_buyer_merchandising_only_message(b_txt):
+                continue
+            has_sub = True
+            combined_signals.update(detect_cross_region_signals(b_txt))
+        if not has_sub or other_reg not in combined_signals:
+            return False, 0
+
+        existing_other = conn.execute(
+            "SELECT company_id FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ?",
+            (account_id, other_reg, sid),
+        ).fetchone()
+        if existing_other is not None:
+            dirty_company_ids.add(str(existing_other["company_id"]))
+            return (not already_bound_in_conv_region and conv_region not in combined_signals), 0
+
+        other_owner = _region_default_receiver(conn, other_reg)
+        spill_co_id = ensure_seed_company_for_contact(
+            conn,
+            account_id,
+            sid,
+            require_messages=True,
+            region=other_reg,
+            owner_user_id=other_owner,
+            lead_source="cross_region",
+        )
+        added = 0
+        if spill_co_id:
+            companies_seeded += 1
+            added = 1
+            dirty_company_ids.add(spill_co_id)
+        pure_opp = (not already_bound_in_conv_region) and (conv_region not in combined_signals)
+        return pure_opp, added
+
+    # Multi-pass forward loop so newly onboarded conversations with >45 messages in the last 30 days catch up cleanly
+    for _pass_idx in range(6):
+        if total_l1_calls >= max_conversations:
             break
-        conv_id = str(cv["conversation_id"])
-        if conv_id in purged:
-            continue
+        convs = conn.execute(
+            f"""
+            SELECT v.conversation_id, v.kind, COALESCE(v.title, '') AS title,
+                   {priv_select_sql}
+                   wm.scene_type, COALESCE(wm.scene_locked, 0) AS scene_locked,
+                   COALESCE(wm.excluded, 0) AS excluded, wm.last_scanned_msg_id, wm.last_scanned_at,
+                   CASE
+                       WHEN v.kind = 'private' AND EXISTS (
+                           SELECT 1 FROM company_contacts cc
+                           WHERE cc.account_id = v.account_id AND {priv_prio_match}
+                       ) THEN 0
+                       WHEN v.kind = 'group' AND EXISTS (
+                           SELECT 1 FROM members mem
+                           JOIN company_contacts cc ON cc.account_id = mem.account_id AND cc.contact_id = mem.contact_id
+                           WHERE mem.account_id = v.account_id AND mem.conversation_id = v.conversation_id
+                       ) THEN 0
+                       ELSE 1
+                   END AS company_priority
+            FROM conversations v
+            LEFT JOIN conversation_watermarks wm
+              ON wm.account_id = v.account_id AND wm.conversation_id = v.conversation_id
+            WHERE v.account_id = ?
+              AND COALESCE(wm.excluded, 0) = 0
+              AND EXISTS (
+                  SELECT 1 FROM messages m_any
+                  WHERE m_any.account_id = v.account_id
+                    AND m_any.conversation_id = v.conversation_id
+                    AND m_any.kind NOT IN ('system', 'revoke')
+              )
+              AND (
+                  wm.last_scanned_msg_id IS NULL
+                  OR COALESCE(
+                      (
+                          SELECT m_lat.message_id
+                          FROM messages m_lat
+                          WHERE m_lat.account_id = v.account_id
+                            AND m_lat.conversation_id = v.conversation_id
+                            AND m_lat.kind NOT IN ('system', 'revoke')
+                          ORDER BY m_lat.sent_at DESC, m_lat.message_id DESC
+                          LIMIT 1
+                      ),
+                      ''
+                  ) != wm.last_scanned_msg_id
+              )
+            ORDER BY
+                company_priority ASC,
+                CASE WHEN wm.last_scanned_at IS NULL THEN 0 ELSE 1 END ASC,
+                wm.last_scanned_at ASC,
+                v.conversation_id ASC
+            """,
+            (account_id,),
+        ).fetchall()
 
-        # Fetch incremental messages after last_scanned_msg_id
-        last_msg_id = cv["last_scanned_msg_id"]
-        anchor_ts = None
-        if last_msg_id:
-            ar = conn.execute(
-                "SELECT sent_at FROM messages WHERE account_id = ? AND message_id = ?",
-                (account_id, last_msg_id),
-            ).fetchone()
-            anchor_ts = ar["sent_at"] if ar else cv["last_scanned_at"]
+        if not convs:
+            break
 
-        if anchor_ts:
-            new_msgs = conn.execute(
-                """
-                SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
-                       c.is_self, c.role, c.role_locked, c.custom_remark, c.remark, c.nickname
-                FROM messages m
-                LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
-                WHERE m.account_id = ? AND m.conversation_id = ?
-                  AND m.kind NOT IN ('system', 'revoke')
-                  AND (
-                      julianday(m.sent_at) > julianday(?)
-                      OR (julianday(m.sent_at) = julianday(?) AND m.message_id > COALESCE(?, ''))
-                  )
-                ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
-                LIMIT 45
-                """,
-                (account_id, conv_id, anchor_ts, anchor_ts, last_msg_id),
-            ).fetchall()
-        else:
-            # First scan of this conversation: take latest 45 substantive messages
-            recent = conn.execute(
-                """
-                SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
-                       c.is_self, c.role, c.role_locked, c.custom_remark, c.remark, c.nickname
-                FROM messages m
-                LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
-                WHERE m.account_id = ? AND m.conversation_id = ?
-                  AND m.kind NOT IN ('system', 'revoke')
-                ORDER BY m.sent_at DESC, m.message_id DESC
-                LIMIT 45
-                """,
-                (account_id, conv_id),
-            ).fetchall()
-            new_msgs = list(reversed(recent))
+        pending_l1_jobs: list[dict[str, Any]] = []
+        made_watermark_progress = False
 
-        if not new_msgs:
-            continue
+        for cv in convs:
+            budget_left = max_conversations - total_l1_calls
+            if len(pending_l1_jobs) >= budget_left and cv["kind"] != "private":
+                break
+            conv_id = str(cv["conversation_id"])
+            peer_cid = _resolve_private_peer_cid(conv_id, str(cv["peer_contact_id"] or "")) if cv["kind"] == "private" else ""
+            if conv_id in purged or (peer_cid and peer_cid in purged):
+                continue
 
-        newest_msg_id = str(new_msgs[-1]["message_id"])
+            conv_region, conv_owner_id = _resolve_conv_region_and_owner(
+                conn, account_id, conv_id, str(cv["collector_wxid"] or "")
+            )
 
-        # Fast-path 1: Known muted scene (provider_group / internal_group / noise) with no bound company speaker
-        if cv["scene_type"] in ("provider_group", "internal_group", "noise") and cv["scene_locked"]:
-            with atomic_transaction(conn):
-                conn.execute(
-                    """
-                    INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, scene_locked, last_scanned_msg_id, last_scanned_at, updated_at)
-                    VALUES (?, ?, ?, 1, ?, ?, ?)
-                    ON CONFLICT(account_id, conversation_id) DO UPDATE SET
-                        last_scanned_msg_id = excluded.last_scanned_msg_id,
-                        last_scanned_at = excluded.last_scanned_at,
-                        updated_at = excluded.updated_at
-                    """,
-                    (account_id, conv_id, cv["scene_type"], newest_msg_id, now, now),
-                )
-            continue
-
-        # Fast-path 2: 1-on-1 private chat with an already-bound company contact or locked non-merchant
-        if cv["kind"] == "private":
-            bound_co = conn.execute(
-                "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-                (account_id, conv_id),
-            ).fetchone()
-            peer = conn.execute(
-                "SELECT role, role_locked FROM contacts WHERE account_id = ? AND contact_id = ?",
-                (account_id, conv_id),
-            ).fetchone()
-            if bound_co is not None:
-                bound_co_id = str(bound_co["company_id"])
-                co_meta = conn.execute(
-                    "SELECT last_analyzed_at FROM companies WHERE account_id = ? AND company_id = ?",
-                    (account_id, bound_co_id),
+            last_msg_id = cv["last_scanned_msg_id"]
+            anchor_ts = None
+            if last_msg_id:
+                ar = conn.execute(
+                    "SELECT sent_at FROM messages WHERE account_id = ? AND message_id = ?",
+                    (account_id, last_msg_id),
                 ).fetchone()
-                co_last_an = str(co_meta["last_analyzed_at"] or "") if co_meta is not None else ""
-                co_last_an_dt = _parse_iso_dt(co_last_an)
-                has_actionable_priv_delta = any(
-                    not is_bare_visual_noise(str(m["body"] or ""), str(m["kind"] or "text"))
-                    and not is_friend_verify_only(str(m["body"] or ""))
-                    and (
-                        co_last_an_dt is None
-                        or ((_m_dt := _parse_iso_dt(str(m["sent_at"] or ""))) is not None and _m_dt > co_last_an_dt)
-                    )
-                    for m in new_msgs
-                )
-                if has_actionable_priv_delta:
-                    dirty_company_ids.add(bound_co_id)
-                with atomic_transaction(conn):
-                    conn.execute(
+                anchor_ts = ar["sent_at"] if ar else cv["last_scanned_at"]
+
+            if anchor_ts:
+                new_msgs = conn.execute(
+                    """
+                    SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+                           c.is_self, c.role, c.role_locked, c.custom_remark, c.remark, c.nickname
+                    FROM messages m
+                    LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                    WHERE m.account_id = ? AND m.conversation_id = ?
+                      AND m.kind NOT IN ('system', 'revoke')
+                      AND (
+                          julianday(m.sent_at) > julianday(?)
+                          OR (julianday(m.sent_at) = julianday(?) AND m.message_id > COALESCE(?, ''))
+                      )
+                    ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
+                    LIMIT 45
+                    """,
+                    (account_id, conv_id, anchor_ts, anchor_ts, last_msg_id),
+                ).fetchall()
+            elif cutoff_30d_iso is not None:
+                # Forward chronological 30-day initial L1 scan (`ORDER BY sent_at ASC LIMIT 45`)
+                new_msgs = conn.execute(
+                    """
+                    SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+                           c.is_self, c.role, c.role_locked, c.custom_remark, c.remark, c.nickname
+                    FROM messages m
+                    LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                    WHERE m.account_id = ? AND m.conversation_id = ?
+                      AND m.kind NOT IN ('system', 'revoke')
+                      AND julianday(m.sent_at) >= julianday(?)
+                    ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
+                    LIMIT 45
+                    """,
+                    (account_id, conv_id, cutoff_30d_iso),
+                ).fetchall()
+                if not new_msgs:
+                    # Dead >30d conversation: fast-forward watermark in 0 tokens so we never rescan it
+                    lat_dead = conn.execute(
                         """
-                        INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, last_scanned_msg_id, last_scanned_at, updated_at)
-                        VALUES (?, ?, 'merchant_chat', ?, ?, ?)
-                        ON CONFLICT(account_id, conversation_id) DO UPDATE SET
-                            scene_type = 'merchant_chat',
-                            last_scanned_msg_id = excluded.last_scanned_msg_id,
-                            last_scanned_at = excluded.last_scanned_at,
-                            updated_at = excluded.updated_at
+                        SELECT message_id FROM messages
+                        WHERE account_id = ? AND conversation_id = ? AND kind NOT IN ('system', 'revoke')
+                        ORDER BY sent_at DESC, message_id DESC LIMIT 1
                         """,
-                        (account_id, conv_id, newest_msg_id, now, now),
-                    )
-                conversations_scanned += 1
+                        (account_id, conv_id),
+                    ).fetchone()
+                    if lat_dead is not None:
+                        with atomic_transaction(conn):
+                            conn.execute(
+                                """
+                                INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, last_scanned_msg_id, last_scanned_at, updated_at)
+                                VALUES (?, ?, COALESCE(?, 'unknown'), ?, ?, ?)
+                                ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+                                    last_scanned_msg_id = excluded.last_scanned_msg_id,
+                                    last_scanned_at = excluded.last_scanned_at,
+                                    updated_at = excluded.updated_at
+                                """,
+                                (account_id, conv_id, cv["scene_type"], str(lat_dead["message_id"]), now, now),
+                            )
+                        made_watermark_progress = True
+                    continue
+            else:
+                recent = conn.execute(
+                    """
+                    SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+                           c.is_self, c.role, c.role_locked, c.custom_remark, c.remark, c.nickname
+                    FROM messages m
+                    LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                    WHERE m.account_id = ? AND m.conversation_id = ?
+                      AND m.kind NOT IN ('system', 'revoke')
+                    ORDER BY m.sent_at DESC, m.message_id DESC
+                    LIMIT 45
+                    """,
+                    (account_id, conv_id),
+                ).fetchall()
+                new_msgs = list(reversed(recent))
+
+            if not new_msgs:
                 continue
-            if len(pending_l1_jobs) >= max_conversations:
-                continue
-            if peer is not None and bool(peer["role_locked"]) and peer["role"] != "merchant":
+
+            newest_msg_id = str(new_msgs[-1]["message_id"])
+
+            # Fast-path 1: Known muted scene (provider_group / internal_group / noise) with no bound company speaker
+            if cv["scene_type"] in ("provider_group", "internal_group", "noise") and cv["scene_locked"]:
                 with atomic_transaction(conn):
                     conn.execute(
                         """
                         INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, scene_locked, last_scanned_msg_id, last_scanned_at, updated_at)
-                        VALUES (?, ?, 'noise', 1, ?, ?, ?)
+                        VALUES (?, ?, ?, 1, ?, ?, ?)
                         ON CONFLICT(account_id, conversation_id) DO UPDATE SET
                             last_scanned_msg_id = excluded.last_scanned_msg_id,
                             last_scanned_at = excluded.last_scanned_at,
                             updated_at = excluded.updated_at
                         """,
-                        (account_id, conv_id, newest_msg_id, now, now),
+                        (account_id, conv_id, cv["scene_type"], newest_msg_id, now, now),
                     )
+                made_watermark_progress = True
                 continue
 
-        # Check upfront if this group already has bound companies so cross-cycle short confirmations ('好' / '可以') mark them dirty
-        existing_group_companies: list[str] = []
-        bound_group_cids_to_co: dict[str, str] = {}
-        if cv["kind"] == "group":
-            for r in conn.execute(
-                """
-                SELECT m.contact_id, cc.company_id
-                FROM members m
-                JOIN company_contacts cc ON cc.account_id = m.account_id AND cc.contact_id = m.contact_id
-                WHERE m.account_id = ? AND m.conversation_id = ?
-                """,
-                (account_id, conv_id),
-            ).fetchall():
-                cid_str = str(r["contact_id"])
-                coid_str = str(r["company_id"])
-                bound_group_cids_to_co[cid_str] = coid_str
-                if coid_str not in existing_group_companies:
-                    existing_group_companies.append(coid_str)
-
-        # Skip LLM entirely if EVERY message in this delta is trivial greeting/emoji/friend-verify noise
-        has_substantive_in_delta = any(
-            str(m["sender_id"] or "") not in purged
-            and not is_trivial_noise_message(str(m["body"] or ""), str(m["kind"] or "text"))
-            for m in new_msgs
-        )
-        substantive_lines = []
-        if has_substantive_in_delta:
-            for m in new_msgs:
-                body = str(m["body"] or "").strip()
-                mkind = str(m["kind"] or "text")
-                if is_bare_visual_noise(body, mkind):
-                    continue
-                if not body:
-                    body = f"[{mkind}消息]"
-                sender_id = str(m["sender_id"] or "")
-                if not sender_id or sender_id in purged:
-                    continue
-                sender_name = (
-                    "我方"
-                    if m["is_self"]
-                    else (str(m["custom_remark"] or "").strip() or str(m["remark"] or "").strip() or str(m["nickname"] or "").strip() or sender_id)
-                )
-                substantive_lines.append(
-                    {
-                        "msg_id": str(m["message_id"]),
-                        "sender_id": "SELF" if m["is_self"] else sender_id,
-                        "sender_name": sender_name,
-                        "known_role": "self" if m["is_self"] else str(m["role"] or "unknown"),
-                        "text": body[:220],
-                    }
-                )
-
-        if not substantive_lines:
-            if existing_group_companies:
-                is_multi_grp = (cv["scene_type"] == "multi_merchant_group")
-                for m in new_msgs:
-                    sid = str(m["sender_id"] or "")
-                    if not sid or sid in purged:
-                        continue
-                    body = str(m["body"] or "")
-                    mkind = str(m["kind"] or "text")
-                    if is_bare_visual_noise(body, mkind) or is_friend_verify_only(body):
-                        continue
-                    if is_multi_grp:
-                        if sid in bound_group_cids_to_co:
-                            dirty_company_ids.add(bound_group_cids_to_co[sid])
-                    else:
-                        dirty_company_ids.update(existing_group_companies)
-            with atomic_transaction(conn):
-                conn.execute(
-                    """
-                    INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, last_scanned_msg_id, last_scanned_at, updated_at)
-                    VALUES (?, ?, COALESCE(?, 'unknown'), ?, ?, ?)
-                    ON CONFLICT(account_id, conversation_id) DO UPDATE SET
-                        last_scanned_msg_id = excluded.last_scanned_msg_id,
-                        last_scanned_at = excluded.last_scanned_at,
-                        updated_at = excluded.updated_at
-                    """,
-                    (account_id, conv_id, cv["scene_type"], newest_msg_id, now, now),
-                )
-            continue
-
-        l1_payload = json.dumps(
-            {
-                "conversation_id": conv_id,
-                "kind": cv["kind"],
-                "title": cv["title"],
-                "previous_scene": cv["scene_type"] or "unknown",
-                "messages": substantive_lines,
-            },
-            ensure_ascii=False,
-        )
-        conversations_scanned += 1
-        pending_l1_jobs.append(
-            {
-                "cv": cv,
-                "conv_id": conv_id,
-                "newest_msg_id": newest_msg_id,
-                "new_msgs": new_msgs,
-                "l1_payload": l1_payload,
-            }
-        )
-
-    if pending_l1_jobs:
-        if conn.in_transaction:
-            conn.commit()
-        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
-
-        async def _call_l1_one(job: dict[str, Any]) -> tuple[dict[str, Any], L1RouterOutput | None]:
-            async with sem:
-                try:
-                    raw_out = await llm_caller(L1_ROUTER_PROMPT, job["l1_payload"])
-                    parsed_out = L1RouterOutput.model_validate(
-                        raw_out if isinstance(raw_out, dict) else extract_json(str(raw_out))
+            # Fast-path 2: 1-on-1 private chat with an already-bound company contact or locked non-merchant
+            if cv["kind"] == "private":
+                if has_cc_region:
+                    bound_co = conn.execute(
+                        "SELECT company_id FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ?",
+                        (account_id, conv_region, peer_cid),
+                    ).fetchone()
+                else:
+                    bound_co = conn.execute(
+                        "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                        (account_id, peer_cid),
+                    ).fetchone()
+                peer = conn.execute(
+                    "SELECT role, role_locked FROM contacts WHERE account_id = ? AND contact_id = ?",
+                    (account_id, peer_cid),
+                ).fetchone()
+                if bound_co is not None:
+                    bound_co_id = str(bound_co["company_id"])
+                    # Check 0-token cross-region spillover on inbound peer messages!
+                    peer_inbound_msgs = [m for m in new_msgs if str(m["sender_id"] or "") == peer_cid]
+                    if peer_inbound_msgs:
+                        with atomic_transaction(conn):
+                            _check_and_seed_cross_region(
+                                peer_cid, conv_region, peer_inbound_msgs, already_bound_in_conv_region=True
+                            )
+                    co_meta = conn.execute(
+                        "SELECT last_analyzed_at FROM companies WHERE account_id = ? AND company_id = ?",
+                        (account_id, bound_co_id),
+                    ).fetchone()
+                    co_last_an = str(co_meta["last_analyzed_at"] or "") if co_meta is not None else ""
+                    co_last_an_dt = _parse_iso_dt(co_last_an)
+                    has_actionable_priv_delta = any(
+                        not is_bare_visual_noise(str(m["body"] or ""), str(m["kind"] or "text"))
+                        and not is_friend_verify_only(str(m["body"] or ""))
+                        and (
+                            co_last_an_dt is None
+                            or ((_m_dt := _parse_iso_dt(str(m["sent_at"] or ""))) is not None and _m_dt > co_last_an_dt)
+                        )
+                        for m in new_msgs
                     )
-                    return job, parsed_out
-                except Exception:
-                    logger.debug("L1 router scan skipped (%s)", job["conv_id"], exc_info=True)
-                    return job, None
+                    if has_actionable_priv_delta:
+                        dirty_company_ids.add(bound_co_id)
+                    with atomic_transaction(conn):
+                        conn.execute(
+                            """
+                            INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, last_scanned_msg_id, last_scanned_at, updated_at)
+                            VALUES (?, ?, 'merchant_chat', ?, ?, ?)
+                            ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+                                scene_type = 'merchant_chat',
+                                last_scanned_msg_id = excluded.last_scanned_msg_id,
+                                last_scanned_at = excluded.last_scanned_at,
+                                updated_at = excluded.updated_at
+                            """,
+                            (account_id, conv_id, newest_msg_id, now, now),
+                        )
+                    conversations_scanned += 1
+                    made_watermark_progress = True
+                    continue
+                if len(pending_l1_jobs) >= budget_left:
+                    continue
+                if (peer is not None and bool(peer["role_locked"]) and peer["role"] != "merchant") or (peer_cid in operator_map):
+                    with atomic_transaction(conn):
+                        conn.execute(
+                            """
+                            INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, scene_locked, last_scanned_msg_id, last_scanned_at, updated_at)
+                            VALUES (?, ?, 'noise', 1, ?, ?, ?)
+                            ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+                                last_scanned_msg_id = excluded.last_scanned_msg_id,
+                                last_scanned_at = excluded.last_scanned_at,
+                                updated_at = excluded.updated_at
+                            """,
+                            (account_id, conv_id, newest_msg_id, now, now),
+                        )
+                    made_watermark_progress = True
+                    continue
 
-        l1_results = await asyncio.gather(*(_call_l1_one(j) for j in pending_l1_jobs))
-
-        for job, parsed in l1_results:
-            if parsed is None:
-                continue
-            cv = job["cv"]
-            conv_id = job["conv_id"]
-            newest_msg_id = job["newest_msg_id"]
-            new_msgs = job["new_msgs"]
-            scene = parsed.scene_type if parsed.scene_type in VALID_SCENES else "unknown"
-
-            existing_group_companies = []
-            bound_group_cids_to_co = {}
+            # Check upfront if this group already has bound companies
+            existing_group_companies: list[str] = []
+            bound_group_cids_to_cos: dict[str, list[str]] = {}
             if cv["kind"] == "group":
                 for r in conn.execute(
                     """
@@ -960,179 +1112,354 @@ async def scan_incremental_conversations(
                 ).fetchall():
                     cid_str = str(r["contact_id"])
                     coid_str = str(r["company_id"])
-                    bound_group_cids_to_co[cid_str] = coid_str
+                    bound_group_cids_to_cos.setdefault(cid_str, []).append(coid_str)
                     if coid_str not in existing_group_companies:
                         existing_group_companies.append(coid_str)
 
-            if cv["kind"] == "group" and scene not in ("provider_group", "internal_group", "noise"):
-                is_multi_scene = (scene == "multi_merchant_group" or cv["scene_type"] == "multi_merchant_group")
-                if is_multi_scene:
-                    co_to_cids: dict[str, list[str]] = {}
-                    for cid_k, co_v in bound_group_cids_to_co.items():
-                        co_to_cids.setdefault(co_v, []).append(cid_k)
-                    co_aliases = {
-                        co_v: load_company_contact_aliases(conn, account_id, c_list)[1]
-                        for co_v, c_list in co_to_cids.items()
-                    }
+            has_substantive_in_delta = any(
+                str(m["sender_id"] or "") not in purged
+                and not is_trivial_noise_message(str(m["body"] or ""), str(m["kind"] or "text"))
+                for m in new_msgs
+            )
+            substantive_lines = []
+            if has_substantive_in_delta:
+                for m in new_msgs:
+                    body = str(m["body"] or "").strip()
+                    mkind = str(m["kind"] or "text")
+                    if is_bare_visual_noise(body, mkind):
+                        continue
+                    if not body:
+                        body = f"[{mkind}消息]"
+                    sender_id = str(m["sender_id"] or "")
+                    if not sender_id or sender_id in purged:
+                        continue
+                    is_op = bool(m["is_self"]) or (sender_id in operator_map)
+                    if is_op:
+                        op_nm = operator_map.get(sender_id, "")
+                        sender_name = f"我方({op_nm})" if op_nm else "我方"
+                    else:
+                        sender_name = (
+                            str(m["custom_remark"] or "").strip()
+                            or str(m["remark"] or "").strip()
+                            or str(m["nickname"] or "").strip()
+                            or sender_id
+                        )
+                    substantive_lines.append(
+                        {
+                            "msg_id": str(m["message_id"]),
+                            "sender_id": "SELF" if is_op else sender_id,
+                            "sender_name": sender_name,
+                            "known_role": "self" if is_op else str(m["role"] or "unknown"),
+                            "text": body[:220],
+                        }
+                    )
+
+            if not substantive_lines:
+                if existing_group_companies:
+                    is_multi_grp = (cv["scene_type"] == "multi_merchant_group")
                     for m in new_msgs:
                         sid = str(m["sender_id"] or "")
+                        if not sid or sid in purged:
+                            continue
                         body = str(m["body"] or "")
-                        if sid in bound_group_cids_to_co:
-                            dirty_company_ids.add(bound_group_cids_to_co[sid])
-                        rt = _extract_reply_to_msg_id(m["raw_json"] if "raw_json" in m.keys() else None)
-                        if rt:
-                            rt_row = conn.execute(
-                                "SELECT sender_id FROM messages WHERE account_id = ? AND message_id = ?",
-                                (account_id, rt),
-                            ).fetchone()
-                            if rt_row and str(rt_row["sender_id"] or "") in bound_group_cids_to_co:
-                                dirty_company_ids.add(bound_group_cids_to_co[str(rt_row["sender_id"])])
-                        if "@" in body:
-                            for co_v, al_set in co_aliases.items():
-                                if message_mentions_aliases(body, al_set):
-                                    dirty_company_ids.add(co_v)
-                else:
-                    for g_co_id in existing_group_companies:
-                        dirty_company_ids.add(g_co_id)
+                        mkind = str(m["kind"] or "text")
+                        if is_bare_visual_noise(body, mkind) or is_friend_verify_only(body):
+                            continue
+                        if is_multi_grp:
+                            if sid in bound_group_cids_to_cos:
+                                dirty_company_ids.update(bound_group_cids_to_cos[sid])
+                        else:
+                            dirty_company_ids.update(existing_group_companies)
+                with atomic_transaction(conn):
+                    conn.execute(
+                        """
+                        INSERT INTO conversation_watermarks (account_id, conversation_id, scene_type, last_scanned_msg_id, last_scanned_at, updated_at)
+                        VALUES (?, ?, COALESCE(?, 'unknown'), ?, ?, ?)
+                        ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+                            last_scanned_msg_id = excluded.last_scanned_msg_id,
+                            last_scanned_at = excluded.last_scanned_at,
+                            updated_at = excluded.updated_at
+                        """,
+                        (account_id, conv_id, cv["scene_type"], newest_msg_id, now, now),
+                    )
+                made_watermark_progress = True
+                continue
 
-            with atomic_transaction(conn):
-                for plat_cid in parsed.platform_ids:
-                    pc = (plat_cid or "").strip()
-                    if not pc or pc == "SELF" or pc in purged:
-                        continue
-                    c_row = conn.execute(
-                        "SELECT role, role_locked FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0",
-                        (account_id, pc),
-                    ).fetchone()
-                    has_co = conn.execute(
-                        "SELECT 1 FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-                        (account_id, pc),
-                    ).fetchone()
-                    if c_row is not None and not c_row["role_locked"] and has_co is None and c_row["role"] == "unknown":
-                        conn.execute(
-                            "UPDATE contacts SET role = 'platform', role_source = 'ai', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
-                            (account_id, pc),
+            l1_payload = json.dumps(
+                {
+                    "conversation_id": conv_id,
+                    "kind": cv["kind"],
+                    "title": cv["title"],
+                    "previous_scene": cv["scene_type"] or "unknown",
+                    "messages": substantive_lines,
+                },
+                ensure_ascii=False,
+            )
+            conversations_scanned += 1
+            pending_l1_jobs.append(
+                {
+                    "cv": cv,
+                    "conv_id": conv_id,
+                    "peer_cid": peer_cid,
+                    "conv_region": conv_region,
+                    "conv_owner_id": conv_owner_id,
+                    "newest_msg_id": newest_msg_id,
+                    "new_msgs": new_msgs,
+                    "l1_payload": l1_payload,
+                }
+            )
+
+        if pending_l1_jobs:
+            total_l1_calls += len(pending_l1_jobs)
+            if conn.in_transaction:
+                conn.commit()
+            sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+            async def _call_l1_one(job: dict[str, Any]) -> tuple[dict[str, Any], L1RouterOutput | None]:
+                async with sem:
+                    try:
+                        raw_out = await llm_caller(L1_ROUTER_PROMPT, job["l1_payload"])
+                        parsed_out = L1RouterOutput.model_validate(
+                            raw_out if isinstance(raw_out, dict) else extract_json(str(raw_out))
                         )
+                        return job, parsed_out
+                    except Exception:
+                        logger.debug("L1 router scan skipped (%s)", job["conv_id"], exc_info=True)
+                        return job, None
 
-                for sup_cid in parsed.supply_or_internal_ids:
-                    sc = (sup_cid or "").strip()
-                    if not sc or sc == "SELF" or sc in purged:
-                        continue
-                    c_row = conn.execute(
-                        "SELECT role, role_locked, custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0",
-                        (account_id, sc),
-                    ).fetchone()
-                    has_co = conn.execute(
-                        "SELECT 1 FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-                        (account_id, sc),
-                    ).fetchone()
-                    if c_row is not None and not c_row["role_locked"] and has_co is None and c_row["role"] == "unknown":
-                        disp_sc = (str(c_row["custom_remark"] or "").strip() or str(c_row["remark"] or "").strip() or str(c_row["nickname"] or "").strip())
-                        r_dec = classify_by_rules(disp_sc)
-                        next_role = r_dec.role if (r_dec and r_dec.role in ("platform", "provider")) else ("platform" if scene == "internal_group" else "provider")
-                        conn.execute(
-                            "UPDATE contacts SET role = ?, role_source = 'ai', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
-                            (next_role, account_id, sc),
-                        )
+            l1_results = await asyncio.gather(*(_call_l1_one(j) for j in pending_l1_jobs))
 
-                if scene not in ("provider_group", "internal_group", "noise"):
-                    actual_delta_authors = {
-                        str(m["sender_id"] or "").strip()
-                        for m in new_msgs
-                        if not m["is_self"]
-                        and not is_trivial_noise_message(str(m["body"] or ""), str(m["kind"] or "text"))
-                        and not is_buyer_merchandising_only_message(str(m["body"] or ""))
-                    }
-                    candidate_sids: list[str] = [
-                        (dm.sender_id or "").strip()
-                        for dm in parsed.demand_merchants
-                        if (dm.sender_id or "").strip() in actual_delta_authors
-                    ]
-                    # 1:1 private merchant_chat where WE sent outbound outreach and customer hasn't replied yet:
-                    if cv["kind"] == "private" and scene == "merchant_chat" and conv_id not in purged:
-                        has_non_buyer_msg = any(
-                            not is_trivial_noise_message(str(m["body"] or ""), str(m["kind"] or "text"))
-                            and not is_buyer_merchandising_only_message(str(m["body"] or ""))
-                            for m in new_msgs
-                        )
-                        if has_non_buyer_msg and conv_id not in candidate_sids:
-                            candidate_sids.append(conv_id)
+            for job, parsed in l1_results:
+                if parsed is None:
+                    continue
+                cv = job["cv"]
+                conv_id = job["conv_id"]
+                peer_cid = job["peer_cid"]
+                conv_region = job["conv_region"]
+                conv_owner_id = job["conv_owner_id"]
+                newest_msg_id = job["newest_msg_id"]
+                new_msgs = job["new_msgs"]
+                scene = parsed.scene_type if parsed.scene_type in VALID_SCENES else "unknown"
 
-                    for sid in candidate_sids:
-                        if not sid or sid == "SELF" or sid in purged:
+                existing_group_companies = []
+                bound_group_cids_to_cos = {}
+                if cv["kind"] == "group":
+                    for r in conn.execute(
+                        """
+                        SELECT m.contact_id, cc.company_id
+                        FROM members m
+                        JOIN company_contacts cc ON cc.account_id = m.account_id AND cc.contact_id = m.contact_id
+                        WHERE m.account_id = ? AND m.conversation_id = ?
+                        """,
+                        (account_id, conv_id),
+                    ).fetchall():
+                        cid_str = str(r["contact_id"])
+                        coid_str = str(r["company_id"])
+                        bound_group_cids_to_cos.setdefault(cid_str, []).append(coid_str)
+                        if coid_str not in existing_group_companies:
+                            existing_group_companies.append(coid_str)
+
+                if cv["kind"] == "group" and scene not in ("provider_group", "internal_group", "noise"):
+                    is_multi_scene = (scene == "multi_merchant_group" or cv["scene_type"] == "multi_merchant_group")
+                    if is_multi_scene:
+                        co_to_cids: dict[str, list[str]] = {}
+                        for cid_k, co_list in bound_group_cids_to_cos.items():
+                            for co_v in co_list:
+                                co_to_cids.setdefault(co_v, []).append(cid_k)
+                        co_aliases = {
+                            co_v: load_company_contact_aliases(conn, account_id, c_list)[1]
+                            for co_v, c_list in co_to_cids.items()
+                        }
+                        for m in new_msgs:
+                            sid = str(m["sender_id"] or "")
+                            body = str(m["body"] or "")
+                            if sid in bound_group_cids_to_cos:
+                                dirty_company_ids.update(bound_group_cids_to_cos[sid])
+                            rt = _extract_reply_to_msg_id(m["raw_json"] if "raw_json" in m.keys() else None)
+                            if rt:
+                                rt_row = conn.execute(
+                                    "SELECT sender_id FROM messages WHERE account_id = ? AND message_id = ?",
+                                    (account_id, rt),
+                                ).fetchone()
+                                if rt_row and str(rt_row["sender_id"] or "") in bound_group_cids_to_cos:
+                                    dirty_company_ids.update(bound_group_cids_to_cos[str(rt_row["sender_id"])])
+                            if "@" in body:
+                                for co_v, al_set in co_aliases.items():
+                                    if message_mentions_aliases(body, al_set):
+                                        dirty_company_ids.add(co_v)
+                    else:
+                        for g_co_id in existing_group_companies:
+                            dirty_company_ids.add(g_co_id)
+
+                with atomic_transaction(conn):
+                    for plat_cid in parsed.platform_ids:
+                        pc = (plat_cid or "").strip()
+                        if not pc or pc == "SELF" or pc in purged or pc in operator_map:
                             continue
                         c_row = conn.execute(
-                            "SELECT * FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0 AND identity_state = 'active'",
-                            (account_id, sid),
+                            "SELECT role, role_locked FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0",
+                            (account_id, pc),
                         ).fetchone()
-                        if c_row is None:
-                            continue
-                        if bool(c_row["role_locked"]) and c_row["role"] != "merchant":
-                            continue
-                        cand_disp = (
-                            str(c_row["custom_remark"] or "").strip()
-                            or str(c_row["remark"] or "").strip()
-                            or str(c_row["nickname"] or "").strip()
-                        )
-                        if is_bot_name(cand_disp):
-                            continue
-                        cand_rule = classify_by_rules(cand_disp) if not bool(c_row["role_locked"]) else None
-                        if cand_rule is not None and cand_rule.role in ("platform", "provider"):
-                            if c_row["role"] != cand_rule.role:
-                                conn.execute(
-                                    "UPDATE contacts SET role = ?, role_source = 'rule', role_reason = ?, role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
-                                    (cand_rule.role, cand_rule.reason, account_id, sid),
-                                )
-                            continue
-
-                        bound = conn.execute(
-                            "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
-                            (account_id, sid),
+                        has_co = conn.execute(
+                            "SELECT 1 FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                            (account_id, pc),
                         ).fetchone()
-                        if bound is not None:
-                            dirty_company_ids.add(str(bound["company_id"]))
-                            continue
-
-                        if scene == "dedicated_group" and len(existing_group_companies) == 1:
-                            target_co_id = existing_group_companies[0]
+                        if c_row is not None and not c_row["role_locked"] and has_co is None and c_row["role"] == "unknown":
                             conn.execute(
-                                """
-                                INSERT INTO company_merge_suggestions (
-                                    account_id, company_id, candidate_contact_id, shared_conversation_id, status, created_at
-                                ) VALUES (?, ?, ?, ?, 'pending', ?)
-                                ON CONFLICT(account_id, company_id, candidate_contact_id) DO NOTHING
-                                """,
-                                (account_id, target_co_id, sid, conv_id, now),
+                                "UPDATE contacts SET role = 'platform', role_source = 'ai', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
+                                (account_id, pc),
                             )
-                            merge_suggestions_added += 1
-                            dirty_company_ids.add(target_co_id)
+
+                    for sup_cid in parsed.supply_or_internal_ids:
+                        sc = (sup_cid or "").strip()
+                        if not sc or sc == "SELF" or sc in purged or sc in operator_map:
                             continue
+                        c_row = conn.execute(
+                            "SELECT role, role_locked, custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0",
+                            (account_id, sc),
+                        ).fetchone()
+                        has_co = conn.execute(
+                            "SELECT 1 FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                            (account_id, sc),
+                        ).fetchone()
+                        if c_row is not None and not c_row["role_locked"] and has_co is None and c_row["role"] == "unknown":
+                            disp_sc = (str(c_row["custom_remark"] or "").strip() or str(c_row["remark"] or "").strip() or str(c_row["nickname"] or "").strip())
+                            r_dec = classify_by_rules(disp_sc)
+                            next_role = r_dec.role if (r_dec and r_dec.role in ("platform", "provider")) else ("platform" if scene == "internal_group" else "provider")
+                            conn.execute(
+                                "UPDATE contacts SET role = ?, role_source = 'ai', role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
+                                (next_role, account_id, sc),
+                            )
 
-                        seeded_co_id = ensure_seed_company_for_contact(conn, account_id, sid, require_messages=True)
-                        if seeded_co_id:
-                            companies_seeded += 1
-                            dirty_company_ids.add(seeded_co_id)
-                            if cv["kind"] == "group" and seeded_co_id not in existing_group_companies:
-                                existing_group_companies.append(seeded_co_id)
+                    if scene not in ("provider_group", "internal_group", "noise"):
+                        actual_delta_authors = {
+                            str(m["sender_id"] or "").strip()
+                            for m in new_msgs
+                            if not m["is_self"]
+                            and str(m["sender_id"] or "").strip() not in operator_map
+                            and not is_trivial_noise_message(str(m["body"] or ""), str(m["kind"] or "text"))
+                            and not is_buyer_merchandising_only_message(str(m["body"] or ""))
+                        }
+                        candidate_sids: list[str] = [
+                            (dm.sender_id or "").strip()
+                            for dm in parsed.demand_merchants
+                            if (dm.sender_id or "").strip() in actual_delta_authors
+                        ]
+                        if cv["kind"] == "private" and scene == "merchant_chat" and peer_cid and peer_cid not in purged and peer_cid not in operator_map:
+                            has_non_buyer_msg = any(
+                                not is_trivial_noise_message(str(m["body"] or ""), str(m["kind"] or "text"))
+                                and not is_buyer_merchandising_only_message(str(m["body"] or ""))
+                                for m in new_msgs
+                            )
+                            if has_non_buyer_msg and peer_cid not in candidate_sids:
+                                candidate_sids.append(peer_cid)
 
-                lock_muted = 1 if scene in ("provider_group", "internal_group") and not existing_group_companies else 0
-                conn.execute(
-                    """
-                    INSERT INTO conversation_watermarks (
-                        account_id, conversation_id, scene_type, scene_locked,
-                        last_scanned_msg_id, last_scanned_at, topic_hint, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(account_id, conversation_id) DO UPDATE SET
-                        scene_type = excluded.scene_type,
-                        scene_locked = MAX(conversation_watermarks.scene_locked, excluded.scene_locked),
-                        last_scanned_msg_id = excluded.last_scanned_msg_id,
-                        last_scanned_at = excluded.last_scanned_at,
-                        topic_hint = excluded.topic_hint,
-                        updated_at = excluded.updated_at
-                    """,
-                    (account_id, conv_id, scene, lock_muted, newest_msg_id, now, parsed.topic_hint[:80], now),
-                )
+                        for sid in candidate_sids:
+                            if not sid or sid == "SELF" or sid in purged or sid in operator_map:
+                                continue
+                            c_row = conn.execute(
+                                "SELECT * FROM contacts WHERE account_id = ? AND contact_id = ? AND is_self = 0 AND identity_state = 'active'",
+                                (account_id, sid),
+                            ).fetchone()
+                            if c_row is None:
+                                continue
+                            if bool(c_row["role_locked"]) and c_row["role"] != "merchant":
+                                continue
+                            cand_disp = (
+                                str(c_row["custom_remark"] or "").strip()
+                                or str(c_row["remark"] or "").strip()
+                                or str(c_row["nickname"] or "").strip()
+                            )
+                            if is_bot_name(cand_disp):
+                                continue
+                            cand_rule = classify_by_rules(cand_disp) if not bool(c_row["role_locked"]) else None
+                            if cand_rule is not None and cand_rule.role in ("platform", "provider"):
+                                if c_row["role"] != cand_rule.role:
+                                    conn.execute(
+                                        "UPDATE contacts SET role = ?, role_source = 'rule', role_reason = ?, role_version = role_version + 1 WHERE account_id = ? AND contact_id = ?",
+                                        (cand_rule.role, cand_rule.reason, account_id, sid),
+                                    )
+                                continue
 
+                            if has_cc_region:
+                                bound = conn.execute(
+                                    "SELECT company_id FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ?",
+                                    (account_id, conv_region, sid),
+                                ).fetchone()
+                            else:
+                                bound = conn.execute(
+                                    "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
+                                    (account_id, sid),
+                                ).fetchone()
+
+                            sid_msgs = [m for m in new_msgs if str(m["sender_id"] or "") == sid]
+                            pure_opp, _ = _check_and_seed_cross_region(
+                                sid,
+                                conv_region,
+                                sid_msgs,
+                                already_bound_in_conv_region=(bound is not None),
+                            )
+
+                            if bound is not None:
+                                dirty_company_ids.add(str(bound["company_id"]))
+                                continue
+
+                            if pure_opp:
+                                continue
+
+                            if scene == "dedicated_group" and len(existing_group_companies) == 1:
+                                target_co_id = existing_group_companies[0]
+                                conn.execute(
+                                    """
+                                    INSERT INTO company_merge_suggestions (
+                                        account_id, company_id, candidate_contact_id, shared_conversation_id, status, created_at
+                                    ) VALUES (?, ?, ?, ?, 'pending', ?)
+                                    ON CONFLICT(account_id, company_id, candidate_contact_id) DO NOTHING
+                                    """,
+                                    (account_id, target_co_id, sid, conv_id, now),
+                                )
+                                merge_suggestions_added += 1
+                                dirty_company_ids.add(target_co_id)
+                                continue
+
+                            seeded_co_id = ensure_seed_company_for_contact(
+                                conn,
+                                account_id,
+                                sid,
+                                require_messages=True,
+                                region=conv_region,
+                                owner_user_id=conv_owner_id,
+                                lead_source="native",
+                            )
+                            if seeded_co_id:
+                                companies_seeded += 1
+                                dirty_company_ids.add(seeded_co_id)
+                                if cv["kind"] == "group" and seeded_co_id not in existing_group_companies:
+                                    existing_group_companies.append(seeded_co_id)
+
+                    lock_muted = 1 if scene in ("provider_group", "internal_group") and not existing_group_companies else 0
+                    conn.execute(
+                        """
+                        INSERT INTO conversation_watermarks (
+                            account_id, conversation_id, scene_type, scene_locked,
+                            last_scanned_msg_id, last_scanned_at, topic_hint, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(account_id, conversation_id) DO UPDATE SET
+                            scene_type = excluded.scene_type,
+                            scene_locked = MAX(conversation_watermarks.scene_locked, excluded.scene_locked),
+                            last_scanned_msg_id = excluded.last_scanned_msg_id,
+                            last_scanned_at = excluded.last_scanned_at,
+                            topic_hint = excluded.topic_hint,
+                            updated_at = excluded.updated_at
+                        """,
+                        (account_id, conv_id, scene, lock_muted, newest_msg_id, now, parsed.topic_hint[:80], now),
+                    )
+                    made_watermark_progress = True
+
+        if not made_watermark_progress:
+            break
+
+    _stamp_dirty_companies(conn, account_id, dirty_company_ids, now)
     return {
         "conversations_scanned": conversations_scanned,
         "companies_seeded": companies_seeded,
@@ -1149,7 +1476,7 @@ async def refresh_company_rolling_state(
     llm_caller: LlmCaller,
     trigger: str = "new_messages",
 ) -> dict[str, Any]:
-    """Schema 42 L2 entry point: delegates to the 4-step bounded Business Follow-up Agent."""
+    """Schema 42 L2 entry point: delegates to the bounded Business Follow-up Agent."""
     return await run_company_business_agent_on_conn(
         conn, account_id, company_id, llm_caller=llm_caller, trigger=trigger
     )
@@ -1160,12 +1487,15 @@ def select_prioritized_agent_queue(
     account_id: str,
     *,
     dirty_company_ids: list[str] | None = None,
+    exclude_company_ids: set[str] | None = None,
     max_companies: int = 25,
 ) -> list[tuple[str, str]]:
-    """Build the 3-tier prioritized `(company_id, trigger)` queue for Schema 42, skipping companies in failure cooldown."""
+    """Build the prioritized `(company_id, trigger)` queue with `dirty_since ASC` FIFO fairness."""
     today_iso = beijing_today().isoformat()
     queue: list[tuple[str, str]] = []
-    seen: set[str] = set()
+    seen: set[str] = set(exclude_company_ids or set())
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    has_dirty_col = "dirty_since" in co_cols
 
     def _can_enqueue(cid: str) -> bool:
         return cid not in seen and not is_company_in_failure_cooldown(account_id, cid)
@@ -1191,7 +1521,28 @@ def select_prioritized_agent_queue(
             if len(queue) >= max_companies:
                 return queue[:max_companies]
 
-    # Tier 2: Dirty from L1 or stale message watermark
+    # Tier 2a: Persistent `dirty_since` FIFO queue (fair oldest-dirty-first drain)
+    if has_dirty_col:
+        fifo_rows = conn.execute(
+            """
+            SELECT company_id FROM companies
+            WHERE account_id = ?
+              AND dirty_since IS NOT NULL
+              AND NOT (stage = '暂缓' AND stage_locked = 1)
+            ORDER BY dirty_since ASC, company_id ASC
+            LIMIT ?
+            """,
+            (account_id, max_companies * 2),
+        ).fetchall()
+        for r in fifo_rows:
+            cid = str(r["company_id"])
+            if _can_enqueue(cid):
+                seen.add(cid)
+                queue.append((cid, "new_messages"))
+                if len(queue) >= max_companies:
+                    return queue[:max_companies]
+
+    # Tier 2b: In-memory dirty from L1 or stale message watermark
     for cid in (dirty_company_ids or []):
         if _can_enqueue(cid):
             row = conn.execute(
@@ -1224,7 +1575,7 @@ def select_prioritized_agent_queue(
             if len(queue) >= max_companies:
                 return queue[:max_companies]
 
-    # Tier 2.5: Self-heal stranded `active` unconverted companies (0 open todos + next_review_at IS NULL, e.g. prior agent_no_commit victims)
+    # Tier 2.5: Self-heal stranded `active` unconverted companies
     stranded_rows = conn.execute(
         """
         SELECT c.company_id
@@ -1297,7 +1648,7 @@ async def run_company_rolling_pipeline_short_conn(
     on_progress: Callable[[str, int], None] | None = None,
     should_continue: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """Execute deterministic seed pass + L1 incremental scan + Schema 42 Business Agent queue with bounded async concurrency and live progress."""
+    """Execute deterministic seed pass + L1 incremental scan + continuous FIFO Business Agent drain."""
     with closing(open_existing_db(database_path)) as conn:
         caller = llm_caller
         if caller is None and credentials is not None:
@@ -1327,22 +1678,35 @@ async def run_company_rolling_pipeline_short_conn(
         )
         offline_stats = seed_offline_company_signals(conn, account_id)
 
-    with closing(open_existing_db(database_path, readonly=True)) as conn, conn:
-        conn.execute("BEGIN")
-        target_queue = select_prioritized_agent_queue(
-            conn,
-            account_id,
-            dirty_company_ids=l1_res["dirty_company_ids"],
-            max_companies=max_companies,
-        )
-
-    remaining = len(target_queue)
-    if on_progress is not None:
-        on_progress("refresh_cards", remaining)
-
     refreshed = 0
-    if target_queue:
-        sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    attempted_in_run: set[str] = set()
+    batch_limit = max(1, int(max_companies))
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    for _round_idx in range(10):
+        if should_continue is not None and not should_continue():
+            break
+        with closing(open_existing_db(database_path, readonly=True)) as conn, conn:
+            conn.execute("BEGIN")
+            target_queue = select_prioritized_agent_queue(
+                conn,
+                account_id,
+                dirty_company_ids=l1_res["dirty_company_ids"],
+                exclude_company_ids=attempted_in_run,
+                max_companies=batch_limit,
+            )
+
+        if not target_queue:
+            if _round_idx == 0 and on_progress is not None:
+                on_progress("refresh_cards", 0)
+            break
+
+        for cid_q, _ in target_queue:
+            attempted_in_run.add(cid_q)
+
+        remaining = len(target_queue)
+        if on_progress is not None:
+            on_progress("refresh_cards", remaining)
 
         async def _run_one(co_id: str, trig: str) -> bool:
             nonlocal remaining
@@ -1374,7 +1738,7 @@ async def run_company_rolling_pipeline_short_conn(
                         on_progress("refresh_cards", remaining)
 
         outcomes = await asyncio.gather(*(_run_one(cid, tr) for cid, tr in target_queue))
-        refreshed = sum(1 for ok in outcomes if ok)
+        refreshed += sum(1 for ok in outcomes if ok)
 
     return {
         "companies_seeded": offline_stats["companies_seeded"] + l1_res["companies_seeded"],

@@ -21,8 +21,12 @@ import {
 import { messageFor, request } from "../../api/client";
 import type {
   AppSettings,
+  CloudRegion,
+  CloudUserPublic,
+  V2BlockerType,
   V2PriceCardPreviewResponse,
   V2PriceCardPushResponse,
+  V2Stage,
   V2TodoFeedItem,
   V2TodosFeedResponse,
 } from "../../api/types";
@@ -35,10 +39,28 @@ export type TodoOverviewViewState = {
   activeTab: TodoScenarioTab;
   userPickedTab: boolean;
   query: string;
+  ownerFilter?: string;
   scrollY: number;
   anchorCompanyId: string | null;
   steppedInDetail: boolean;
   cachedFeed: V2TodosFeedResponse | null;
+};
+
+type AggregatedCompanyTodoCard = {
+  company_id: string;
+  company_name: string;
+  company_stage: V2Stage;
+  lead_source?: string;
+  owner_user_id?: string | null;
+  owner_display_name?: string;
+  primary_contact_name: string;
+  primary_contact_copy?: string;
+  blocker_type?: V2BlockerType;
+  blocker_label?: string;
+  blocker_note?: string;
+  allScheduled: boolean;
+  anyChecked: boolean;
+  todos: V2TodoFeedItem[];
 };
 
 function normalizeTodoTab(raw?: string): TodoScenarioTab {
@@ -76,13 +98,13 @@ const TAB_META: {
   {
     key: "verify",
     label: "核单与老客",
-    subtitle: "确认出货跟进箱单/回收 EU-FH 平台单号及已下单老客复购",
+    subtitle: "确认出货跟进箱单/回收平台单号及已下单老客复购",
     tone: "active",
   },
   {
     key: "all",
     label: "全部",
-    subtitle: "全部未完结跟进待办汇总（按逾期/今日在前、未来约定沉底）",
+    subtitle: "全部未完结跟进待办汇总（按公司聚合 · 逾期/今日在前）",
     tone: "amber",
   },
 ];
@@ -139,6 +161,7 @@ function formatBlockerSummary(label?: string, note?: string): string {
 
 export function WorkspaceOverviewPage({
   settings,
+  region,
   revision,
   viewState,
   onViewStateChange,
@@ -146,9 +169,13 @@ export function WorkspaceOverviewPage({
   onPreviewEvidence,
   onCloseEvidence,
   autoSyncControl,
+  autoEnabled,
+  onOpenAdminModelConfig,
   notify,
 }: {
   settings: AppSettings;
+  region?: CloudRegion;
+  cloudUsers?: CloudUserPublic[];
   revision: number;
   viewState?: TodoOverviewViewState;
   onViewStateChange?: (patch: Partial<TodoOverviewViewState>) => void;
@@ -156,9 +183,16 @@ export function WorkspaceOverviewPage({
   onPreviewEvidence: (companyId: string, companyName: string, target: MessageJumpTarget | null) => void;
   onCloseEvidence?: () => void;
   autoSyncControl?: ReactNode;
+  autoEnabled?: boolean;
+  onOpenAdminModelConfig?: () => void;
   notify: (text: string) => void;
 }) {
   const account = settings.account_id;
+  const isCloudMode = settings.run_mode === "cloud";
+  const isModelConfigured = settings.model?.state === "configured" && Boolean(settings.model?.model_id);
+  const effectiveRegion: CloudRegion | undefined =
+    region ?? (isCloudMode ? settings.cloud_user?.allowed_regions?.[0] || "eu" : undefined);
+
   const [todosFeed, setTodosFeed] = useState<V2TodosFeedResponse | null>(
     () => viewState?.cachedFeed ?? null,
   );
@@ -180,7 +214,7 @@ export function WorkspaceOverviewPage({
   const [mutatingTodoId, setMutatingTodoId] = useState<string | null>(null);
   const [noteInputByTodo, setNoteInputByTodo] = useState<Record<string, string>>({});
   const [noteOpenTodoId, setNoteOpenTodoId] = useState<string | null>(null);
-  const [copiedTodoId, setCopiedTodoId] = useState<string | null>(null);
+  const [copiedCompanyId, setCopiedCompanyId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   // Price-card batch push modal state
@@ -192,7 +226,7 @@ export function WorkspaceOverviewPage({
   const [priceCardPushing, setPriceCardPushing] = useState(false);
 
   const jumpSeqRef = useRef(0);
-  const prevAccountRef = useRef(account);
+  const prevScopeKeyRef = useRef(`${account || ""}:${effectiveRegion || ""}`);
 
   useEffect(() => {
     return () => {
@@ -201,16 +235,18 @@ export function WorkspaceOverviewPage({
   }, []);
 
   useEffect(() => {
-    if (prevAccountRef.current !== account) {
-      prevAccountRef.current = account;
+    const scopeKey = `${account || ""}:${effectiveRegion || ""}`;
+    if (prevScopeKeyRef.current !== scopeKey) {
+      prevScopeKeyRef.current = scopeKey;
       userPickedTabRef.current = false;
       restoredScrollRef.current = false;
       setTodosFeed(null);
       setActiveTab("immediate");
       setQuery("");
+      setSelectedTodoIds(new Set());
       setPriceCardModalOpen(false);
     }
-  }, [account]);
+  }, [account, effectiveRegion]);
 
   useEffect(() => {
     if (!priceCardModalOpen) return;
@@ -230,6 +266,9 @@ export function WorkspaceOverviewPage({
     setLoading(true);
     setError("");
     const params = new URLSearchParams({ account_id: account });
+    if (effectiveRegion) {
+      params.set("region", effectiveRegion);
+    }
     request<V2TodosFeedResponse>(`/api/v2/todos/feed?${params}`, { signal: controller.signal })
       .then((feedRes) => {
         if (controller.signal.aborted) return;
@@ -259,7 +298,7 @@ export function WorkspaceOverviewPage({
         setLoading(false);
       });
     return () => controller.abort();
-  }, [account, revision, reload]);
+  }, [account, effectiveRegion, revision, reload]);
 
   useEffect(() => {
     if (!priceCardModalOpen || !account) return;
@@ -267,6 +306,9 @@ export function WorkspaceOverviewPage({
     setPriceCardRefreshExisting(false);
     setPriceCardPreviewLoading(true);
     const params = new URLSearchParams({ account_id: account });
+    if (effectiveRegion) {
+      params.set("region", effectiveRegion);
+    }
     request<V2PriceCardPreviewResponse>(`/api/v2/campaigns/price-card-preview?${params}`, {
       signal: controller.signal,
     })
@@ -283,7 +325,7 @@ export function WorkspaceOverviewPage({
         }
       });
     return () => controller.abort();
-  }, [priceCardModalOpen, account]);
+  }, [priceCardModalOpen, account, effectiveRegion]);
 
   useLayoutEffect(() => {
     if (restoredScrollRef.current || !todosFeed || !viewState) return;
@@ -308,7 +350,7 @@ export function WorkspaceOverviewPage({
     const list = todosFeed?.items || [];
     if (!needle) return list;
     return list.filter((t) =>
-      `${t.company_name} ${t.title} ${t.reason} ${t.primary_contact_name} ${t.primary_contact_copy || ""} ${t.blocker_label || ""} ${t.blocker_note || ""} ${t.evidence_snippet?.text || ""}`
+      `${t.company_name} ${t.title} ${t.reason} ${t.primary_contact_name} ${t.primary_contact_copy || ""} ${t.owner_display_name || ""} ${t.blocker_label || ""} ${t.blocker_note || ""} ${t.evidence_snippet?.text || ""}`
         .toLowerCase()
         .includes(needle),
     );
@@ -336,6 +378,37 @@ export function WorkspaceOverviewPage({
     [searchFilteredTodos, activeTab],
   );
 
+  const groupedCompanyCards = useMemo<AggregatedCompanyTodoCard[]>(() => {
+    const byId = new Map<string, AggregatedCompanyTodoCard>();
+    for (const td of visibleTodos) {
+      let group = byId.get(td.company_id);
+      if (!group) {
+        group = {
+          company_id: td.company_id,
+          company_name: td.company_name,
+          company_stage: td.company_stage,
+          lead_source: td.lead_source,
+          owner_user_id: td.owner_user_id,
+          owner_display_name: td.owner_display_name,
+          primary_contact_name: td.primary_contact_name,
+          primary_contact_copy: td.primary_contact_copy,
+          blocker_type: td.blocker_type,
+          blocker_label: td.blocker_label,
+          blocker_note: td.blocker_note,
+          allScheduled: Boolean(td.is_scheduled),
+          anyChecked: selectedTodoIds.has(td.todo_id),
+          todos: [td],
+        };
+        byId.set(td.company_id, group);
+      } else {
+        group.todos.push(td);
+        if (!td.is_scheduled) group.allScheduled = false;
+        if (selectedTodoIds.has(td.todo_id)) group.anyChecked = true;
+      }
+    }
+    return Array.from(byId.values());
+  }, [visibleTodos, selectedTodoIds]);
+
   const visibleSelectedIds = useMemo(() => {
     const vis = new Set(visibleTodos.map((t) => t.todo_id));
     return Array.from(selectedTodoIds).filter((id) => vis.has(id));
@@ -345,8 +418,8 @@ export function WorkspaceOverviewPage({
     visibleTodos.length > 0 && visibleSelectedIds.length === visibleTodos.length;
 
   const todoQueueCompanyIds = useMemo(
-    () => Array.from(new Set(visibleTodos.map((t) => t.company_id))),
-    [visibleTodos],
+    () => groupedCompanyCards.map((g) => g.company_id),
+    [groupedCompanyCards],
   );
 
   const todayIso = todosFeed?.today || beijingTodayIso();
@@ -417,13 +490,17 @@ export function WorkspaceOverviewPage({
     if (!account || priceCardPushing) return;
     setPriceCardPushing(true);
     try {
+      const payload: Record<string, unknown> = {
+        account_id: account,
+        note: priceCardNote.trim(),
+        refresh_existing: priceCardRefreshExisting,
+      };
+      if (effectiveRegion && settings.run_mode === "cloud") {
+        payload.region = effectiveRegion;
+      }
       const res = await request<V2PriceCardPushResponse>("/api/v2/campaigns/price-card-push", {
         method: "POST",
-        body: JSON.stringify({
-          account_id: account,
-          note: priceCardNote.trim(),
-          refresh_existing: priceCardRefreshExisting,
-        }),
+        body: JSON.stringify(payload),
       });
       setPriceCardModalOpen(false);
       setPriceCardNote("");
@@ -532,8 +609,6 @@ export function WorkspaceOverviewPage({
               );
             })}
           </div>
-
-
         </div>
 
         {batchMode ? (
@@ -612,6 +687,28 @@ export function WorkspaceOverviewPage({
         </div>
       )}
 
+      {isCloudMode && !isModelConfigured && (
+        <div className="cloud-onboarding-strip" role="status">
+          <div className="cloud-onboarding-copy">
+            <strong>尚未配置云端 AI 模型</strong>
+            <span>
+              工作微信消息与联系人已同步至「联系人身份」，配置模型后将自动识别商家、建立公司档案并提取跟进待办。
+            </span>
+          </div>
+          {onOpenAdminModelConfig && (
+            <div className="cloud-onboarding-actions">
+              <button
+                type="button"
+                className="ag-btn primary ag-btn-xs"
+                onClick={onOpenAdminModelConfig}
+              >
+                <span>去配置云端模型</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div key={activeTab} className="bento-todo-stream crm-tab-panel-enter">
         {loading && !todosFeed ? (
           <div className="bento-empty-card">
@@ -622,9 +719,13 @@ export function WorkspaceOverviewPage({
           <div className="bento-empty-card">
             <CheckCircle2 size={26} />
             <strong>当前待办已全部清空</strong>
-            <p>有新价卡发布时可点击上方「价卡更新推进」一键触达未转化商家。</p>
+            <p>
+              {isCloudMode && isModelConfigured && autoEnabled === false
+                ? "当前后台自动整理处于「已暂停」状态，点击右上角「已暂停」或「立即同步」即可对已同步的微信消息执行 AI 商家归档与待办提取。"
+                : "有新价卡发布时可点击上方「价卡更新推进」一键触达未转化商家。"}
+            </p>
           </div>
-        ) : visibleTodos.length === 0 ? (
+        ) : groupedCompanyCards.length === 0 ? (
           <div className="bento-empty-card">
             <CheckCircle2 size={24} />
             <strong>「{activeMeta.label}」下暂无待办事项</strong>
@@ -632,36 +733,17 @@ export function WorkspaceOverviewPage({
           </div>
         ) : (
           <div className="bento-todo-cards">
-            {visibleTodos.map((td) => {
-              const busy = mutatingTodoId === td.todo_id;
-              const noteOpen = noteOpenTodoId === td.todo_id;
-              const checked = selectedTodoIds.has(td.todo_id);
-              const isReturnAnchor = viewState?.anchorCompanyId === td.company_id;
-              const blockerSummary = formatBlockerSummary(td.blocker_label, td.blocker_note);
+            {groupedCompanyCards.map((group) => {
+              const isReturnAnchor = viewState?.anchorCompanyId === group.company_id;
+              const blockerSummary = formatBlockerSummary(group.blocker_label, group.blocker_note);
               return (
                 <article
-                  key={td.todo_id}
-                  data-company-id={td.company_id}
-                  className={`bento-todo-card${checked ? " is-checked" : ""}${isReturnAnchor ? " is-return-anchor" : ""}${td.is_scheduled ? " is-scheduled" : ""}`}
+                  key={group.company_id}
+                  data-company-id={group.company_id}
+                  className={`bento-todo-card is-company-grouped${group.anyChecked ? " is-checked" : ""}${isReturnAnchor ? " is-return-anchor" : ""}${group.allScheduled ? " is-scheduled" : ""}`}
                 >
-                  <div className="bento-todo-card-main">
+                  <header className="crm-company-todo-group-head">
                     <div className="bento-todo-meta-row">
-                      {batchMode && (
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          aria-label={`选择待办 ${td.title}`}
-                          onChange={(e) => {
-                            const nextChecked = e.target.checked;
-                            setSelectedTodoIds((prev) => {
-                              const next = new Set(prev);
-                              if (nextChecked) next.add(td.todo_id);
-                              else next.delete(td.todo_id);
-                              return next;
-                            });
-                          }}
-                        />
-                      )}
                       <button
                         type="button"
                         className="bento-company-link"
@@ -672,241 +754,303 @@ export function WorkspaceOverviewPage({
                             userPickedTab: true,
                             query,
                             scrollY: typeof window !== "undefined" ? window.scrollY : 0,
-                            anchorCompanyId: td.company_id,
+                            anchorCompanyId: group.company_id,
                             steppedInDetail: false,
                             cachedFeed: todosFeed,
                           });
-                          onOpenCompany(td.company_id, todoQueueCompanyIds);
+                          onOpenCompany(group.company_id, todoQueueCompanyIds);
                         }}
                       >
                         <Building2 size={14} />
-                        <strong>{td.company_name}</strong>
+                        <strong>{group.company_name}</strong>
                       </button>
-                      <span className={`bento-stage-pill stage-${td.company_stage}`}>
-                        {td.company_stage}
+                      <span className={`bento-stage-pill stage-${group.company_stage}`}>
+                        {group.company_stage}
                       </span>
-                      <span className="bento-badge">
-                        {KIND_LABELS[td.kind] || "跟进"}
-                      </span>
+                      {group.todos.length > 1 && (
+                        <span className="bento-badge amber">{group.todos.length} 项待办</span>
+                      )}
+                      {group.lead_source === "cross_region" && (
+                        <span className="bento-badge cloud-cross-badge">跨区线索</span>
+                      )}
 
-                      {td.primary_contact_name && (
+                      {group.primary_contact_name && (
                         <button
                           type="button"
-                          className={`crm-todo-contact-copy${copiedTodoId === td.todo_id ? " is-copied" : ""}`}
+                          className={`crm-todo-contact-copy${copiedCompanyId === group.company_id ? " is-copied" : ""}`}
                           aria-label="复制主联系人微信"
-                          title={`点击复制微信搜索名：${td.primary_contact_copy || td.primary_contact_name}`}
+                          title={`点击复制微信搜索名：${group.primary_contact_copy || group.primary_contact_name}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            const copyVal = (td.primary_contact_copy || td.primary_contact_name).trim();
+                            const copyVal = (
+                              group.primary_contact_copy || group.primary_contact_name
+                            ).trim();
                             if (!copyVal) return;
                             void copyTextToClipboard(copyVal);
-                            setCopiedTodoId(td.todo_id);
+                            setCopiedCompanyId(group.company_id);
                             if (copyTimerRef.current) window.clearTimeout(copyTimerRef.current);
-                            copyTimerRef.current = window.setTimeout(() => setCopiedTodoId(null), 1500);
+                            copyTimerRef.current = window.setTimeout(
+                              () => setCopiedCompanyId(null),
+                              1500,
+                            );
                             notify(`已复制主联系人微信「${copyVal}」`);
                           }}
                         >
                           <User size={12} />
-                          <span>{td.primary_contact_name}</span>
-                          {copiedTodoId === td.todo_id ? <Check size={11} /> : <Copy size={11} />}
+                          <span>{group.primary_contact_name}</span>
+                          {copiedCompanyId === group.company_id ? (
+                            <Check size={11} />
+                          ) : (
+                            <Copy size={11} />
+                          )}
                         </button>
-                      )}
-                      {td.due_date && (
-                        <span className={`bento-meta-text${td.is_overdue ? " is-overdue" : td.is_scheduled ? " is-future" : ""}`}>
-                          <CalendarClock size={12} /> {td.due_date}
-                        </span>
                       )}
                     </div>
 
-                    <h3 className="bento-todo-title">{td.title}</h3>
-
                     {blockerSummary && (
-                      <div className={`crm-blocker-pill type-${td.blocker_type || "other"}`}>
+                      <div className={`crm-blocker-pill type-${group.blocker_type || "other"}`}>
                         <AlertCircle size={12} />
                         <span>卡点：{blockerSummary}</span>
                       </div>
                     )}
+                  </header>
 
-                    {td.reason && (
-                      <p className="bento-todo-reason">
-                        <Sparkles size={13} />
-                        <span>{td.reason}</span>
-                      </p>
-                    )}
-
-                    {td.evidence_snippet && (
-                      <div className="bento-todo-quote">
-                        <span className="bento-quote-author">
-                          {td.evidence_snippet.sender_name}（{td.evidence_snippet.source_title}）：
-                        </span>
-                        <span className="bento-quote-body">“{td.evidence_snippet.text}”</span>
-                      </div>
-                    )}
-
-                    {noteOpen && (
-                      <div className="bento-todo-note-bar">
-                        <input
-                          type="text"
-                          value={noteInputByTodo[td.todo_id] || ""}
-                          onChange={(e) =>
-                            setNoteInputByTodo((prev) => ({
-                              ...prev,
-                              [td.todo_id]: e.target.value,
-                            }))
-                          }
-                          placeholder="记录一句跟进结论（Agent 将读取流水安排后续节奏）…"
-                        />
-                        <button
-                          type="button"
-                          className="bento-btn primary sm"
-                          disabled={busy}
-                          onClick={() =>
-                            void patchTodo(
-                              td,
-                              {
-                                status: "done",
-                                completion_note: noteInputByTodo[td.todo_id] || "",
-                              },
-                              `已完成「${td.company_name}」待办`,
-                            )
-                          }
+                  <div className="crm-company-todo-sublist">
+                    {group.todos.map((td) => {
+                      const busy = mutatingTodoId === td.todo_id;
+                      const noteOpen = noteOpenTodoId === td.todo_id;
+                      const checked = selectedTodoIds.has(td.todo_id);
+                      return (
+                        <div
+                          key={td.todo_id}
+                          data-todo-id={td.todo_id}
+                          className={`crm-company-todo-subrow${checked ? " is-checked" : ""}${td.is_scheduled ? " is-scheduled" : ""}`}
                         >
-                          确认完成
-                        </button>
-                        <button
-                          type="button"
-                          className="bento-btn ghost sm"
-                          onClick={() => setNoteOpenTodoId(null)}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                          <div className="bento-todo-card-main">
+                            <div className="bento-todo-meta-row is-subtodo-meta">
+                              {batchMode && (
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  aria-label={`选择待办 ${td.title}`}
+                                  onChange={(e) => {
+                                    const nextChecked = e.target.checked;
+                                    setSelectedTodoIds((prev) => {
+                                      const next = new Set(prev);
+                                      if (nextChecked) next.add(td.todo_id);
+                                      else next.delete(td.todo_id);
+                                      return next;
+                                    });
+                                  }}
+                                />
+                              )}
+                              <span className="bento-badge">
+                                {KIND_LABELS[td.kind] || "跟进"}
+                              </span>
+                              {td.due_date && (
+                                <span
+                                  className={`bento-meta-text${td.is_overdue ? " is-overdue" : td.is_scheduled ? " is-future" : ""}`}
+                                >
+                                  <CalendarClock size={12} /> {td.due_date}
+                                </span>
+                              )}
+                              {td.contact_name &&
+                                td.contact_name !== group.primary_contact_name && (
+                                  <span className="bento-meta-text">对接：{td.contact_name}</span>
+                                )}
+                            </div>
 
-                  <div className="bento-todo-card-actions is-split">
-                    <div className="crm-todo-actions-primary">
-                      <button
-                        type="button"
-                        className="bento-btn ghost sm"
-                        data-chat-drawer-trigger="true"
-                        onClick={() => {
-                          const seq = ++jumpSeqRef.current;
-                          const target = td.evidence_snippet
-                            ? {
-                                day: td.evidence_snippet.day,
-                                messageId: td.evidence_snippet.message_id,
-                                seq,
-                              }
-                            : null;
-                          onPreviewEvidence(td.company_id, td.company_name, target);
-                        }}
-                      >
-                        <MessageSquare size={13} />
-                        <span>看上下文</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="bento-btn solid-ok sm"
-                        disabled={busy}
-                        onClick={() =>
-                          void patchTodo(
-                            td,
-                            { status: "done" },
-                            `已完成「${td.company_name}」待办`,
-                          )
-                        }
-                      >
-                        <Check size={13} />
-                        <span>完成</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="bento-btn ghost sm"
-                        disabled={busy}
-                        onClick={() => setNoteOpenTodoId(noteOpen ? null : td.todo_id)}
-                      >
-                        记结果
-                      </button>
-                      {!(td.kind === "campaign" && td.followup_mode === "price_card_pool") && (
-                        <button
-                          type="button"
-                          className="bento-btn ghost sm"
-                          disabled={busy}
-                          title="完结当前待办并归入待价卡池，下次发布新价卡时统一触达"
-                          onClick={() =>
-                            void patchTodo(
-                              td,
-                              { park_price_card: true },
-                              `已将「${td.company_name}」转入待价卡更新池`,
-                            )
-                          }
-                        >
-                          等价卡
-                        </button>
-                      )}
-                    </div>
+                            <h3 className="bento-todo-title">{td.title}</h3>
 
-                    <div className="crm-todo-actions-secondary">
-                      <span className="crm-todo-snooze-label">顺延</span>
-                      <button
-                        type="button"
-                        className="bento-btn ghost xs"
-                        disabled={busy}
-                        onClick={() =>
-                          void patchTodo(
-                            td,
-                            { due_date: addDaysIso(todayIso, 1) },
-                            `已顺延「${td.company_name}」至明天`,
-                          )
-                        }
-                      >
-                        明天
-                      </button>
-                      <button
-                        type="button"
-                        className="bento-btn ghost xs"
-                        disabled={busy}
-                        onClick={() =>
-                          void patchTodo(
-                            td,
-                            { due_date: addDaysIso(todayIso, 3) },
-                            `已顺延「${td.company_name}」至 3 天后`,
-                          )
-                        }
-                      >
-                        3天后
-                      </button>
-                      <button
-                        type="button"
-                        className="bento-btn ghost xs"
-                        disabled={busy}
-                        onClick={() =>
-                          void patchTodo(
-                            td,
-                            { due_date: addDaysIso(todayIso, 7) },
-                            `已顺延「${td.company_name}」至下周`,
-                          )
-                        }
-                      >
-                        下周
-                      </button>
-                      <span className="crm-todo-actions-sep" aria-hidden="true" />
-                      <button
-                        type="button"
-                        className="bento-btn subtle xs"
-                        disabled={busy}
-                        onClick={() =>
-                          void patchTodo(
-                            td,
-                            { status: "dismissed" },
-                            `已忽略「${td.company_name}」待办`,
-                          )
-                        }
-                      >
-                        忽略
-                      </button>
-                    </div>
+                            {td.reason && (
+                              <p className="bento-todo-reason">
+                                <Sparkles size={13} />
+                                <span>{td.reason}</span>
+                              </p>
+                            )}
+
+                            {td.evidence_snippet && (
+                              <div className="bento-todo-quote">
+                                <span className="bento-quote-author">
+                                  {td.evidence_snippet.sender_name}（
+                                  {td.evidence_snippet.source_title}）：
+                                </span>
+                                <span className="bento-quote-body">
+                                  “{td.evidence_snippet.text}”
+                                </span>
+                              </div>
+                            )}
+
+                            {noteOpen && (
+                              <div className="bento-todo-note-bar">
+                                <input
+                                  type="text"
+                                  value={noteInputByTodo[td.todo_id] || ""}
+                                  onChange={(e) =>
+                                    setNoteInputByTodo((prev) => ({
+                                      ...prev,
+                                      [td.todo_id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="记录一句跟进结论（Agent 将读取流水安排后续节奏）…"
+                                />
+                                <button
+                                  type="button"
+                                  className="bento-btn primary sm"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    void patchTodo(
+                                      td,
+                                      {
+                                        status: "done",
+                                        completion_note: noteInputByTodo[td.todo_id] || "",
+                                      },
+                                      `已完成「${td.company_name}」待办`,
+                                    )
+                                  }
+                                >
+                                  确认完成
+                                </button>
+                                <button
+                                  type="button"
+                                  className="bento-btn ghost sm"
+                                  onClick={() => setNoteOpenTodoId(null)}
+                                >
+                                  取消
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="bento-todo-card-actions is-split">
+                            <div className="crm-todo-actions-primary">
+                              <button
+                                type="button"
+                                className="bento-btn ghost sm"
+                                data-chat-drawer-trigger="true"
+                                onClick={() => {
+                                  const seq = ++jumpSeqRef.current;
+                                  const target = td.evidence_snippet
+                                    ? {
+                                        day: td.evidence_snippet.day,
+                                        messageId: td.evidence_snippet.message_id,
+                                        seq,
+                                      }
+                                    : null;
+                                  onPreviewEvidence(td.company_id, td.company_name, target);
+                                }}
+                              >
+                                <MessageSquare size={13} />
+                                <span>看上下文</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="bento-btn solid-ok sm"
+                                disabled={busy}
+                                onClick={() =>
+                                  void patchTodo(
+                                    td,
+                                    { status: "done" },
+                                    `已完成「${td.company_name}」待办`,
+                                  )
+                                }
+                              >
+                                <Check size={13} />
+                                <span>完成</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="bento-btn ghost sm"
+                                disabled={busy}
+                                onClick={() => setNoteOpenTodoId(noteOpen ? null : td.todo_id)}
+                              >
+                                记结果
+                              </button>
+                              {!(
+                                td.kind === "campaign" && td.followup_mode === "price_card_pool"
+                              ) && (
+                                <button
+                                  type="button"
+                                  className="bento-btn ghost sm"
+                                  disabled={busy}
+                                  title="完结当前待办并归入待价卡池，下次发布新价卡时统一触达"
+                                  onClick={() =>
+                                    void patchTodo(
+                                      td,
+                                      { park_price_card: true },
+                                      `已将「${td.company_name}」转入待价卡更新池`,
+                                    )
+                                  }
+                                >
+                                  等价卡
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="crm-todo-actions-secondary">
+                              <span className="crm-todo-snooze-label">顺延</span>
+                              <button
+                                type="button"
+                                className="bento-btn ghost xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void patchTodo(
+                                    td,
+                                    { due_date: addDaysIso(todayIso, 1) },
+                                    `已顺延「${td.company_name}」至明天`,
+                                  )
+                                }
+                              >
+                                明天
+                              </button>
+                              <button
+                                type="button"
+                                className="bento-btn ghost xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void patchTodo(
+                                    td,
+                                    { due_date: addDaysIso(todayIso, 3) },
+                                    `已顺延「${td.company_name}」至 3 天后`,
+                                  )
+                                }
+                              >
+                                3天后
+                              </button>
+                              <button
+                                type="button"
+                                className="bento-btn ghost xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void patchTodo(
+                                    td,
+                                    { due_date: addDaysIso(todayIso, 7) },
+                                    `已顺延「${td.company_name}」至下周`,
+                                  )
+                                }
+                              >
+                                下周
+                              </button>
+                              <span className="crm-todo-actions-sep" aria-hidden="true" />
+                              <button
+                                type="button"
+                                className="bento-btn subtle xs"
+                                disabled={busy}
+                                onClick={() =>
+                                  void patchTodo(
+                                    td,
+                                    { status: "dismissed" },
+                                    `已忽略「${td.company_name}」待办`,
+                                  )
+                                }
+                              >
+                                忽略
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 </article>
               );
