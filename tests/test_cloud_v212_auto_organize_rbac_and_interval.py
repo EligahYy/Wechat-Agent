@@ -428,3 +428,102 @@ def test_cloud_ingest_and_startup_repair_scrubs_xml_polluted_merge_suggestions_a
             assert m_ing["kind"] == "text"
             assert m_ing["body"] == "这地址写在最前面..."
             assert m_ing["reply_to"] == "wx-cli:889900%40chatroom:702993323972402646"
+
+
+
+def test_startup_xml_repair_preserves_null_sender_check_constraint_and_xml_prolog_media(tmp_path: Path):
+    """Regression test for startup crash:
+    `sqlite3.IntegrityError: CHECK constraint failed: (sender_id IS NOT NULL AND length(trim(sender_id))>0) OR (sender_id IS NULL AND kind IN ('system', 'revoke'))`
+    when `messages` contains XML rows with `sender_id IS NULL` (`kind='revoke'` or `kind='system'`)
+    or `<?xml version="1.0"?>` prolog media rows (`<msg><img .../></msg>`, `<msg><emoji .../></msg>`).
+    """
+    cloud_dir = tmp_path / "cloud_null_sender_xml"
+    settings = _make_cloud_settings(cloud_dir)
+    db_path = cloud_dir / "archive.sqlite3"
+
+    with closing(open_db(db_path)) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO accounts (account_id, display_name, created_at) VALUES (?, 'Cloud Shared Pool', '2026-12-22T00:00:00Z')",
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        )
+        conn.execute(
+            """
+            INSERT INTO contacts (account_id, contact_id, remark, nickname, is_self, role, role_locked, identity_state)
+            VALUES (?, 'wxid_m_xml', '商家-测试', '测试', 0, 'merchant', 1, 'active')
+            """,
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        )
+        conn.execute(
+            """
+            INSERT INTO conversations (account_id, conversation_id, kind, title)
+            VALUES (?, '991122@chatroom', 'group', '测试群')
+            """,
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        )
+        conn.executemany(
+            """
+            INSERT INTO messages (account_id, message_id, conversation_id, sender_id, sent_at, kind, body, reply_to, source_revision, raw_json)
+            VALUES (?, ?, '991122@chatroom', ?, ?, ?, ?, NULL, ?, '{}')
+            """,
+            [
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    "wx-cli:991122%40chatroom:1001",
+                    None,
+                    "2026-12-22T01:00:00Z",
+                    "revoke",
+                    '<?xml version="1.0"?><sysmsg type="revokemsg"><revokemsg><replacemsg><![CDATA["商家" 撤回了一条消息]]></replacemsg></revokemsg></sysmsg>',
+                    "srv:1001",
+                ),
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    "wx-cli:991122%40chatroom:1002",
+                    None,
+                    "2026-12-22T01:01:00Z",
+                    "system",
+                    '<?xml version="1.0"?><msg><appmsg sdkver="0"><title>入群系统卡片</title></appmsg></msg>',
+                    "srv:1002",
+                ),
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    "wx-cli:991122%40chatroom:1003",
+                    "wxid_m_xml",
+                    "2026-12-22T01:02:00Z",
+                    "text",
+                    '<?xml version="1.0"?>\n<msg><img aeskey="abc" cdnthumburl="xyz" length="12345" /></msg>',
+                    "srv:1003",
+                ),
+                (
+                    CLOUD_SHARED_ACCOUNT_ID,
+                    "wx-cli:991122%40chatroom:1004",
+                    "wxid_m_xml",
+                    "2026-12-22T01:03:00Z",
+                    "text",
+                    '<?xml version="1.0"?>\n<msg><emoji fromusername="wxid_m_xml" md5="deadbeef" /></msg>',
+                    "srv:1004",
+                ),
+            ],
+        )
+        conn.commit()
+
+    app = create_app(settings, Services(auto_run=False))
+    with TestClient(app) as client:
+        h = client.get("/api/health")
+        assert h.status_code == 200
+
+    with closing(open_db(db_path)) as conn:
+        r1 = conn.execute("SELECT kind, body, sender_id FROM messages WHERE message_id = 'wx-cli:991122%40chatroom:1001'").fetchone()
+        assert r1["sender_id"] is None
+        assert r1["kind"] == "revoke"
+        assert "撤回了一条消息" in r1["body"]
+
+        r2 = conn.execute("SELECT kind, body, sender_id FROM messages WHERE message_id = 'wx-cli:991122%40chatroom:1002'").fetchone()
+        assert r2["sender_id"] is None
+        assert r2["kind"] == "system"
+        assert "<msg" not in r2["body"]
+
+        r3 = conn.execute("SELECT kind, body FROM messages WHERE message_id = 'wx-cli:991122%40chatroom:1003'").fetchone()
+        assert (r3["kind"], r3["body"]) == ("image", "[图片]")
+
+        r4 = conn.execute("SELECT kind, body FROM messages WHERE message_id = 'wx-cli:991122%40chatroom:1004'").fetchone()
+        assert (r4["kind"], r4["body"]) == ("emoji", "[表情]")

@@ -755,6 +755,9 @@ def ingest_collector_batch(
             enc_conv = norm_cid if norm_cid.startswith("priv:") else quote(norm_cid, safe="")
             message_id = f"wx-cli:{enc_conv}:{srv_id}"
             norm_kind, norm_body, norm_fname, xml_reply_sid = _normalize_pure_text_body(msg.kind, msg.body, msg.file_name)
+            eff_sid = sid if (sid and is_person_identifier(sid)) else None
+            if eff_sid is None and norm_kind not in ("system", "revoke"):
+                norm_kind = "revoke" if (msg.kind or "").strip().lower() == "revoke" else "system"
             eff_reply_sid = (msg.reply_to_server_id or "").strip() or (xml_reply_sid or "")
             reply_to_mid = f"wx-cli:{enc_conv}:{eff_reply_sid}" if eff_reply_sid else None
             raw_meta: dict[str, Any] = {"collector_wxid": collector_wxid, "server_id": srv_id}
@@ -774,7 +777,7 @@ def ingest_collector_batch(
                     CLOUD_SHARED_ACCOUNT_ID,
                     message_id,
                     norm_cid,
-                    sid if norm_kind not in ("system", "revoke") else sid,
+                    eff_sid,
                     msg.sent_at,
                     norm_kind,
                     norm_body,

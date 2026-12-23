@@ -1,7 +1,7 @@
 """Pure-stdlib helpers for detecting WeChat raw XML wire payloads (`<msg>`, `<appmsg>`, etc.),
 preventing XML from leaking into contact/conversation display names, and extracting clean
 human-readable pure-text summaries (quote-replies `<type>57</type>`, files `<type>6/74</type>`,
-merged chat records `<type>19/40</type>`, links, cards, and media placeholders).
+merged chat records `<type>19/40</type>`, links, cards, revoke/system notices, and media placeholders).
 """
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ _EMBEDDED_WIRE_XML_RE = re.compile(
 )
 _SVRID_RE = re.compile(r"<svrid>\s*(\d+)\s*</svrid>", re.IGNORECASE)
 _ATTR_LABEL_RE = re.compile(r'\b(?:poiname|label)\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+_XML_PROLOG_RE = re.compile(r"^\s*<\?xml\b[^>]*\?>\s*", re.IGNORECASE)
+_MSG_WRAPPER_OPEN_RE = re.compile(r"^\s*<msg(?:\s[^>]*)?>\s*", re.IGNORECASE)
 
 
 def is_wechat_xml_payload(value: str | None) -> bool:
@@ -94,27 +96,44 @@ def parse_wechat_xml_message(
     if not s or not is_wechat_xml_payload(s):
         return fk, s, "", None
 
+    # Strip optional group sender prefix (`wxid_xxx:\n`) and XML declaration (`<?xml version="1.0"?>`)
     stripped = re.sub(r"^\s*[\w@.\-]+:\s*(?=<)", "", s, count=1)
+    stripped = _XML_PROLOG_RE.sub("", stripped)
 
-    if re.match(r"^\s*<img\b", stripped, re.IGNORECASE):
-        return "image", "[图片]", "", None
-    if re.match(r"^\s*<voicemsg\b", stripped, re.IGNORECASE):
-        return "voice", "[语音]", "", None
-    if re.match(r"^\s*<videomsg\b", stripped, re.IGNORECASE):
-        return "video", "[视频]", "", None
-    if re.match(r"^\s*<emoji\b", stripped, re.IGNORECASE):
-        return "emoji", "[表情]", "", None
-    if re.match(r"^\s*<location\b", stripped, re.IGNORECASE):
-        loc_m = _ATTR_LABEL_RE.search(stripped)
-        loc_label = html.unescape(loc_m.group(1)).strip() if loc_m else ""
-        if loc_label and not is_wechat_xml_payload(loc_label):
-            return "text", f"[位置: {loc_label}]", "", None
-        return "text", "[位置]", "", None
+    # Revoke / system XML (`<sysmsg type="revokemsg">...` or rows already typed `revoke` / `system`)
+    if fk == "revoke" or re.search(r'<revokemsg\b|type\s*=\s*["\']revokemsg["\']', stripped, re.IGNORECASE):
+        rep = _extract_xml_tag_text(stripped, "replacemsg")
+        if rep and not is_wechat_xml_payload(rep) and "<" not in rep:
+            return "revoke", rep, "", None
+        return "revoke", "[撤回消息]", "", None
+
     if re.match(r"^\s*<sysmsg\b", stripped, re.IGNORECASE):
-        plain = _extract_xml_tag_text(stripped, "plain") or _extract_xml_tag_text(stripped, "content")
-        if plain and not is_wechat_xml_payload(plain) and "<" not in plain:
+        plain = (
+            _extract_xml_tag_text(stripped, "replacemsg")
+            or _extract_xml_tag_text(stripped, "plain")
+            or _extract_xml_tag_text(stripped, "content")
+        )
+        if plain and not is_wechat_xml_payload(plain) and "<" not in plain and "$" not in plain:
             return "system", plain, "", None
         return "system", "[系统通知]", "", None
+
+    # Unwrap optional outer `<msg ...>` tag to detect `<img .../>`, `<emoji .../>`, `<voicemsg .../>`, etc.
+    inner_root = _MSG_WRAPPER_OPEN_RE.sub("", stripped, count=1)
+
+    if re.match(r"^\s*<img\b", inner_root, re.IGNORECASE):
+        return ("system" if fk == "system" else "image"), "[图片]", "", None
+    if re.match(r"^\s*<voicemsg\b", inner_root, re.IGNORECASE):
+        return ("system" if fk == "system" else "voice"), "[语音]", "", None
+    if re.match(r"^\s*<videomsg\b", inner_root, re.IGNORECASE):
+        return ("system" if fk == "system" else "video"), "[视频]", "", None
+    if re.match(r"^\s*<emoji\b", inner_root, re.IGNORECASE):
+        return ("system" if fk == "system" else "emoji"), "[表情]", "", None
+    if re.match(r"^\s*<location\b", inner_root, re.IGNORECASE):
+        loc_m = _ATTR_LABEL_RE.search(inner_root)
+        loc_label = html.unescape(loc_m.group(1)).strip() if loc_m else ""
+        if loc_label and not is_wechat_xml_payload(loc_label):
+            return ("system" if fk == "system" else "text"), f"[位置: {loc_label}]", "", None
+        return ("system" if fk == "system" else "text"), "[位置]", "", None
 
     # Partition BEFORE `<refermsg` so `<refermsg><type>1</type>` never shadows `<appmsg><type>57</type>`!
     refer_idx = stripped.lower().find("<refermsg")
@@ -140,6 +159,9 @@ def parse_wechat_xml_message(
     title = _extract_xml_tag_text(outer_xml, "title")
     if is_wechat_xml_payload(title):
         title = ""
+
+    if fk == "system":
+        return "system", (title or "[系统通知]"), "", None
 
     # 1) Quote-reply (`<type>57</type>` or presence of `<refermsg>`)
     if app_type == 57 or fk == "quote" or bool(refer_xml):

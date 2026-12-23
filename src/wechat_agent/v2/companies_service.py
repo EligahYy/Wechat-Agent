@@ -4619,7 +4619,7 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
 
         if "companies" in existing_tables:
             co_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
-            sug_col = "suggested_company_name" if "suggested_company_name" in co_cols else ("suggested_name" if "suggested_name" in co_cols else "")
+            sug_col = next((c for c in ("ai_suggested_name", "suggested_company_name", "suggested_name") if c in co_cols), "")
             sug_expr = f"COALESCE({sug_col}, '')" if sug_col else "''"
             for r in conn.execute(
                 f"""
@@ -4662,7 +4662,7 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
         if "messages" in existing_tables:
             for r in conn.execute(
                 """
-                SELECT account_id, message_id, kind, body, reply_to
+                SELECT account_id, message_id, sender_id, kind, body, reply_to
                 FROM messages
                 WHERE (
                     body LIKE '%<msg%'
@@ -4682,15 +4682,25 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
                 b_val = str(r["body"] or "")
                 if not is_wechat_xml_payload(b_val):
                     continue
-                new_kind, new_body, _, svrid = parse_wechat_xml_message(b_val, fallback_kind=str(r["kind"] or "text"))
+                orig_kind = str(r["kind"] or "text").strip() or "text"
+                new_kind, new_body, _, svrid = parse_wechat_xml_message(b_val, fallback_kind=orig_kind)
+                if not new_kind.strip():
+                    new_kind = orig_kind
+                sid_val = str(r["sender_id"] or "").strip()
+                # Preserve SQLite CHECK((sender_id IS NOT NULL AND length(trim(sender_id))>0) OR (sender_id IS NULL AND kind IN ('system', 'revoke')))
+                if not sid_val and new_kind not in ("system", "revoke"):
+                    new_kind = orig_kind if orig_kind in ("system", "revoke") else "system"
                 new_reply_to = r["reply_to"]
                 mid_str = str(r["message_id"] or "")
                 if not new_reply_to and svrid and mid_str.startswith("wx-cli:") and ":" in mid_str[7:]:
                     prefix = mid_str.rpartition(":")[0]
                     new_reply_to = f"{prefix}:{svrid}"
+                final_body = new_body or ""
+                if new_kind == orig_kind and final_body == b_val and new_reply_to == r["reply_to"]:
+                    continue
                 conn.execute(
                     "UPDATE messages SET kind = ?, body = ?, reply_to = ? WHERE account_id = ? AND message_id = ?",
-                    (new_kind, new_body, new_reply_to, r["account_id"], mid_str),
+                    (new_kind, final_body, new_reply_to, r["account_id"], mid_str),
                 )
                 messages_cleaned += 1
 
