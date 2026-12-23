@@ -714,7 +714,7 @@ def sync_threads_to_unlimited_ai_todos(
     honoring per-slot `operator_gate` anti-resurrection and `due_snoozed_by_user` locks.
     Returns count of open AI todos after reconciliation.
     """
-    from .effective_comm import is_buyer_merchandising_todo
+    from .effective_comm import is_buyer_merchandising_todo, is_provider_dunning_or_inverted_todo
 
     now = _utc_now()
     today_iso = beijing_today().isoformat()
@@ -769,15 +769,34 @@ def sync_threads_to_unlimited_ai_todos(
 
         ev_mid = th.todo.evidence_msg_id if (th.todo.evidence_msg_id and th.todo.evidence_msg_id in seen_msg_ids) else None
         ev_body = ""
+        ev_sender_role = ""
         if ev_mid:
             er = conn.execute(
-                "SELECT body FROM messages WHERE account_id = ? AND message_id = ?",
+                """
+                SELECT m.body, COALESCE(c.role, 'unknown') AS sender_role
+                FROM messages m
+                LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                WHERE m.account_id = ? AND m.message_id = ?
+                """,
                 (account_id, ev_mid),
             ).fetchone()
             if er is not None:
                 ev_body = str(er["body"] or "")
-        if is_buyer_merchandising_todo(th.todo.title, th.todo.reason, ev_body):
+                ev_sender_role = str(er["sender_role"] or "")
+        if is_buyer_merchandising_todo(th.todo.title, th.todo.reason, ev_body) or is_provider_dunning_or_inverted_todo(
+            th.todo.title,
+            th.todo.reason,
+            kind=th.todo.kind,
+            evidence_body=ev_body,
+            evidence_sender_role=ev_sender_role,
+        ):
             th.todo.needed = False
+            prev_exempt = existing_by_id.get(th.todo.todo_id or "") or existing_open_ai.get(tk)
+            if prev_exempt is not None:
+                conn.execute(
+                    "UPDATE company_todos SET status = 'dismissed', updated_at = ? WHERE todo_id = ?",
+                    (now, prev_exempt["todo_id"]),
+                )
             continue
 
         # Per-slot operator_gate anti-resurrection check!

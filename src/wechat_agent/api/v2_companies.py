@@ -182,7 +182,7 @@ class BatchDeleteCompaniesBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
     company_ids: list[str] = Field(min_length=1, max_length=200)
-    mark_contacts_role: Literal["provider", "platform", "unknown"] | None = "unknown"
+    mark_contacts_role: Literal["provider", "platform", "unknown", "keep"] | None = "unknown"
     exclude_groups: bool = True
 
 
@@ -555,7 +555,7 @@ def delete_single_company(
     account_id: str = Query(min_length=1, max_length=512),
     mark_contacts_role: str = Query(default="unknown", max_length=32),
 ):
-    role_opt = mark_contacts_role if mark_contacts_role in ("provider", "platform", "unknown") else None
+    role_opt = mark_contacts_role if mark_contacts_role in ("provider", "platform", "unknown", "keep") else "unknown"
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         _authorize_company_access(conn, request, account_id, company_id)
         return delete_companies(conn, account_id, [company_id], mark_contacts_role=role_opt, exclude_groups=True)
@@ -579,7 +579,12 @@ def _notify_agent_if_active(request: Request, account_id: str) -> None:
         return
     coord = getattr(request.app.state, "auto_pipeline", None)
     if coord is not None and hasattr(coord, "notify_pending_agent"):
-        coord.notify_pending_agent(account_id)
+        try:
+            from anyio import from_thread
+
+            from_thread.run_sync(coord.notify_pending_agent, account_id)
+        except Exception:
+            coord.notify_pending_agent(account_id)
 
 
 @router.post("/companies/{company_id}/refresh")

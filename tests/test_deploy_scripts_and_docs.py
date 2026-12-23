@@ -121,11 +121,17 @@ def test_shell_scripts_syntax_and_documentation_completeness():
         REPO_ROOT / "docs/README.md",
         REPO_ROOT / "docs/FEATURES.md",
         REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/CLOUD_SETUP.md",
         REPO_ROOT / "docs/MAC_SETUP.md",
+    ]
+    for removed_doc in (
+        REPO_ROOT / "docs/superpowers",
+        REPO_ROOT / "docs/DEVELOPMENT_WORKFLOW.md",
         REPO_ROOT / "docs/PRODUCT_DESIGN.md",
         REPO_ROOT / "docs/INTERACTION_DESIGN.md",
         REPO_ROOT / "docs/STATUS.md",
-    ]
+    ):
+        assert not removed_doc.exists(), f"Obsolete doc should be deleted: {removed_doc}" 
     for doc in required_docs:
         assert doc.is_file(), f"Expected documentation missing: {doc}"
         text = doc.read_text(encoding="utf-8")
@@ -163,10 +169,8 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
         REPO_ROOT / "docs/README.md",
         REPO_ROOT / "docs/FEATURES.md",
         REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/CLOUD_SETUP.md",
         REPO_ROOT / "docs/MAC_SETUP.md",
-        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
-        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
-        REPO_ROOT / "docs/STATUS.md",
     ]
     deprecated_stage_aliases = ("聊需求", "已报价", "待下单")
     for doc in schema_docs:
@@ -183,7 +187,6 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
         REPO_ROOT / "README.md",
         REPO_ROOT / "docs/FEATURES.md",
         REPO_ROOT / "docs/MAC_SETUP.md",
-        REPO_ROOT / "docs/STATUS.md",
     ]:
         assert f"Schema {SCHEMA_VERSION}" in must_mention_38.read_text(encoding="utf-8")
 
@@ -207,9 +210,6 @@ def test_v1_release_versions_and_schema38_docs_alignment(tmp_path):
         REPO_ROOT / "docs/FEATURES.md",
         REPO_ROOT / "docs/USER_GUIDE.md",
         REPO_ROOT / "docs/MAC_SETUP.md",
-        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
-        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
-        REPO_ROOT / "docs/STATUS.md",
     ]:
         dtext = v101_doc.read_text(encoding="utf-8")
         assert "v1.0.1" in dtext, f"Missing v1.0.1 in {v101_doc}"
@@ -443,14 +443,13 @@ def test_schema42_and_company_centric_docs_strict_alignment():
         REPO_ROOT / "docs/README.md",
         REPO_ROOT / "docs/FEATURES.md",
         REPO_ROOT / "docs/USER_GUIDE.md",
+        REPO_ROOT / "docs/CLOUD_SETUP.md",
         REPO_ROOT / "docs/MAC_SETUP.md",
-        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
-        REPO_ROOT / "docs/INTERACTION_DESIGN.md",
-        REPO_ROOT / "docs/STATUS.md",
     ]
     retired_phrases = (
         '"schema_version": 40',
         '"schema_version":40',
+        '"schema_version":43',
         "基于 Schema 41",
         "（Schema 41）",
         "五组可折叠跟进日程",
@@ -458,6 +457,8 @@ def test_schema42_and_company_centric_docs_strict_alignment():
         "待回复 / 紧急",
         "报价与核单",
         "弹出独立居中模态日历弹窗",
+        "最多保留 1 条未完成 AI 待办",
+        "单一精准 AI 待办",
     )
     for doc in active_docs:
         text = doc.read_text(encoding="utf-8")
@@ -470,8 +471,6 @@ def test_schema42_and_company_centric_docs_strict_alignment():
         REPO_ROOT / "docs/README.md",
         REPO_ROOT / "docs/FEATURES.md",
         REPO_ROOT / "docs/MAC_SETUP.md",
-        REPO_ROOT / "docs/PRODUCT_DESIGN.md",
-        REPO_ROOT / "docs/STATUS.md",
     ):
         assert f"Schema {SCHEMA_VERSION}" in must_have_schema42.read_text(encoding="utf-8"), (
             f"Missing Schema {SCHEMA_VERSION} in {must_have_schema42}"
@@ -479,5 +478,5 @@ def test_schema42_and_company_centric_docs_strict_alignment():
 
     for todo_tab in ("待响应", "破冰与触达", "报价攻坚", "核单与老客", "全部"):
         assert todo_tab in (REPO_ROOT / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
-        assert todo_tab in (REPO_ROOT / "docs/INTERACTION_DESIGN.md").read_text(encoding="utf-8")
+        assert todo_tab in (REPO_ROOT / "docs/FEATURES.md").read_text(encoding="utf-8")
         assert todo_tab in (REPO_ROOT / "README.md").read_text(encoding="utf-8")

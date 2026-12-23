@@ -32,6 +32,7 @@ from datetime import timedelta
 from ..cloud.regions import (
     CLOUD_SHARED_ACCOUNT_ID,
     detect_cross_region_signals,
+    strip_quoted_context_for_region_detect,
     extract_regional_orders,
     normalize_region,
     normalize_regional_channel,
@@ -801,12 +802,22 @@ async def scan_incremental_conversations(
         if not has_cc_region or not (account_id == CLOUD_SHARED_ACCOUNT_ID or operator_map):
             return False, 0
         other_reg = "us" if conv_region == "eu" else "eu"
+        try:
+            suppressed = conn.execute(
+                "SELECT 1 FROM cloud_meta WHERE meta_key = ? LIMIT 1",
+                (f"suppress_cross_region:{other_reg}:{sid}",),
+            ).fetchone()
+            if suppressed is not None:
+                return False, 0
+        except sqlite3.OperationalError:
+            pass
+
         combined_signals: set[str] = set()
         has_sub = False
         for m_item in msgs_for_sid:
-            b_txt = str(m_item["body"] or "")
+            b_txt = strip_quoted_context_for_region_detect(str(m_item["body"] or ""))
             m_k = str(m_item["kind"] or "text")
-            if is_trivial_noise_message(b_txt, m_k) or is_buyer_merchandising_only_message(b_txt):
+            if not b_txt or is_trivial_noise_message(b_txt, m_k) or is_buyer_merchandising_only_message(b_txt):
                 continue
             has_sub = True
             combined_signals.update(detect_cross_region_signals(b_txt))

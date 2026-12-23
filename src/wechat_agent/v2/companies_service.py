@@ -583,7 +583,7 @@ def ensure_seed_company_for_contact(
         return None
 
     now = _utc_now()
-    name_confirmed = bool(str(c_row["custom_remark"] or "").strip())
+    name_confirmed = bool(str(c_row["custom_remark"] or "").strip()) and lead_source != "cross_region"
     with atomic_transaction(conn):
         # Promote unlocked unknown contact to merchant when seeded
         if c_row["role"] != "merchant":
@@ -2294,25 +2294,34 @@ def delete_companies(
     now = _utc_now()
 
     with atomic_transaction(conn):
+        co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+        has_reg_meta = "region" in co_cols and "lead_source" in co_cols
+        has_cloud_meta = (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloud_meta'").fetchone()
+            is not None
+        )
         ph = ",".join("?" for _ in target_ids)
-        existing_ids = [
-            str(r["company_id"])
-            for r in conn.execute(
-                f"SELECT company_id FROM companies WHERE account_id = ? AND company_id IN ({ph})",
+        if has_reg_meta:
+            co_rows = conn.execute(
+                f"SELECT company_id, COALESCE(region, 'eu') AS region, COALESCE(lead_source, 'native') AS lead_source FROM companies WHERE account_id = ? AND company_id IN ({ph})",
                 [account_id, *target_ids],
             ).fetchall()
-        ]
+        else:
+            co_rows = conn.execute(
+                f"SELECT company_id, 'eu' AS region, 'native' AS lead_source FROM companies WHERE account_id = ? AND company_id IN ({ph})",
+                [account_id, *target_ids],
+            ).fetchall()
+        existing_ids = [str(r["company_id"]) for r in co_rows]
         if not existing_ids:
             return {"deleted_count": 0, "deleted_company_ids": []}
+        co_meta_by_id = {str(r["company_id"]): (str(r["region"] or "eu"), str(r["lead_source"] or "native")) for r in co_rows}
 
         eph = ",".join("?" for _ in existing_ids)
-        affected_cids = [
-            str(r["contact_id"])
-            for r in conn.execute(
-                f"SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id IN ({eph})",
-                [account_id, *existing_ids],
-            ).fetchall()
-        ]
+        cc_rows = conn.execute(
+            f"SELECT company_id, contact_id FROM company_contacts WHERE account_id = ? AND company_id IN ({eph})",
+            [account_id, *existing_ids],
+        ).fetchall()
+        affected_cids = list(dict.fromkeys(str(r["contact_id"]) for r in cc_rows if r["contact_id"]))
 
         # Delete companies (cascades company_contacts, shops, shipments, todos, logs, merge_suggestions)
         conn.execute(
@@ -2320,16 +2329,44 @@ def delete_companies(
             [account_id, *existing_ids],
         )
 
-        # Lock affected contacts so L1 incremental scan never re-seeds them
-        if valid_role and affected_cids:
-            cph = ",".join("?" for _ in affected_cids)
+        # Contacts still bound to another active company (e.g. EU archive when deleting a US cross-region duplicate)
+        # MUST preserve their `merchant` role and record a per-region cross-region suppression tombstone instead!
+        still_bound_cids: set[str] = set()
+        if affected_cids:
+            cph_all = ",".join("?" for _ in affected_cids)
+            still_bound_cids = {
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT DISTINCT contact_id FROM company_contacts WHERE account_id = ? AND contact_id IN ({cph_all})",
+                    [account_id, *affected_cids],
+                ).fetchall()
+                if r[0]
+            }
+
+        if has_cloud_meta:
+            for r in cc_rows:
+                cid = str(r["contact_id"] or "")
+                coid = str(r["company_id"] or "")
+                if not cid or coid not in co_meta_by_id:
+                    continue
+                co_reg, co_src = co_meta_by_id[coid]
+                if co_src == "cross_region" or cid in still_bound_cids or mark_contacts_role == "keep":
+                    conn.execute(
+                        "INSERT OR REPLACE INTO cloud_meta (meta_key, int_value, text_value) VALUES (?, 1, ?)",
+                        (f"suppress_cross_region:{co_reg}:{cid}", now),
+                    )
+
+        orphan_cids = [cid for cid in affected_cids if cid not in still_bound_cids]
+        # Lock demoted contacts ONLY when they have zero remaining active companies in any region
+        if valid_role and orphan_cids:
+            cph = ",".join("?" for _ in orphan_cids)
             conn.execute(
                 f"""
                 UPDATE contacts
                 SET role = ?, role_locked = 1, role_source = 'manual', role_version = role_version + 1
                 WHERE account_id = ? AND contact_id IN ({cph}) AND is_self = 0
                 """,
-                [valid_role, account_id, *affected_cids],
+                [valid_role, account_id, *orphan_cids],
             )
 
         # Exclude any group where deleted contacts were members and 0 remaining active company contacts exist
@@ -4338,6 +4375,45 @@ def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> d
     return {"companies_repaired": companies_repaired, "shipments_deleted": shipments_deleted}
 
 
+def repair_inverted_provider_ai_todos(conn: sqlite3.Connection) -> int:
+    """Idempotent startup cleanup dismissing open `source='ai'` todos that were erroneously generated from
+    confirmed `provider` payment-dunning / `@merchant` reminder messages (e.g. `孙玉慧: @陈小姐CICI ... 麻烦看下`).
+    """
+    from .effective_comm import is_provider_dunning_or_inverted_todo
+
+    existing_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if not {"company_todos", "messages", "contacts"} <= existing_tables:
+        return 0
+    now = _utc_now()
+    rows = conn.execute(
+        """
+        SELECT td.todo_id, td.kind, td.title, td.reason,
+               COALESCE(m.body, '') AS ev_body,
+               COALESCE(c.role, 'unknown') AS ev_role
+        FROM company_todos td
+        LEFT JOIN messages m ON m.account_id = td.account_id AND m.message_id = td.evidence_msg_id
+        LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+        WHERE td.source = 'ai' AND td.status = 'open'
+        """
+    ).fetchall()
+    dismissed = 0
+    with atomic_transaction(conn):
+        for r in rows:
+            if is_provider_dunning_or_inverted_todo(
+                r["title"],
+                r["reason"],
+                kind=r["kind"],
+                evidence_body=r["ev_body"],
+                evidence_sender_role=r["ev_role"],
+            ):
+                conn.execute(
+                    "UPDATE company_todos SET status = 'dismissed', completion_note = '系统自动清理服务商催商家/账务结算误建待办', updated_at = ? WHERE todo_id = ?",
+                    (now, r["todo_id"]),
+                )
+                dismissed += 1
+    return dismissed
+
+
 def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> dict[str, int]:
     r"""Idempotent startup cleanup for false-positive `lead_source='cross_region'` companies:
     - Previously, generic freight words (`海卡`, `快船`, `正班船`, `以星`), case-insensitive `ORD\d+` matches,
@@ -4348,7 +4424,11 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
       * If the contact has no company in the opposite region AND opposite-region signals exist, migrate it back to `native` in the opposite region.
       * Remove only empty duplicates with all contacts represented by one native company.
     """
-    from ..cloud.regions import detect_cross_region_signals, normalize_region
+    from ..cloud.regions import (
+        detect_cross_region_signals,
+        normalize_region,
+        strip_quoted_context_for_region_detect,
+    )
 
     existing_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     if "companies" not in existing_tables:
@@ -4376,17 +4456,38 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
             reg = normalize_region(str(co["region"] or "eu"))
             opp_reg = "eu" if reg == "us" else "us"
 
-            is_protected = _has_operator_edits(co) or co["name_evidence_msg_id"] or any(
-                conn.execute(
-                    f"SELECT 1 FROM {table} WHERE account_id=? AND company_id=? LIMIT 1",
+            has_manual_shop = (
+                "company_shops" in existing_tables
+                and conn.execute(
+                    "SELECT 1 FROM company_shops WHERE account_id=? AND company_id=? LIMIT 1",
                     (acc_id, co_id),
                 ).fetchone()
-                for table in ("company_shops", "company_shipments", "company_todos", "company_logs",
-                              "company_merge_suggestions") if table in existing_tables
+                is not None
             )
-            if is_protected:
-                continue
-
+            has_manual_log = (
+                "company_logs" in existing_tables
+                and conn.execute(
+                    "SELECT 1 FROM company_logs WHERE account_id=? AND company_id=? LIMIT 1",
+                    (acc_id, co_id),
+                ).fetchone()
+                is not None
+            )
+            has_manual_shipment = (
+                "company_shipments" in existing_tables
+                and conn.execute(
+                    "SELECT 1 FROM company_shipments WHERE account_id=? AND company_id=? AND (COALESCE(source, 'ai') = 'manual' OR COALESCE(field_locks_json, '{}') != '{}') LIMIT 1",
+                    (acc_id, co_id),
+                ).fetchone()
+                is not None
+            )
+            has_manual_todo = (
+                "company_todos" in existing_tables
+                and conn.execute(
+                    "SELECT 1 FROM company_todos WHERE account_id=? AND company_id=? AND (COALESCE(source, 'ai') = 'manual' OR status = 'done' OR COALESCE(due_snoozed_by_user, 0) = 1) LIMIT 1",
+                    (acc_id, co_id),
+                ).fetchone()
+                is not None
+            )
             cids = [
                 str(r["contact_id"])
                 for r in conn.execute(
@@ -4399,24 +4500,71 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
             if prim_cid and prim_cid not in cids:
                 cids.append(prim_cid)
 
-            if len(cids) != 1:
+            # Note: `ensure_seed_company_for_contact` historically set `name_confirmed = 1` whenever the contact
+            # already had `custom_remark` from EU! Only treat `name_confirmed` as an operator edit on a `cross_region`
+            # shadow row if `company_name` was manually changed away from the bound contact's own names.
+            contact_known_names: set[str] = set()
+            if cids:
+                cph_nm = ",".join("?" for _ in cids)
+                for cr in conn.execute(
+                    f"SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id IN ({cph_nm})",
+                    [acc_id, *cids],
+                ).fetchall():
+                    for k in ("custom_remark", "remark", "nickname"):
+                        v = str(cr[k] or "").strip()
+                        if v:
+                            contact_known_names.add(v)
+                for ocr in conn.execute(
+                    f"SELECT c.company_name FROM company_contacts cc JOIN companies c USING(account_id, company_id) WHERE cc.account_id = ? AND cc.region = ? AND cc.contact_id IN ({cph_nm})",
+                    [acc_id, opp_reg, *cids],
+                ).fetchall():
+                    ov = str(ocr[0] or "").strip()
+                    if ov:
+                        contact_known_names.add(ov)
+            co_vals = dict(co)
+            manually_renamed_on_this_row = bool(co_vals.get("name_confirmed")) and (
+                str(co_vals.get("company_name") or "").strip() not in contact_known_names
+            )
+            has_direct_operator_edits = bool(
+                manually_renamed_on_this_row
+                or co_vals.get("stage_locked")
+                or str(co_vals.get("manual_note") or "").strip()
+                or co_vals.get("last_operator_event_at")
+                or co_vals.get("lead_source") == "manual"
+                or str(co_vals.get("cargo_locks_json") or "{}") != "{}"
+            )
+
+            is_protected = (
+                has_direct_operator_edits
+                or has_manual_shop
+                or has_manual_log
+                or has_manual_shipment
+                or has_manual_todo
+            )
+            if is_protected:
                 continue
 
-            detected: set[str] = set()
-            for field_name in ("target_markets", "rolling_memory", "latest_quote_summary", "blocker_note"):
-                if field_name in co_cols:
-                    val = str(co[field_name] or "").strip()
-                    if val:
-                        detected.update(detect_cross_region_signals(val))
+            if not cids:
+                continue
 
-            if cids and "messages" in existing_tables:
+            # IMPORTANT: Do NOT inspect AI's `rolling_memory` / `blocker_note` / `latest_quote_summary` here,
+            # because the US-region AI prompt echoes "暂未提及美区/美国" when summarizing a pure EU chat!
+            detected: set[str] = set()
+            if "target_markets" in co_cols:
+                tm_val = str(co["target_markets"] or "").strip()
+                if tm_val:
+                    detected.update(detect_cross_region_signals(tm_val))
+
+            if "messages" in existing_tables:
                 cph = ",".join("?" for _ in cids)
                 for mr in conn.execute(
                     f"SELECT body FROM messages WHERE account_id = ? AND sender_id IN ({cph}) AND kind NOT IN ('system', 'revoke')",
                     [acc_id, *cids],
                 ).fetchall():
                     if mr["body"]:
-                        detected.update(detect_cross_region_signals(str(mr["body"])))
+                        clean_body = strip_quoted_context_for_region_detect(str(mr["body"]))
+                        if clean_body:
+                            detected.update(detect_cross_region_signals(clean_body))
                 if has_conv_peer:
                     for pmr in conn.execute(
                         f"""
@@ -4430,18 +4578,19 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
                         [acc_id, *cids, *cids],
                     ).fetchall():
                         if pmr["body"]:
-                            detected.update(detect_cross_region_signals(str(pmr["body"])))
+                            clean_pbody = strip_quoted_context_for_region_detect(str(pmr["body"]))
+                            if clean_pbody:
+                                detected.update(detect_cross_region_signals(clean_pbody))
 
             if reg in detected:
                 continue
 
             # False-positive cross-region row confirmed (`reg` never mentioned).
             can_migrate_to_opp = False
-            if cids and opp_reg in detected:
-                cph = ",".join("?" for _ in cids)
+            if len(cids) == 1 and opp_reg in detected:
                 conflict = conn.execute(
-                    f"SELECT 1 FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id IN ({cph}) LIMIT 1",
-                    [acc_id, opp_reg, *cids],
+                    "SELECT 1 FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id = ? LIMIT 1",
+                    (acc_id, opp_reg, cids[0]),
                 ).fetchone()
                 if conflict is None:
                     can_migrate_to_opp = True
@@ -4457,12 +4606,18 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
                 )
                 migrated += 1
             else:
-                # Missing regional signals alone cannot establish that a row is disposable.
-                if not conn.execute(
-                    """SELECT 1 FROM company_contacts cc JOIN companies c USING(account_id, company_id)
-                       WHERE cc.account_id=? AND cc.region=? AND cc.contact_id=?
-                         AND c.lead_source != 'cross_region'""", (acc_id, opp_reg, cids[0])
-                ).fetchone():
+                # Every contact on this false-positive cross-region company must already have a native/manual archive in `opp_reg`.
+                all_represented_in_opp = all(
+                    conn.execute(
+                        """SELECT 1 FROM company_contacts cc JOIN companies c USING(account_id, company_id)
+                           WHERE cc.account_id=? AND cc.region=? AND cc.contact_id=?
+                             AND c.lead_source != 'cross_region' LIMIT 1""",
+                        (acc_id, opp_reg, cid_item),
+                    ).fetchone()
+                    is not None
+                    for cid_item in cids
+                )
+                if not all_represented_in_opp:
                     continue
                 conn.execute(
                     "DELETE FROM companies WHERE account_id = ? AND company_id = ?",

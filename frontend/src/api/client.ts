@@ -18,6 +18,7 @@ export async function request<T>(
     ...init,
     credentials: "same-origin",
     headers: {
+      "X-Requested-With": "XMLHttpRequest",
       ...(init.body ? { "Content-Type": "application/json" } : {}),
       ...init.headers,
     },
@@ -151,6 +152,9 @@ export const messageFor = (error: unknown) => {
     ? {
         auth_required: "请先登录云端工作台",
         invalid_credentials: "账号或密码错误",
+        login_rate_limited: "登录尝试过于频繁，请 1 分钟后再试",
+        csrf_origin_mismatch: "跨站请求校验未通过，请刷新页面后重试",
+        cloud_mode_forbidden: "云端共用版已禁用单机操作，请通过工作微信采集器同步",
         invalid_old_password: "原密码不正确",
         admin_required: "仅管理员可执行此操作",
         forbidden_admin_only: "仅管理员可执行此操作",

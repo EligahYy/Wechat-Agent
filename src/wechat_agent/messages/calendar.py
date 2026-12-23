@@ -15,7 +15,7 @@ def day_bounds(value):
         raise OperationError('message_day_invalid', 422) from None
 
 
-def read_calendar(conn, account, contact, month, conversation_id=None):
+def read_calendar(conn, account, contact, month, conversation_id=None, *, allowed_collector_wxids=None):
     is_company, cids = resolve_scope_contacts(conn, account, contact)
     try:
         first = date.fromisoformat(month + '-01')
@@ -40,7 +40,7 @@ def read_calendar(conn, account, contact, month, conversation_id=None):
             'timezone': 'Asia/Shanghai',
         }
 
-    sources = timeline_sources(conn, account, contact, conversation_id)
+    sources = timeline_sources(conn, account, contact, conversation_id, allowed_collector_wxids=allowed_collector_wxids)
     cph = ','.join('?' for _ in cids)
     where = f"account_id=? AND sender_id IN ({cph}) AND kind NOT IN ('system','revoke') AND julianday(sent_at) IS NOT NULL"
     params = [account, *cids]

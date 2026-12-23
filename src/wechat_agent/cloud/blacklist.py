@@ -300,8 +300,24 @@ def remove_from_cloud_blacklist(
                     str(r["collector_wxid"])
                     for r in conn.execute("SELECT collector_wxid FROM collector_accounts WHERE enabled = 1").fetchall()
                 ]
+            elif scope.startswith("user:"):
+                uid_part = scope[len("user:") :].strip()
+                col_wxids = [
+                    cwx
+                    for cwx in _user_owned_collector_wxids(conn, uid_part)
+                    if conn.execute(
+                        "SELECT 1 FROM collector_accounts WHERE collector_wxid = ? AND enabled = 1",
+                        (cwx,),
+                    ).fetchone()
+                ]
             else:
-                col_wxids = [scope]
+                col_wxids = [
+                    str(r["collector_wxid"])
+                    for r in conn.execute(
+                        "SELECT collector_wxid FROM collector_accounts WHERE collector_wxid = ? AND enabled = 1",
+                        (scope,),
+                    ).fetchall()
+                ]
             for cwx in col_wxids:
                 dup = conn.execute(
                     """
@@ -359,6 +375,7 @@ def list_cloud_blacklist(conn: sqlite3.Connection) -> dict[str, Any]:
                    WHERE r.target_id = b.target_id AND b.target_id != '' AND r.status = 'pending'
                ) AS pending_resync_count
         FROM sync_blacklist b
+        WHERE b.scope_collector_wxid NOT LIKE 'user:%'
         ORDER BY b.active DESC, b.updated_at DESC
         """
     ).fetchall()

@@ -144,16 +144,50 @@ def _promote(conn: sqlite3.Connection, account: str, owner: str | None,
     for tid, kind, title in conn.execute("SELECT todo_id,kind,title FROM company_todos WHERE topic_key=''"):
         conn.execute("UPDATE company_todos SET topic_key=? WHERE todo_id=?",
                      (normalize_topic_key("", fallback_kind=kind, fallback_title=title), tid))
+    from ..v2.companies_service import repair_inverted_provider_ai_todos, repair_xml_polluted_contacts_and_messages
+
+    repair_xml_polluted_contacts_and_messages(conn)
+    repair_inverted_provider_ai_todos(conn)
+    max_ing_seq = int(
+        conn.execute(
+            "SELECT COALESCE(MAX(ingest_seq), 0) FROM messages WHERE account_id=?",
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        ).fetchone()[0]
+    )
+    if max_ing_seq > 0:
+        conn.execute(
+            "UPDATE companies SET last_analyzed_ingest_seq=? WHERE account_id=? AND last_analyzed_at IS NOT NULL",
+            (max_ing_seq, CLOUD_SHARED_ACCOUNT_ID),
+        )
+        conn.execute(
+            """
+            UPDATE conversation_watermarks
+            SET last_scanned_ingest_seq = COALESCE(
+                (
+                    SELECT m.ingest_seq FROM messages m
+                    WHERE m.account_id = conversation_watermarks.account_id
+                      AND m.message_id = conversation_watermarks.last_scanned_msg_id
+                ),
+                0
+            )
+            WHERE account_id = ? AND last_scanned_msg_id IS NOT NULL
+            """,
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        )
     for coid, in conn.execute("SELECT company_id FROM companies WHERE memory_doc_json='{}'"):
         bootstrap_company_memory_doc(conn, CLOUD_SHARED_ACCOUNT_ID, coid)
+    counts["message_revisions"] = conn.execute(
+        "SELECT count(*) FROM message_revisions WHERE account_id=?",
+        (CLOUD_SHARED_ACCOUNT_ID,),
+    ).fetchone()[0]
     for table, count in counts.items():
         if conn.execute(f"SELECT count(*) FROM {table} WHERE account_id=?", (CLOUD_SHARED_ACCOUNT_ID,)).fetchone()[0] != count:
             raise ValueError(f"base_count_mismatch:{table}")
     if conn.execute("PRAGMA foreign_key_check").fetchone():
         raise ValueError("base_foreign_key_check_failed")
-    # The curated baseline must never be subjected to historical heuristic repair jobs.
+    # XML sanitization already ran above; skip destructive cross-region heuristic repairs on curated baseline.
     conn.execute("""INSERT OR REPLACE INTO cloud_meta(meta_key,int_value)
-                    VALUES ('initial_local_seed_done',1),('startup_repairs_v214',1)""")
+                    VALUES ('initial_local_seed_done',1),('startup_repairs_v215',1)""")
     return {"source_account_id": wxid, "blacklist_imported": len(purged),
             **{f"{key}_imported": count for key, count in counts.items()}}
 

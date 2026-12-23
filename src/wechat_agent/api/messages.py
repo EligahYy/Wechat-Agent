@@ -96,7 +96,7 @@ def _cursor(value,scope,marker):
     return last
 
 
-def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_size=50,cursor=None,before_cursor=None,focus_id=None,focus_latest=False,day=None,date_latest=False):
+def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_size=50,cursor=None,before_cursor=None,focus_id=None,focus_latest=False,day=None,date_latest=False,allowed_collector_wxids=None):
     is_company,cids=resolve_scope_contacts(conn,account_id,contact_id)
     if sum(bool(value) for value in (cursor,before_cursor,focus_id,focus_latest,date_latest))>1:raise OperationError('message_navigation_invalid',422)
     if day:day_bounds(day)
@@ -105,7 +105,7 @@ def read_timeline(conn,account_id,contact_id,*,q='',conversation_id=None,page_si
         return {'items':[],'total':0,'sources':[],'next_cursor':None,'previous_cursor':None,'speech':{'total':0,'current_id':None,'index':0,'previous_id':None,'next_id':None,'positions':[]},'has_more':False,'timezone':'Asia/Shanghai'}
     cset=set(cids)
     cph=','.join('?' for _ in cids)
-    sources=timeline_sources(conn,account_id,contact_id,conversation_id)
+    sources=timeline_sources(conn,account_id,contact_id,conversation_id,allowed_collector_wxids=allowed_collector_wxids)
     preserve_rooms:set[str]=set()
     if day and focus_id and conversation_id is None:
         focus_row=conn.execute(
@@ -291,6 +291,24 @@ def _authorize_cloud_timeline_scope(conn, request: Request, account_id: str, con
         raise OperationError("forbidden_company_access", 403)
 
 
+def _resolve_allowed_collector_wxids_for_request(conn, request: Request) -> set[str] | None:
+    if not getattr(request.app.state.settings, "is_cloud_mode", False):
+        return None
+    user = require_cloud_user(request)
+    if user.role == "admin":
+        return None
+    regs = [r for r in user.allowed_regions if r in ("eu", "us")] or ["eu"]
+    rph = ",".join("?" for _ in regs)
+    return {
+        str(r[0])
+        for r in conn.execute(
+            f"SELECT collector_wxid FROM collector_accounts WHERE owner_user_id = ? OR default_region IN ({rph})",
+            [user.user_id, *regs],
+        ).fetchall()
+        if r[0]
+    }
+
+
 @router.get('/api/contacts/{contact_id}/messages')
 def messages(request:Request,contact_id:str,account_id:str=Query(min_length=1,max_length=512),q:str=Query(default='',max_length=256),
              conversation_id:str|None=Query(default=None,min_length=1,max_length=512),page_size:int=Query(default=50,ge=1,le=50),
@@ -299,7 +317,8 @@ def messages(request:Request,contact_id:str,account_id:str=Query(min_length=1,ma
     try:
         with closing(open_existing_db(request.app.state.database_path,readonly=True)) as conn,conn:
             conn.execute('BEGIN');authorize_archive(conn,request,account_id);_authorize_cloud_timeline_scope(conn,request,account_id,contact_id)
-            return read_timeline(conn,account_id,contact_id,q=q,conversation_id=conversation_id,page_size=page_size,cursor=cursor,before_cursor=before_cursor,focus_id=focus_id,focus_latest=focus_latest,day=day,date_latest=date_latest)
+            allowed_cols=_resolve_allowed_collector_wxids_for_request(conn,request)
+            return read_timeline(conn,account_id,contact_id,q=q,conversation_id=conversation_id,page_size=page_size,cursor=cursor,before_cursor=before_cursor,focus_id=focus_id,focus_latest=focus_latest,day=day,date_latest=date_latest,allowed_collector_wxids=allowed_cols)
     except sqlite3.Error:
         raise OperationError('database_unavailable',503) from None
 
@@ -308,5 +327,6 @@ def calendar(request:Request,contact_id:str,account_id:str=Query(min_length=1,ma
     try:
         with closing(open_existing_db(request.app.state.database_path,readonly=True)) as conn,conn:
             conn.execute('BEGIN');authorize_archive(conn,request,account_id);_authorize_cloud_timeline_scope(conn,request,account_id,contact_id)
-            return read_calendar(conn,account_id,contact_id,month,conversation_id=conversation_id)
+            allowed_cols=_resolve_allowed_collector_wxids_for_request(conn,request)
+            return read_calendar(conn,account_id,contact_id,month,conversation_id=conversation_id,allowed_collector_wxids=allowed_cols)
     except sqlite3.Error:raise OperationError('database_unavailable',503) from None

@@ -228,12 +228,52 @@ def collector_self_unbind_purge(request: Request):
         return purge_and_unbind_collector(conn, wxid)
 
 
-def _render_self_service_install_script(server_origin: str, bind_token: str, user_display_name: str) -> str:
+def load_collector_ca_pem(settings) -> str:
+    from pathlib import Path
+
+    candidates: list[Path] = []
+    data_dir = getattr(settings, "data_dir", None)
+    if isinstance(data_dir, Path):
+        candidates.extend(
+            [
+                data_dir / "collector-ca.crt",
+                data_dir.parent / "collector-ca.crt",
+                data_dir.parent / "caddy_data" / "caddy" / "pki" / "authorities" / "local" / "root.crt",
+            ]
+        )
+    candidates.append(Path("/caddy_data/caddy/pki/authorities/local/root.crt"))
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                pem = cand.read_text(encoding="utf-8", errors="ignore").strip()
+                if "-----BEGIN CERTIFICATE-----" in pem and "-----END CERTIFICATE-----" in pem:
+                    return pem + "\n"
+        except OSError:
+            continue
+    return ""
+
+
+def _render_self_service_install_script(
+    server_origin: str,
+    bind_token: str,
+    user_display_name: str,
+    ca_pem: str = "",
+) -> str:
+    import base64
     import shlex
 
     quoted_origin = shlex.quote(server_origin)
     quoted_token = shlex.quote(bind_token)
     quoted_name = shlex.quote(user_display_name)
+    ca_materialize_block = ""
+    if ca_pem.strip():
+        ca_b64 = shlex.quote(base64.b64encode(ca_pem.encode("utf-8")).decode("ascii"))
+        ca_materialize_block = f"""if [[ ! -s "${{CA_FILE}}" ]]; then
+  (printf '%s' {ca_b64} | base64 -d > "${{CA_FILE}}" 2>/dev/null || printf '%s' {ca_b64} | base64 -D > "${{CA_FILE}}")
+  chmod 600 "${{CA_FILE}}"
+fi
+"""
+
     return f"""#!/usr/bin/env bash
 # 半托头程CRM Mac 工作微信采集器一键自引导安装脚本（兼容 macOS Bash 3.2 · 终端直启继承 TCC 权限 · 自动容错回退）
 set -euo pipefail
@@ -284,7 +324,7 @@ fi
 
 echo "==> [1/4] 从云端工作台拉取轻量采集运行包..."
 CA_FILE="${{COLLECTOR_HOME}}/collector-ca.crt"
-FETCH=(curl -fsS)
+{ca_materialize_block}FETCH=(curl -fsS)
 if [[ -f "${{CA_FILE}}" ]]; then
   FETCH+=(--cacert "${{CA_FILE}}")
   set -- --ca-cert "${{CA_FILE}}" ${{1+"$@"}}
@@ -533,7 +573,7 @@ def collector_download_install_sh(request: Request, token: str):
 
     user_info = _require_valid_bind_token(request, token)
     origin = collector_origin(request)
-    script = _render_self_service_install_script(origin, token.strip(), str(user_info.get("display_name") or user_info["username"]))
+    script = _render_self_service_install_script(origin, token.strip(), str(user_info.get("display_name") or user_info["username"]), ca_pem=load_collector_ca_pem(request.app.state.settings))
     return PlainTextResponse(content=script, headers={"Cache-Control": "no-store"}, media_type="text/x-shellscript; charset=utf-8")
 
 
@@ -543,7 +583,7 @@ def collector_download_install_command(request: Request, token: str):
 
     user_info = _require_valid_bind_token(request, token)
     origin = collector_origin(request)
-    body = _render_self_service_install_script(origin, token.strip(), str(user_info.get("display_name") or user_info["username"]))
+    body = _render_self_service_install_script(origin, token.strip(), str(user_info.get("display_name") or user_info["username"]), ca_pem=load_collector_ca_pem(request.app.state.settings))
     body += '\necho ""\nread -r -p "按回车键关闭本窗口..." _ </dev/tty || true\n'
     return RawResponse(
         content=body.encode("utf-8"),

@@ -183,10 +183,14 @@ describe("v2.1.12 Cloud AI Auto-Organize (自动整理 / 立即整理) Admin-Onl
     expect(await screen.findByRole("button", { name: "立即整理" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /自动整理/ })).toBeTruthy();
 
-    // Navigate to 应用后台管理 -> verify 7 interval pills (30分钟, 60分钟, 2小时, 4小时, 8小时, 12小时, 每天) & 0 native <select>
+    // Navigate to 应用后台管理 -> verify single-row inline layout (not stacked centered column!) + 7 interval pills & 0 native <select>
     await user.click(screen.getByRole("button", { name: "应用后台管理" }));
     expect(await screen.findByText("云端 AI 模型配置")).toBeTruthy();
     expect(container.querySelectorAll("select").length).toBe(0);
+    const modelBar = container.querySelector(".cloud-model-info-bar.cloud-model-single-row") as HTMLElement | null;
+    expect(modelBar).toBeTruthy();
+    expect(modelBar?.style.gridTemplateColumns).toBe("");
+    expect(container.querySelector(".cloud-auto-org-inline-bar")).toBeTruthy();
 
     for (const label of ["30分钟", "60分钟", "2小时", "4小时", "8小时", "12小时", "每天"]) {
       expect(screen.getByRole("button", { name: `自动整理间隔 ${label}` })).toBeTruthy();

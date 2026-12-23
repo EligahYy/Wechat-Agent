@@ -323,6 +323,10 @@ class AutoPipelineCoordinator:
         return await self.set_config(account_id, enabled=enabled)
 
     def start(self) -> None:
+        try:
+            self._event_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._event_loop = None
         if self._loop_task is None:
             self._loop_task = asyncio.create_task(self._periodic_loop())
 
@@ -518,10 +522,15 @@ class AutoPipelineCoordinator:
             return
         try:
             loop = asyncio.get_running_loop()
+            self._event_loop = loop
             self._cancel_requested = False
             self._active_cycle_task = loop.create_task(self.run_pending_agent_only(account_id))
+            return
         except RuntimeError:
             pass
+        ev_loop = getattr(self, "_event_loop", None)
+        if ev_loop is not None and ev_loop.is_running():
+            ev_loop.call_soon_threadsafe(self.notify_pending_agent, account_id)
 
     async def run_pending_agent_only(self, account_id: str) -> dict:
         if self._closed or not self.is_enabled(account_id):

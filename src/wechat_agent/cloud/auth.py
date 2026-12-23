@@ -141,14 +141,18 @@ def ensure_cloud_bootstrap(conn: sqlite3.Connection, settings: Settings) -> None
             uname = (settings.admin_init_username or "admin").strip() or "admin"
             pw_hash = hash_password(init_pw)
             existing = conn.execute("SELECT user_id FROM cloud_users WHERE username = ?", (uname,)).fetchone()
+            if existing is None:
+                existing = conn.execute(
+                    "SELECT user_id FROM cloud_users WHERE password_hash = 'bootstrap_pending' AND active = 0 ORDER BY created_at ASC LIMIT 1"
+                ).fetchone()
             if existing is not None:
                 conn.execute(
                     """
                     UPDATE cloud_users
-                    SET password_hash = ?, role = 'admin', allowed_regions_json = '["eu","us"]', active = 1, updated_at = ?
+                    SET username = ?, password_hash = ?, role = 'admin', allowed_regions_json = '["eu","us"]', active = 1, updated_at = ?
                     WHERE user_id = ?
                     """,
-                    (pw_hash, now, existing["user_id"]),
+                    (uname, pw_hash, now, existing["user_id"]),
                 )
             else:
                 conn.execute(

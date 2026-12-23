@@ -67,7 +67,26 @@ def _resolve_collector_label(conn, account_id: str, collector_wxid: str) -> str:
     return _resolve_contact_label(conn, account_id, collector_wxid)
 
 
-def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
+def _extract_private_collector_wxid(conv_id: str, raw_col_wxid: str = "") -> str:
+    col = (raw_col_wxid or "").strip()
+    if not col and conv_id.startswith("priv:"):
+        parts = conv_id.split(":", 2)
+        if len(parts) == 3:
+            col = parts[1].strip()
+    return col
+
+
+def _single_contact_sources(
+    conn,
+    account_id: str,
+    cid: str,
+    *,
+    allowed_collector_wxids: set[str] | None = None,
+) -> list[dict]:
+    conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    has_priv_cols = "peer_contact_id" in conv_cols and "collector_wxid" in conv_cols
+    col_expr = "COALESCE(v.collector_wxid, '')" if has_priv_cols else "''"
+
     groups = conn.execute(
         """SELECT DISTINCT v.conversation_id,v.kind,v.title FROM messages m
         JOIN conversations v ON v.account_id=m.account_id AND v.conversation_id=m.conversation_id
@@ -76,7 +95,7 @@ def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
         (account_id, cid),
     ).fetchall()
     private = conn.execute(
-        """SELECT v.conversation_id,v.kind,v.title FROM members peer
+        f"""SELECT v.conversation_id,v.kind,v.title,{col_expr} AS collector_wxid FROM members peer
         JOIN conversations v ON v.account_id=peer.account_id AND v.conversation_id=peer.conversation_id
         WHERE peer.account_id=? AND peer.contact_id=? AND v.kind='private'
         AND EXISTS(SELECT 1 FROM messages actual WHERE actual.account_id=v.account_id AND actual.conversation_id=v.conversation_id AND actual.kind NOT IN ('system','revoke'))
@@ -85,11 +104,15 @@ def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
         """,
         (account_id, cid, cid, account_id, cid, account_id),
     ).fetchall()
-    out = [dict(row) for row in [*groups, *private]]
+    out = [dict(row) for row in groups]
+    for prow in private:
+        pconv = str(prow["conversation_id"])
+        col_wxid = _extract_private_collector_wxid(pconv, str(prow["collector_wxid"] or ""))
+        if allowed_collector_wxids is not None and col_wxid and col_wxid not in allowed_collector_wxids:
+            continue
+        out.append({"conversation_id": pconv, "kind": prow["kind"], "title": prow["title"]})
     seen_convs = {r["conversation_id"] for r in out}
 
-    conv_cols = {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
-    has_priv_cols = "peer_contact_id" in conv_cols and "collector_wxid" in conv_cols
     if has_priv_cols:
         cloud_privs = conn.execute(
             """
@@ -113,11 +136,9 @@ def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
                 pconv = str(pr["conversation_id"])
                 if pconv in seen_convs:
                     continue
-                col_wxid = str(pr["collector_wxid"] or "").strip()
-                if not col_wxid and pconv.startswith("priv:"):
-                    parts = pconv.split(":", 2)
-                    if len(parts) == 3:
-                        col_wxid = parts[1].strip()
+                col_wxid = _extract_private_collector_wxid(pconv, str(pr["collector_wxid"] or ""))
+                if allowed_collector_wxids is not None and col_wxid and col_wxid not in allowed_collector_wxids:
+                    continue
                 col_label = _resolve_collector_label(conn, account_id, col_wxid)
                 label_title = f"私聊（{col_label} ↔ {peer_label}）" if col_label else (str(pr["title"] or "") or peer_label)
                 out.append(
@@ -132,7 +153,7 @@ def _single_contact_sources(conn, account_id: str, cid: str) -> list[dict]:
     return out
 
 
-def timeline_sources(conn, account_id, contact_id, conversation_id=None):
+def timeline_sources(conn, account_id, contact_id, conversation_id=None, *, allowed_collector_wxids=None):
     is_company, cids = resolve_scope_contacts(conn, account_id, contact_id)
     if is_company and not cids:
         if conversation_id is not None:
@@ -141,7 +162,7 @@ def timeline_sources(conn, account_id, contact_id, conversation_id=None):
 
     by_conv: dict[str, dict] = {}
     for cid in cids:
-        for row in _single_contact_sources(conn, account_id, cid):
+        for row in _single_contact_sources(conn, account_id, cid, allowed_collector_wxids=allowed_collector_wxids):
             by_conv.setdefault(row['conversation_id'], row)
 
     sources = sorted(by_conv.values(), key=lambda row: (row['kind'], row['conversation_id']))

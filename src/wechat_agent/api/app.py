@@ -3,6 +3,7 @@
 from contextlib import asynccontextmanager, closing
 import json
 import sqlite3
+import urllib.parse
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -23,7 +24,7 @@ from ..storage.db import SCHEMA_VERSION, migrate, open_db
 from ..v2.company_links import atomic_transaction
 from ..v2.auto_pipeline import AutoPipelineCoordinator
 from .attachments import router as attachments_router
-from .cloud_auth_admin import router as cloud_auth_admin_router
+from .cloud_auth_admin import LoginRateLimiter, router as cloud_auth_admin_router
 from .cloud_collector import router as cloud_collector_router
 from .contacts import router as contacts_router
 from .imports import router as imports_router
@@ -41,6 +42,36 @@ _CLOUD_PUBLIC_API_PATHS = {
 }
 
 
+def _normalize_host_port(scheme: str, netloc: str) -> str:
+    hp = netloc.strip().lower()
+    sc = scheme.strip().lower()
+    if sc == "http" and hp.endswith(":80"):
+        return hp[:-3]
+    if sc == "https" and hp.endswith(":443"):
+        return hp[:-4]
+    return hp
+
+
+def _verify_cloud_csrf(request) -> bool:
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site in {"cross-site", "same-site"}:
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return False
+        parsed = urllib.parse.urlsplit(origin)
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        origin_hp = _normalize_host_port(parsed.scheme, parsed.netloc)
+        req_scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
+        raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc or "").split(",")[0].strip()
+        req_hp = _normalize_host_port(req_scheme, raw_host)
+        if not req_hp or origin_hp != req_hp:
+            return False
+    return True
+
+
 def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
     database_path = settings.data_dir / "archive.sqlite3"
 
@@ -48,6 +79,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         from ..v2.companies_service import (
             repair_false_positive_cross_region_companies,
+            repair_inverted_provider_ai_todos,
             repair_ungrounded_company_cargo_and_shipments,
             repair_xml_polluted_contacts_and_messages,
         )
@@ -60,11 +92,12 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             migrate(conn)
             ensure_cloud_bootstrap(conn, app.state.settings)
         with closing(open_db(database_path)) as conn, atomic_transaction(conn):
-            if not conn.execute("SELECT 1 FROM cloud_meta WHERE meta_key='startup_repairs_v214'").fetchone():
+            if not conn.execute("SELECT 1 FROM cloud_meta WHERE meta_key='startup_repairs_v215'").fetchone():
                 repair_xml_polluted_contacts_and_messages(conn)
                 repair_false_positive_cross_region_companies(conn)
+                repair_inverted_provider_ai_todos(conn)
                 repair_ungrounded_company_cargo_and_shipments(conn)
-                conn.execute("INSERT INTO cloud_meta(meta_key,int_value) VALUES('startup_repairs_v214',1)")
+                conn.execute("INSERT INTO cloud_meta(meta_key,int_value) VALUES('startup_repairs_v215',1)")
         if app.state.services.auto_run:
             if app.state.settings.run_mode != "cloud":
                 app.state.worker = WorkerRuntime(
@@ -92,6 +125,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             settings.session_secret,
         )
     app.state.database_path = database_path
+    app.state.login_rate_limiter = LoginRateLimiter()
     app.state.worker = None
     app.state.auto_pipeline = AutoPipelineCoordinator(
         database_path=database_path,
@@ -172,6 +206,18 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
         if (
             app.state.settings.run_mode == "cloud"
             and path.startswith("/api/")
+            and not path.startswith("/api/collector/v1/")
+            and request.method not in ("GET", "HEAD", "OPTIONS")
+        ):
+            if not _verify_cloud_csrf(request):
+                return JSONResponse(
+                    status_code=403,
+                    content={"code": "csrf_origin_mismatch", "message": "跨站请求校验未通过，请刷新页面后重试", "details": {}},
+                )
+
+        if (
+            app.state.settings.run_mode == "cloud"
+            and path.startswith("/api/")
             and path not in _CLOUD_PUBLIC_API_PATHS
             and not path.startswith("/api/collector/v1/")
         ):
@@ -181,7 +227,32 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
                     status_code=401,
                     content={"code": "auth_required", "message": "请先登录云端工作台", "details": {}},
                 )
-            # Global model config & contact purge/directory administration require admin in cloud mode
+            # Local-only file import & local sync operation enqueue are disabled in Cloud Mode
+            if path == "/api/imports" or path.startswith("/api/imports/"):
+                return JSONResponse(
+                    status_code=403,
+                    content={"code": "cloud_mode_forbidden", "message": "云端共用版已禁用单机文件导入，请通过工作微信采集器同步", "details": {}},
+                )
+            if (path == "/api/operations" or path.startswith("/api/operations/")) and request.method != "GET":
+                return JSONResponse(
+                    status_code=403,
+                    content={"code": "cloud_mode_forbidden", "message": "云端共用版由采集器自动推送同步，无需创建单机同步任务", "details": {}},
+                )
+            # Unscoped legacy single-user /api/contacts* (excluding scoped message timeline reads) and /api/v2/merchants* require admin
+            is_scoped_timeline_read = path.startswith("/api/contacts/") and (
+                path.endswith("/messages") or path.endswith("/message-calendar")
+            )
+            if (
+                path == "/api/contacts"
+                or (path.startswith("/api/contacts/") and not is_scoped_timeline_read)
+                or path == "/api/v2/merchants"
+                or path.startswith("/api/v2/merchants/")
+            ) and user.role != "admin":
+                return JSONResponse(
+                    status_code=403,
+                    content={"code": "forbidden_admin_only", "message": "云端共用版请通过公司档案与大区联系人名录访问", "details": {}},
+                )
+            # Global model config requires admin in cloud mode
             if path.startswith("/api/model") and request.method != "GET" and user.role != "admin":
                 return JSONResponse(
                     status_code=403,

@@ -1,9 +1,14 @@
 """Cloud authentication (`/api/cloud/auth/*`) and team administration (`/api/cloud/admin/*`) endpoints."""
 from __future__ import annotations
 
+import base64
+from collections import deque
 from contextlib import closing
 import json
+import math
 import shlex
+import threading
+import time
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -29,7 +34,7 @@ from ..cloud.auth import (
 from ..cloud.regions import VALID_REGIONS, normalize_region
 from ..storage.db import open_existing_db
 from ..v2.company_links import atomic_transaction
-from .cloud_collector import collector_origin
+from .cloud_collector import collector_origin, load_collector_ca_pem
 
 router = APIRouter()
 
@@ -69,15 +74,77 @@ class RegionUpdatePayload(BaseModel):
     default_receiver_user_id: str | None = None
 
 
+class LoginRateLimiter:
+    def __init__(self, max_failures: int = 5, window_seconds: float = 60.0) -> None:
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self._lock = threading.Lock()
+        self._failures: dict[tuple[str, str], deque[float]] = {}
+
+    def _key(self, client_ip: str, username: str) -> tuple[str, str]:
+        return ((client_ip or "unknown").strip(), username.strip().lower())
+
+    def check_retry_after(self, client_ip: str, username: str) -> int | None:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        key = self._key(client_ip, username)
+        with self._lock:
+            q = self._failures.get(key)
+            if not q:
+                return None
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= self.max_failures:
+                return max(1, int(math.ceil(self.window_seconds - (now - q[0]))))
+            return None
+
+    def record_failure(self, client_ip: str, username: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        key = self._key(client_ip, username)
+        with self._lock:
+            q = self._failures.setdefault(key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            q.append(now)
+
+    def reset(self, client_ip: str, username: str) -> None:
+        key = self._key(client_ip, username)
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._failures.clear()
+
+
 @router.post("/api/cloud/auth/login")
 def login(request: Request, payload: LoginPayload):
+    client_ip = request.client.host if request.client else "unknown"
+    limiter: LoginRateLimiter | None = getattr(request.app.state, "login_rate_limiter", None)
+    if limiter is not None:
+        retry_after = limiter.check_retry_after(client_ip, payload.username)
+        if retry_after is not None:
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={
+                    "code": "login_rate_limited",
+                    "message": "登录尝试过于频繁，请 1 分钟后再试",
+                    "details": {"retry_after_seconds": retry_after},
+                },
+            )
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         user = authenticate_credentials(conn, payload.username, payload.password)
         if user is None:
+            if limiter is not None:
+                limiter.record_failure(client_ip, payload.username)
             return JSONResponse(
                 status_code=401,
                 content={"code": "invalid_credentials", "message": "账号或密码错误", "details": {}},
             )
+        if limiter is not None:
+            limiter.reset(client_ip, payload.username)
         raw_token = create_user_session(conn, user.user_id)
 
     resp = JSONResponse(status_code=200, content={"user": user.to_public_dict()})
@@ -465,9 +532,17 @@ def admin_remove_blacklist(
 
 
 
-def _installer_command(url: str) -> str:
+def _installer_command(url: str, ca_pem: str = "") -> str:
+    ca_bootstrap = ""
+    if ca_pem.strip():
+        ca_b64 = shlex.quote(base64.b64encode(ca_pem.encode("utf-8")).decode("ascii"))
+        ca_bootstrap = (
+            'mkdir -p "$HOME/.wechat-agent-collector" && chmod 700 "$HOME/.wechat-agent-collector"; '
+            f'if [ ! -s "$ca" ]; then (printf \'%s\' {ca_b64} | base64 -d > "$ca" 2>/dev/null '
+            f'|| printf \'%s\' {ca_b64} | base64 -D > "$ca") && chmod 600 "$ca"; fi; '
+        )
     return (
-        '(set -e; ca="$HOME/.wechat-agent-collector/collector-ca.crt"; '
+        f'(set -e; ca="$HOME/.wechat-agent-collector/collector-ca.crt"; {ca_bootstrap}'
         'set --; if [ -f "$ca" ]; then set -- --cacert "$ca"; fi; '
         'script=$(mktemp); trap \'rm -f "$script"\' EXIT; '
         f'curl -fsS "$@" {shlex.quote(url)} -o "$script" && bash "$script")'
@@ -491,7 +566,7 @@ def me_get_collector_onboarding(
         "bind_token": bind_tok,
         "server_origin": origin,
         "install_url": install_sh_url,
-        "install_command": _installer_command(install_sh_url),
+        "install_command": _installer_command(install_sh_url, ca_pem=load_collector_ca_pem(request.app.state.settings)),
         "command_download_url": command_url,
         "collectors": collectors,
     }
@@ -513,7 +588,7 @@ def me_rotate_collector_bind_token(
         "bind_token": bind_tok,
         "server_origin": origin,
         "install_url": install_sh_url,
-        "install_command": _installer_command(install_sh_url),
+        "install_command": _installer_command(install_sh_url, ca_pem=load_collector_ca_pem(request.app.state.settings)),
         "command_download_url": command_url,
     }
 

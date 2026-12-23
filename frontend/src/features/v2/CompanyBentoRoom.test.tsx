@@ -1180,3 +1180,65 @@ describe("Merge into existing company direction & persistent multi-bind contact 
     });
   });
 });
+
+describe("Cross-region company deletion isolation UX", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("defaults to 仅移除本区档案（保留商家身份） (mark_contacts_role=keep) on cross_region leads and clarifies cross-region isolation", async () => {
+    const user = userEvent.setup();
+    const deletedUrls: string[] = [];
+    const onCompanyDeleted = vi.fn();
+    const crossPayload = makeDetailPayload();
+    crossPayload.company = {
+      ...crossPayload.company,
+      company_id: "cmp_us_shadow",
+      company_name: "金牛区远行泰商贸",
+      region: "us",
+      lead_source: "cross_region",
+    };
+
+    requestMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/api/v2/companies/cmp_us_shadow?") && (!init?.method || init.method === "GET")) {
+        return crossPayload;
+      }
+      if (url.startsWith("/api/v2/companies/cmp_us_shadow?") && init?.method === "DELETE") {
+        deletedUrls.push(url);
+        return { deleted_count: 1, deleted_company_ids: ["cmp_us_shadow"] };
+      }
+      return {};
+    });
+
+    render(
+      <CompanyBentoRoom
+        settings={baseSettings}
+        companyId="cmp_us_shadow"
+        queueIds={["cmp_us_shadow"]}
+        revision={1}
+        notify={vi.fn()}
+        onBack={vi.fn()}
+        onNavigateCompany={vi.fn()}
+        onCompanyDeleted={onCompanyDeleted}
+        onOpenChat={vi.fn()}
+      />,
+    );
+
+    await screen.findByRole("heading", { name: "金牛区远行泰商贸" });
+    await user.click(screen.getByRole("button", { name: /^删除$/ }));
+
+    const dlg = await screen.findByRole("dialog", { name: "删除公司档案" });
+    expect(within(dlg).getByText(/不影响另一大区/)).toBeTruthy();
+    const keepBtn = within(dlg).getByRole("button", { name: /仅移除本区档案（保留商家身份）/ });
+    expect(keepBtn.className).toContain("is-active");
+
+    await user.click(within(dlg).getByRole("button", { name: "确认删除防重建" }));
+    await waitFor(() => {
+      expect(deletedUrls).toEqual([
+        "/api/v2/companies/cmp_us_shadow?account_id=acc1&mark_contacts_role=keep",
+      ]);
+      expect(onCompanyDeleted).toHaveBeenCalledWith("cmp_us_shadow");
+    });
+  });
+});

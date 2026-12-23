@@ -1,24 +1,14 @@
 # AGENTS.md
 
-半托头程CRM（`Wechat-Agent` 本地版 `v1.0.1`）开发与协作约定：在本仓库工作时，若本地已安装 Superpowers 技能目录（`.agents/skills/`），先按需读取适用技能再开展规划、调试、测试或代码审查；技能依赖通过 `bash scripts/install-superpowers.sh` 本地恢复，不提交 `.agents/` 目录。
+半托头程CRM（云端共用版 `v2.1` / 本地单机版 `v1.0.1`，SQLite `Schema 44`）工程协作约定：
 
-## 当前有效设计基线（Schema 44）
-
-1. **只读边界与隐私安全**：系统仅在本机回环地址只读采集桌面微信消息、管理本地 SQLite 客户公司跟进档案并调用用户自行配置的模型 API（密钥仅存 macOS Keychain，支持按需受控回显与复制）；严禁自动发送任何微信消息，且必须遵守 `purged_contacts` 永久物理抹除黑名单。
-2. **核心代码入口**：
-   - 公司级业务与资产治理：`src/wechat_agent/v2/companies_service.py`、`src/wechat_agent/api/v2_companies.py`
-   - 双层 AI 跟进引擎：`src/wechat_agent/v2/rolling_engine.py`（0-Token 基线 + L1 会话路由 + 优先级队列）与 `src/wechat_agent/v2/business_agent.py`（Schema 44 四步受控业务跟进 Agent，只读查证工具 + 买手工作豁免 + 多商家群严格隔离）
-   - 有效沟通降噪与角色规则：`src/wechat_agent/v2/effective_comm.py`、`src/wechat_agent/contacts/classifier.py`
-   - 自动同步协调器与工作台接口：`src/wechat_agent/v2/auto_pipeline.py`、`src/wechat_agent/api/v2_workspace.py`
-   - 前端四栏工作台：`frontend/src/app/App.tsx`、`frontend/src/features/v2/`（`WorkspaceOverviewPage.tsx`、`CompanyArchivePage.tsx`、`CompanyBentoRoom.tsx`、`V2IdentityDirectoryPage.tsx`、`CompanyChatDrawer.tsx`）
+1. **安全与只读边界**：仅只读采集工作微信文本与文件名占位信息，严禁自动发送微信消息；严格执行 `sync_blacklist` / `purged_contacts` 隔离与云端大区 RBAC、私聊席位隔离及 CSRF/登录限流校验。
+2. **核心模块**：
+   - 云端认证、采集接入与底库晋升：`src/wechat_agent/cloud/`、`src/wechat_agent/api/cloud_*.py`、`src/wechat_agent/collector_daemon/`
+   - 公司档案、记忆账本与多待办 AI 引擎：`src/wechat_agent/v2/companies_service.py`、`src/wechat_agent/v2/memory_ledger.py`、`src/wechat_agent/v2/rolling_engine.py`、`src/wechat_agent/v2/business_agent.py`
+   - 降噪与身份/待办豁免规则：`src/wechat_agent/v2/effective_comm.py`、`src/wechat_agent/wechat_xml.py`
+   - 前端工作台：`frontend/src/app/App.tsx`、`frontend/src/features/v2/`、`frontend/src/features/cloud/`
 3. **工程红线**：
-   - 保持 SQLite `WAL` 短连接与 `busy_timeout = 15000`，任何 `await llm_caller(...)` 网络等待期间严禁持有未提交写事务。
-   - `frontend/src/features/v2/` 业务页面与弹窗严禁使用浏览器原生 `<select>`，统一采用自定义分段胶囊或搜索下拉框。
-   - 涉及 `frontend/` 修改时必须执行 `npm --prefix frontend run build` 更新静态资源，确保 FastAPI 托管页面与源码一致。
-4. **参考文档**：
-   - [文档总览](docs/README.md)
-   - [产品设计说明](docs/PRODUCT_DESIGN.md)
-   - [交互与视觉设计](docs/INTERACTION_DESIGN.md)
-   - [功能说明](docs/FEATURES.md)
-   - [当前状态](docs/STATUS.md)
-   - [开发工作流](docs/DEVELOPMENT_WORKFLOW.md)
+   - SQLite 保持 `WAL` 短连接（`busy_timeout = 15000`），`await llm_caller(...)` 期间禁止持有写事务。
+   - 前端业务视图与弹窗禁止使用原生 `<select>`；修改 `frontend/` 后必须运行 `npm --prefix frontend run build`。
+4. **文档索引**：[文档目录](docs/README.md) · [功能设计](docs/FEATURES.md) · [使用 SOP](docs/USER_GUIDE.md) · [云端部署](docs/CLOUD_SETUP.md) · [Mac 单机部署](docs/MAC_SETUP.md)

@@ -235,14 +235,36 @@ def cloud_tls(base_url: str, ca_cert_path: Path | None, transport=None) -> ssl.S
     return ctx
 
 
-def signal_owned_process(pid: int, command: str, sig: int) -> bool:
-    """PID files can outlive their process. Verify the command and scoped path at each signal."""
+def signal_owned_process(
+    pid: int,
+    command: str,
+    sig: int,
+    *,
+    required_tokens: tuple[str, ...] = (),
+    required_paths: tuple[Path, ...] = (),
+) -> bool:
+    """PID files can outlive their process. Verify command identity and resolved scoped paths at each signal."""
     if pid <= 1 or pid == os.getpid():
         return False
     try:
         result = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
                                 capture_output=True, text=True, timeout=2, check=True)
-        if f" {command} " not in f" {result.stdout.strip()} ":
+        cmdline = f" {result.stdout.strip()} "
+        matched = bool(command and f" {command} " in cmdline)
+        if not matched and (required_tokens or required_paths):
+            tokens_ok = all(tok in cmdline for tok in required_tokens)
+            paths_ok = True
+            for req_p in required_paths:
+                raw_s = str(Path(req_p).expanduser())
+                try:
+                    res_s = str(Path(req_p).expanduser().resolve())
+                except OSError:
+                    res_s = raw_s
+                if raw_s not in cmdline and res_s not in cmdline:
+                    paths_ok = False
+                    break
+            matched = tokens_ok and paths_ok
+        if not matched:
             return False
         os.kill(pid, sig)
         return True
@@ -276,9 +298,12 @@ def terminate_collector_wx_cli_workers(collector_home: Path, wx_cli_bin: Path | 
         except Exception:
             pass
 
+    rt_dir = home_p / "wx-runtime"
     for pid in candidate_pids:
-        command = f"{wx_cli_bin} server _worker --runtime-root {home_p / 'wx-runtime'}"
-        if not signal_owned_process(pid, command, signal.SIGTERM):
+        command = f"{wx_cli_bin} server _worker --runtime-root {rt_dir}"
+        req_toks = ("server", "_worker", "--runtime-root")
+        req_paths = (rt_dir,)
+        if not signal_owned_process(pid, command, signal.SIGTERM, required_tokens=req_toks, required_paths=req_paths):
             continue
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -290,7 +315,7 @@ def terminate_collector_wx_cli_workers(collector_home: Path, wx_cli_bin: Path | 
                 break
             time.sleep(0.05)
         else:
-            signal_owned_process(pid, command, signal.SIGKILL)
+            signal_owned_process(pid, command, signal.SIGKILL, required_tokens=req_toks, required_paths=req_paths)
 
 
 def discover_default_wx_cli_binary() -> Path | None:
@@ -609,7 +634,7 @@ class CollectorDaemon:
             out.extend(items)
             paging = data.get("paging") or {}
             if path.endswith("/sessions") and ((data.get("stats") or {}).get("shard_warnings")
-                    or (data.get("stats") or {}).get("skipped") or (not items and paging.get("has_more"))):
+                    or (not items and paging.get("has_more"))):
                 raise ValueError("incomplete_session_page")
             if not paging.get("has_more") or not items:
                 break
@@ -932,6 +957,33 @@ class CollectorDaemon:
                         )
                     )
 
+                for target_cid in dict.fromkeys(targets.values()):
+                    if not target_cid or target_cid == "*" or target_cid in seen_convs:
+                        continue
+                    if not is_syncable_wechat_target(target_cid) or _is_blacklisted(target_cid):
+                        continue
+                    if target_cid in contact_lookup:
+                        ct_item = contact_lookup[target_cid]
+                        seen_convs.add(target_cid)
+                        conversations_to_scan.append(
+                            CollectorConversationItem(
+                                conversation_id=target_cid,
+                                kind="private",
+                                title=ct_item.remark or ct_item.nickname,
+                                members=[active_wxid, target_cid],
+                            )
+                        )
+                    elif target_cid.endswith("@chatroom") and (target_cid in group_titles or target_cid in group_members_map):
+                        seen_convs.add(target_cid)
+                        conversations_to_scan.append(
+                            CollectorConversationItem(
+                                conversation_id=target_cid,
+                                kind="group",
+                                title=group_titles.get(target_cid, ""),
+                                members=group_members_map.get(target_cid, []),
+                            )
+                        )
+
                 # 5. Scan new messages per conversation (applying 30-day lookback cutoff on initial scan).
                 now_ts = int(time.time())
                 raw_lookback = int(self.config.initial_lookback_days)
@@ -979,7 +1031,7 @@ class CollectorDaemon:
                             page_items = m_data.get("items") or []
                             paging = m_data.get("paging") or {}
                             stats = m_data.get("stats") or {}
-                            if stats.get("skipped") or stats.get("shard_warnings") or (not page_items and paging.get("has_more")):
+                            if stats.get("shard_warnings") or (not page_items and paging.get("has_more")):
                                 raise ValueError("incomplete_message_page")
                             if not page_items:
                                 break
@@ -1124,7 +1176,7 @@ class CollectorDaemon:
                 acked_count = 0
                 resync_task_ids = [
                     task_id for task_id, target in targets.items()
-                    if target in completed or (target == "*" and completed and not failed_conversations)
+                    if target in completed or (target == "*" and (completed or not conversations_to_scan) and not failed_conversations)
                 ]
                 if resync_task_ids:
                     ack_resp = await cloud_client.post(
@@ -1137,7 +1189,7 @@ class CollectorDaemon:
                 pending = len(targets) - acked_count
                 status = "ok"
                 if failed_conversations or pending:
-                    status = "partial_success" if completed else "failed"
+                    status = "partial_success" if (completed or not conversations_to_scan) else "failed"
                     await self._report_diagnostic_heartbeat(
                         cloud_client,
                         active_wxid=active_wxid,

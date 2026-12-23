@@ -379,7 +379,13 @@ def stop_managed(cfg_p: Path, wx_cli_bin: Path | None) -> None:
     col_pid_p = cfg_p.parent / "collector.pid"
     if col_pid_p.is_file():
         try:
-            signal_owned_process(int(col_pid_p.read_text().strip()), f"--config {cfg_p} daemon", signal.SIGTERM)
+            signal_owned_process(
+                int(col_pid_p.read_text().strip()),
+                f"--config {cfg_p} daemon",
+                signal.SIGTERM,
+                required_tokens=("collector_daemon", "daemon"),
+                required_paths=(cfg_p,),
+            )
         except Exception:
             pass
         try:

@@ -320,7 +320,7 @@ export function CompanyBentoRoom({
   const [allCompanies, setAllCompanies] = useState<CompanySearchOption[]>([]);
   const [mergeSourceId, setMergeSourceId] = useState("");
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const [deleteRoleMark, setDeleteRoleMark] = useState<"provider" | "unknown">("provider");
+  const [deleteRoleMark, setDeleteRoleMark] = useState<"keep" | "provider" | "unknown">("provider");
 
   const jumpSeqRef = useRef(0);
   const activeCompanyRef = useRef(companyId);
@@ -1115,7 +1115,10 @@ export function CompanyBentoRoom({
           <button
             type="button"
             className="bento-btn danger sm"
-            onClick={() => setDeleteOpen(true)}
+            onClick={() => {
+              setDeleteRoleMark(co?.lead_source === "cross_region" ? "keep" : "provider");
+              setDeleteOpen(true);
+            }}
           >
             <Trash2 size={13} />
             <span>删除</span>
@@ -3214,9 +3217,16 @@ export function CompanyBentoRoom({
             </header>
             <div className="bento-modal-body">
               <p className="bento-asset-sub" style={{ margin: 0 }}>
-                删除后将移除该公司档案及待办，同时锁定名下联系人身份以防后续同步再次自动建档：
+                仅移除当前大区的这份公司档案及待办，不影响另一大区已有的公司档案（若联系人在另一大区仍有档案，系统会自动保护其商家身份）：
               </p>
               <div className="bento-stage-selector">
+                <button
+                  type="button"
+                  className={`bento-filter-pill${deleteRoleMark === "keep" ? " is-active" : ""}`}
+                  onClick={() => setDeleteRoleMark("keep")}
+                >
+                  仅移除本区档案（保留商家身份）
+                </button>
                 <button
                   type="button"
                   className={`bento-filter-pill${deleteRoleMark === "provider" ? " is-active" : ""}`}

@@ -88,7 +88,7 @@ export function CompanyArchivePage({
   // Batch manage mode
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [deleteRoleMark, setDeleteRoleMark] = useState<"provider" | "unknown">("provider");
+  const [deleteRoleMark, setDeleteRoleMark] = useState<"keep" | "provider" | "unknown">("provider");
   const [deletingBatch, setDeletingBatch] = useState(false);
 
   // Create Company modal
@@ -353,6 +353,13 @@ export function CompanyArchivePage({
           <div className="bento-batch-bar">
             <span>已选 {visibleSelectedIds.length} 家</span>
             <div className="bento-role-segment" role="group" aria-label="删除后联系人标记">
+              <button
+                type="button"
+                className={`bento-seg-btn${deleteRoleMark === "keep" ? " is-active" : ""}`}
+                onClick={() => setDeleteRoleMark("keep")}
+              >
+                仅删本区档案（保留商家）
+              </button>
               <button
                 type="button"
                 className={`bento-seg-btn${deleteRoleMark === "provider" ? " is-active" : ""}`}

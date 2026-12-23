@@ -42,7 +42,8 @@ from .companies_service import (
     upsert_single_ai_todo,
 )
 from .company_links import atomic_transaction
-from .effective_comm import is_bare_visual_noise, is_buyer_merchandising_only_message, is_buyer_merchandising_todo, is_friend_verify_only, is_trivial_noise_message
+from ..contacts.classifier import classify_by_rules
+from .effective_comm import is_bare_visual_noise, is_buyer_merchandising_only_message, is_buyer_merchandising_todo, is_friend_verify_only, is_provider_dunning_or_inverted_todo, is_trivial_noise_message
 from .follow_up_rules import VALID_STAGES, normalize_stage
 from ..cloud.regions import extract_regional_orders, normalize_region, normalize_regional_channel
 from .shipment_scanner import extract_eu_fh_orders, normalize_channel
@@ -58,13 +59,20 @@ PRE_CONTEXT_LIMIT = 12
 DELTA_MSG_LIMIT = 60
 SILENCE_CHASE_CAP = 3
 
-BUSINESS_AGENT_SYSTEM_PROMPT = """你是半托头程CRM的「公司级业务跟进 Agent」（Schema 42）。
+BUSINESS_AGENT_SYSTEM_PROMPT = """你是半托头程CRM的「公司级业务跟进 Agent」（Schema 44，支持多业务线程并行待办与结构化记忆账本）。
 你将收到一家商家公司的【当前滚动记忆与5字段备货画像】、【当前未下单卡点】、【工作台人工跟进流水（记结果与已办结待办备注）】、【当前备货记录与未完成AI待办】，以及双段微信消息：
 - `pre_context_messages`（`[前文背景]`：上次分析水位前的最近12条对话，专供理解“好的/可以/行/太贵了”等短回复的前后语境，勿把已入库旧单重复建单）
 - `delta_messages`（`[本次新增]`：本次待处理的新增对话）
 
-### 零、职责红线（仅跟进欧区半托头程物流，买手/商品类目工作一律不纳入跟进）
-- **唯一跟进范围**：商家从国内发往欧洲海外仓的**头程干线物流**（海运/班列/卡航/空派询价、提货交仓、清关税制、船期时效、具体备货箱数/方数/重量、平台 `EU-FH` 头程发货单与老客复购）。
+### 零、职责红线与参与人身份铁律（必看 `participants_directory` 与每条消息的 `speaker_role`）
+- **严格核对发言人身份（`participants_directory` + `speaker` + `speaker_role`）**：
+  - `self_operator`（`我方运营:...`）/ `platform`（`平台同事:...`）：我方半托头程平台运营，职责是推动商家确定头程方案并下达平台头程发货单。
+  - `merchant`（`商家(本司沟通人):...`）：本客户公司成员，是我方唯一服务与促单的对象。
+  - `provider`（`物流服务商:...`）：第三方承运货代（负责报运价、排舱位、向商家收运费），**绝不是客户**！阅读群聊 `@提及` 时必须结合 `participants_directory` 看清是谁在催谁。
+- **唯一跟进范围**：商家发往海外仓的**头程干线物流出货前促单与履约衔接**（询价报价、提货交仓、清关税制、船期时效、具体备货箱数/方数/重量、平台 `EU-FH` / `FH` 头程发货单与老客复购）。
+- **服务商催收运费 / 履约后账务结算严格豁免（严禁出待办）**：
+  - 凡属于 `provider`（物流服务商）向 `merchant`（商家）**催缴运费/货运款项、发送运费账单对账、催要水单/发票、或商家内部财务付款审批**（包括服务商在群内 `@商家沟通人` 说“您好麻烦看下/安排付款”），均属于已发运批次的货代与商家间财务结算，**一律不生成任何跟进待办**（可在 `blocker_note` 或 `updated_rolling_memory` 客观记录“商家财务审核中/服务商催款”现状；若无其他未出单的新批次询盘，`followup_plan.mode` 设为 `"dormant"`，并将已有误生成的待办放入 `resolve_todo_ids` 核销）。
+  - **`chase_provider`（催服务商）方向红线**：仅当 `merchant` 或 `self_operator` 提出具体询价/查舱位诉求而 `provider` 尚未给出价格回复时，才允许输出 `kind = "chase_provider"`；若发言人本身就是 `provider`（`speaker_role == "provider"`）在 `@商家` 催商家看消息、确认或付款，球在商家侧或属账务结算，**严禁颠倒黑白生成 `chase_provider` 待办**！
 - **买手工作严格豁免**：凡属于**买手/招商/类目商品运营**的内容——如群内或私聊发送 `货品Sku ID / Spu ID`、亚马逊等外站竞品`参考链接`（如 `amazon.de/dp/...`）、商品供货价/前台核价、买手选品审版、开售卖站点（如“德国站/法国站参考链接”）、上链接、营销活动提报、欧代/CE贴标合规审核——**一律不纳入跟进范围**：
   1) **严禁**针对此类买手事项生成任何待办（更严禁看到“德国站/法国站参考链接或SKU”就强行脑补“给出海运/班列/卡航报价与时效”！）；
   2) **严禁**将其写入备货画像或备货意向单；若该公司无其他真实头程物流对话，`updated_rolling_memory` 留空 `""`、`recommended_stage` 保持 `"新建联"`、`followup_plan.mode` 设为 `"dormant"`，并将已有误生成的 AI 待办放入 `resolve_todo_ids` 核销。
@@ -93,7 +101,7 @@ BUSINESS_AGENT_SYSTEM_PROMPT = """你是半托头程CRM的「公司级业务跟�
    - `"todo"`：只要商家**最新批次有具体备货询盘且尚未出 `EU-FH` 平台单**（也未明确取消/外走/客套无货），除 `trigger == "operator_done"` 外**必须输出 `mode = "todo"`**：
      1) **尚未给出具体单价数字**（商家刚发询价/催“报价”，或我方仅回“收到/稍等”/`@服务商` 催核价但服务商尚未报出具体价格）：选 `kind = "reply_inquiry"` 或 `"chase_provider"`，`due_date` 设为 `today`；
      2) **已报出具体运价但商家尚未拍板锁舱或未建 `EU-FH` 平台单**：选 `kind = "follow_quote"`（比价跟进）或 `"verify_intent"`（口头确认盯建单），今日刚报价则设 `due_date` 为明天或后天（`YYYY-MM-DD`），往日报价未决则设 `due_date` 为 `today`，严禁误选 `wait_and_review` 导致工作台丢失待办！
-     3) 新客首次破冰选 `kind = "icebreak"`。每家公司同一时刻最多 1 条精准 AI 待办。
+     3) 新客首次破冰选 `kind = "icebreak"`。若同一客户公司存在多条独立并行的未出单询盘/航线（如同时推进德国卡航报价与波兰海运核单），可使用 `action = "patch"` 在 `upsert_threads` 中按不同 `topic_key` 并行维护多条 AI 待办（同一票货的多人重复催问则归并到同一 `topic_key`，切勿拆成重复待办）。
    - `"wait_and_review"`：仅用于 `trigger == "operator_done"`（人工刚点掉完成）或商家明确告知远期等货排期（如“下周三货出厂再发”），设定 `next_review_at`（`YYYY-MM-DD`，必须晚于 `today`）。
    - `"price_card_pool"`：客套无货或多次沉默未果，转入待价卡更新池安静候命。
    - `"dormant"`：已暂缓，或所有批次均已出 `EU-FH` 平台单且无任何未闭环新询盘。
@@ -104,8 +112,8 @@ BUSINESS_AGENT_SYSTEM_PROMPT = """你是半托头程CRM的「公司级业务跟�
      `【跟进重点】下一步关键促单动作`
    - **三不写**：① 上方标签已展示的静态品类不重复堆砌“货盘：xxx”；② 已过期的旧批次/旧价卡一律淘汰，多沟通人合并时去重整合、严禁多段拼接；③ 无真实头程信息时留空 `""`，严禁写“平台侧无需介入/近期无头程相关有效沟通”等空话。
 
-### 三、最终提交格式（`action = "commit"`）
-注意：对话与流水中未明确出现的目的国、渠道、货品、货量、报价、备货批次一律填 `""` 或空数组 `[]`，**严禁臆造或照搬任何模板词汇**；合并多沟通人档案（`trigger == "company_merge"`）时，必须结合 `recent_operator_logs` 把已办结事项核销，将多沟通人进展统合为至多 1 条待办或 `wait_and_review`。
+### 三、最终提交格式（多并行线程用 `action = "patch"`，单线程兼容 `action = "commit"`）
+注意：对话与流水中未明确出现的目的国、渠道、货品、货量、报价、备货批次一律填 `""` 或空数组 `[]`，**严禁臆造或照搬任何模板词汇**；合并多沟通人档案（`trigger == "company_merge"`）时，必须结合 `recent_operator_logs` 把已办结或属于服务商催款的旧待办放入 `resolve_todo_ids` 核销，同一票货的多沟通人进展归并去重；若存在多条独立并行未出单业务线，输出 `{"action": "patch", "recommended_stage": "...", "profile_patch": {...}, "quote_upserts": [...], "upsert_threads": [{"topic_key": "航线:批次标识", "contact_id": "对接沟通人ID", "status": "active", "context": "...", "blocker_type": "", "blocker_note": "", "todo": {"needed": true, "kind": "follow_quote", "title": "...", "reason": "...", "due_date": "YYYY-MM-DD", "evidence_msg_id": "..."}}], "close_threads": [...], "resolve_todo_ids": [...], "ui_digest": "【最新动态】...\n【报价基准】...\n【跟进重点】..."}`。单线程亦可输出如下 JSON 对象：
 严格输出 JSON 对象：
 {
   "action": "commit",
@@ -816,12 +824,58 @@ def filter_company_visible_rows(
     return out
 
 
+def _resolve_speaker_identity(
+    r: sqlite3.Row | dict[str, Any],
+    cids_set: set[str],
+    *,
+    operator_map: dict[str, str] | None = None,
+    group_alias_map: dict[tuple[str, str], str] | None = None,
+) -> tuple[str, str, str]:
+    """Return `(speaker_role, speaker_tag, display_name)` with explicit CRM identity for every speaker."""
+    r_keys = set(r.keys())
+    sid_val = str(r["sender_id"] or "") if "sender_id" in r_keys else ""
+    conv_id = str(r["conversation_id"] or "") if "conversation_id" in r_keys else ""
+    nm = (
+        (str(r["custom_remark"] or "").strip() if "custom_remark" in r_keys else "")
+        or (str(r["remark"] or "").strip() if "remark" in r_keys else "")
+        or (str(r["nickname"] or "").strip() if "nickname" in r_keys else "")
+        or (group_alias_map.get((conv_id, sid_val), "") if group_alias_map else "")
+        or sid_val
+    )
+    is_self_flag = bool(r["is_self"]) if "is_self" in r_keys else False
+    if is_self_flag or (operator_map and sid_val in operator_map):
+        op_nm = (operator_map.get(sid_val, "") if operator_map else "") or nm
+        tag = f"我方运营:{op_nm}" if op_nm and op_nm != sid_val else "我方运营"
+        return "self_operator", tag, (op_nm or "我方运营")
+    if sid_val in cids_set:
+        return "merchant", f"商家(本司沟通人):{nm}", nm
+
+    raw_role = str(r["role"] or "unknown").strip() if "role" in r_keys else "unknown"
+    is_locked = bool(r["role_locked"]) if "role_locked" in r_keys else False
+    eff_role = raw_role
+    if eff_role == "unknown" and not is_locked and nm and nm != sid_val:
+        r_dec = classify_by_rules(nm)
+        if r_dec is not None and r_dec.role in ("platform", "provider"):
+            eff_role = r_dec.role
+
+    if eff_role == "platform":
+        return "platform", f"平台同事:{nm}", nm
+    if eff_role == "provider":
+        return "provider", f"物流服务商:{nm}", nm
+    if eff_role == "merchant":
+        return "other_merchant", f"其他公司商家:{nm}", nm
+    if is_locked:
+        return "non_business", f"非业务人员:{nm}", nm
+    return "unclassified_member", f"未分类群成员:{nm}", nm
+
+
 def _format_msg_row(
     r: sqlite3.Row,
     cids_set: set[str],
     *,
     max_chars: int = MAX_MSG_CHARS,
     operator_map: dict[str, str] | None = None,
+    group_alias_map: dict[tuple[str, str], str] | None = None,
     is_new_delta: bool | None = None,
 ) -> dict[str, Any] | None:
     body = str(r["body"] or "").strip()
@@ -830,28 +884,19 @@ def _format_msg_row(
         return None
     if not body:
         body = f"[{rkind}消息]"
-    sid_val = str(r["sender_id"] or "")
-    if r["is_self"] or (operator_map and sid_val in operator_map):
-        op_nm = operator_map.get(sid_val, "") if operator_map else ""
-        speaker_tag = f"我方({op_nm})" if op_nm else "我方"
-    elif sid_val in cids_set:
-        nm = (
-            str(r["custom_remark"] or "").strip()
-            or str(r["remark"] or "").strip()
-            or str(r["nickname"] or "").strip()
-            or sid_val
-        )
-        speaker_tag = f"商家:{nm}"
-    elif r["role"] == "platform":
-        speaker_tag = "平台同事"
-    else:
-        speaker_tag = "服务商/群友"
+    speaker_role, speaker_tag, _ = _resolve_speaker_identity(
+        r,
+        cids_set,
+        operator_map=operator_map,
+        group_alias_map=group_alias_map,
+    )
     room_tag = "私聊" if r["conv_kind"] == "private" else f"群:{r['conv_title'] or r['conversation_id']}"
     item_out: dict[str, Any] = {
         "msg_id": str(r["message_id"]),
         "time": str(r["sent_at"] or ""),
         "room": room_tag,
         "speaker": speaker_tag,
+        "speaker_role": speaker_role,
         "text": body[:max_chars],
     }
     if is_new_delta is not None:
@@ -926,7 +971,7 @@ def _execute_agent_tool(
         sql = f"""
             SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                    v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                   c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
             FROM messages m
             JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
             LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -978,7 +1023,7 @@ def _execute_agent_tool(
             """
             SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                    v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                   c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
             FROM messages m
             JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
             LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -994,7 +1039,7 @@ def _execute_agent_tool(
             """
             SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                    v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                   c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
             FROM messages m
             JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
             LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -1090,7 +1135,7 @@ def _build_company_snapshot(
                 f"""
                 SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                        v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                       c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                       c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
                 FROM messages m
                 JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
                 LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -1106,7 +1151,7 @@ def _build_company_snapshot(
                 f"""
                 SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                        v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                       c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                       c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
                 FROM messages m
                 JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
                 LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -1123,7 +1168,7 @@ def _build_company_snapshot(
             f"""
             SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                    v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                   c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
             FROM messages m
             JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
             LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -1150,7 +1195,7 @@ def _build_company_snapshot(
             f"""
             SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                    v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                   c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
             FROM messages m
             JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
             LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -1166,7 +1211,7 @@ def _build_company_snapshot(
             f"""
             SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
                    v.kind AS conv_kind, COALESCE(v.title, '') AS conv_title,
-                   c.is_self, c.role, c.custom_remark, c.remark, c.nickname
+                   c.is_self, c.role, COALESCE(c.role_locked, 0) AS role_locked, c.custom_remark, c.remark, c.nickname
             FROM messages m
             JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
             LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
@@ -1306,6 +1351,25 @@ def _build_company_snapshot(
                 ]
                 delta_truncated = len(all_visible_delta) > len(visible_delta)
 
+    group_alias_map: dict[tuple[str, str], str] = {}
+    aliases_by_contact: dict[str, list[str]] = {}
+    if all_rooms:
+        try:
+            for nr in conn.execute(
+                f"SELECT conversation_id, contact_id, value FROM contact_names WHERE account_id = ? AND conversation_id IN ({rph}) AND trim(COALESCE(value, '')) != ''",
+                [account_id, *all_rooms],
+            ).fetchall():
+                ncv = str(nr["conversation_id"] or "")
+                ncid = str(nr["contact_id"] or "")
+                nval = str(nr["value"] or "").strip()
+                if ncid and nval:
+                    group_alias_map.setdefault((ncv, ncid), nval)
+                    cur_al = aliases_by_contact.setdefault(ncid, [])
+                    if nval not in cur_al and len(cur_al) < 4:
+                        cur_al.append(nval)
+        except sqlite3.OperationalError:
+            pass
+
     pre_lines = [
         fm
         for r in visible_pre
@@ -1314,6 +1378,7 @@ def _build_company_snapshot(
                 r,
                 cids_set,
                 operator_map=operator_map,
+                group_alias_map=group_alias_map,
                 is_new_delta=(str(r["message_id"]) in unseen_msg_ids) if unseen_msg_ids else None,
             )
         )
@@ -1327,11 +1392,73 @@ def _build_company_snapshot(
                 r,
                 cids_set,
                 operator_map=operator_map,
+                group_alias_map=group_alias_map,
                 is_new_delta=(str(r["message_id"]) in unseen_msg_ids) if unseen_msg_ids else True,
             )
         )
         is not None
     ]
+
+    company_merchants_dir: list[dict[str, Any]] = []
+    if cids:
+        cph_dir = ",".join("?" for _ in cids)
+        for mcr in conn.execute(
+            f"SELECT contact_id, COALESCE(custom_remark, '') AS custom_remark, COALESCE(remark, '') AS remark, COALESCE(nickname, '') AS nickname FROM contacts WHERE account_id = ? AND contact_id IN ({cph_dir})",
+            [account_id, *cids],
+        ).fetchall():
+            mcid = str(mcr["contact_id"])
+            mdisp = mcr["custom_remark"].strip() or mcr["remark"].strip() or mcr["nickname"].strip() or mcid
+            mal = [
+                x
+                for x in dict.fromkeys(
+                    [
+                        mcr["custom_remark"].strip(),
+                        mcr["remark"].strip(),
+                        mcr["nickname"].strip(),
+                        *aliases_by_contact.get(mcid, []),
+                    ]
+                )
+                if x and x != mdisp
+            ]
+            company_merchants_dir.append(
+                {
+                    "contact_id": mcid,
+                    "name": mdisp,
+                    "aliases": mal[:4],
+                    "role": "merchant",
+                    "role_desc": "本司客户沟通人（我方服务与促单对象）",
+                }
+            )
+
+    role_desc_map = {
+        "self_operator": "我方半托头程平台运营",
+        "platform": "平台内部同事",
+        "provider": "第三方物流服务商（承运货代，非客户）",
+        "other_merchant": "同群其他公司商家（非本司）",
+        "non_business": "已标记非业务人员",
+        "unclassified_member": "未分类群成员",
+    }
+    other_participants_by_key: dict[str, dict[str, Any]] = {}
+    for mr_vis in [*visible_pre, *visible_delta]:
+        sid_v = str(mr_vis["sender_id"] or "")
+        if not sid_v or sid_v in cids_set:
+            continue
+        s_role, _, s_name = _resolve_speaker_identity(
+            mr_vis, cids_set, operator_map=operator_map, group_alias_map=group_alias_map
+        )
+        dedup_k = f"{s_role}:{sid_v}"
+        if dedup_k not in other_participants_by_key:
+            other_participants_by_key[dedup_k] = {
+                "name": s_name,
+                "aliases": [x for x in aliases_by_contact.get(sid_v, []) if x != s_name][:3],
+                "role": s_role,
+                "role_desc": role_desc_map.get(s_role, s_role),
+            }
+
+    participants_directory = {
+        "company_merchants": company_merchants_dir,
+        "other_participants": list(other_participants_by_key.values()),
+    }
 
     if delta_truncated and visible_delta:
         raw_max_delta_ts = _max_utc_ts(str(visible_delta[-1]["sent_at"] or ""))
@@ -1461,6 +1588,7 @@ def _build_company_snapshot(
         "cids": cids,
         "cids_set": cids_set,
         "aliases": aliases,
+        "participants_directory": participants_directory,
         "all_rooms": all_rooms,
         "multi_groups": multi_groups,
         "pre_lines": pre_lines,
@@ -2385,14 +2513,33 @@ def _apply_short_circuit_or_commit(
         elif plan_mode == "todo" and plan is not None and plan.title.strip():
             ev_mid = plan.evidence_msg_id if (plan.evidence_msg_id and plan.evidence_msg_id in seen_msg_ids) else None
             ev_body = ""
+            ev_sender_role = ""
             if ev_mid:
                 ev_r = conn.execute(
-                    "SELECT body FROM messages WHERE account_id = ? AND message_id = ?",
+                    """
+                    SELECT m.body, m.sender_id, m.conversation_id,
+                           COALESCE(c.is_self, 0) AS is_self, COALESCE(c.role, 'unknown') AS role,
+                           COALESCE(c.role_locked, 0) AS role_locked,
+                           COALESCE(c.custom_remark, '') AS custom_remark,
+                           COALESCE(c.remark, '') AS remark, COALESCE(c.nickname, '') AS nickname
+                    FROM messages m
+                    LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                    WHERE m.account_id = ? AND m.message_id = ?
+                    """,
                     (account_id, ev_mid),
                 ).fetchone()
                 if ev_r is not None:
                     ev_body = str(ev_r["body"] or "")
-            if is_buyer_merchandising_todo(plan.title, plan.reason, ev_body):
+                    ev_sender_role, _, _ = _resolve_speaker_identity(
+                        ev_r, snap["cids_set"], operator_map=load_operator_wxids(conn)
+                    )
+            if is_buyer_merchandising_todo(plan.title, plan.reason, ev_body) or is_provider_dunning_or_inverted_todo(
+                plan.title,
+                plan.reason,
+                kind=plan.kind,
+                evidence_body=ev_body,
+                evidence_sender_role=ev_sender_role,
+            ):
                 conn.execute(
                     "UPDATE company_todos SET status = 'dismissed', updated_at = ? WHERE account_id = ? AND company_id = ? AND source = 'ai' AND status = 'open'",
                     (now, account_id, company_id),
@@ -2667,6 +2814,7 @@ async def _drive_agent_loop(
             "active_shipments": snap["shipments"],
             "region": snap.get("region") or "eu",
             "memory_doc": snap["memory_doc"].model_dump() if snap.get("memory_doc") is not None else {},
+            "participants_directory": snap.get("participants_directory") or {},
             "open_ai_todos": snap["open_ai_todos"],
             "pre_context_messages": snap["pre_lines"],
             "delta_messages": snap["delta_lines"],

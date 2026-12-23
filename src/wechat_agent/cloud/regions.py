@@ -37,9 +37,11 @@ _EU_WH_CODE_RE = re.compile(
 # because EU head-haul logistics routinely uses them (e.g. 欧线海卡/快船/正班船), which previously caused
 # false-positive `us` (`美区 GLO`) cross-region leads on pure EU chats.
 _US_SIGNAL_RE = re.compile(
-    r"(?:美区|美国|北美|美西|美东|美中|美线|美森|洛杉矶|长滩|纽约|芝加哥|达拉斯|休斯顿|萨凡纳|查尔斯顿|新泽西|亚特兰大|迈阿密|西雅图|奥克兰)",
+    r"(?:美区|美国|北美|美西|美东|美中(?!不足)|美线|美森|洛杉矶|长滩|纽约|芝加哥|达拉斯|休斯顿|萨凡纳|查尔斯顿|新泽西|亚特兰大|迈阿密|西雅图|奥克兰)",
     re.IGNORECASE,
 )
+
+_PLAIN_QUOTE_HEADER_RE = re.compile(r"^\s*「[\s\S]*?」\s*\n(?:- ?){4,}\s*\n?")
 
 # Case-sensitive uppercase 1-2 digit US FBA warehouse codes (e.g. ONT8, LAX9, FTW1, ORD2, ABE8).
 # Case-sensitivity + `\d{1,2}` strictly prevents order references like `ord20261208` or `ORD20261208` from matching `ORD`.
@@ -73,6 +75,20 @@ def extract_regional_orders(text: str | None, region: RegionCode = "eu") -> list
             seen.add(token)
             result.append(token)
     return result
+
+
+def strip_quoted_context_for_region_detect(text: str | None) -> str:
+    """Strip quoted `<refermsg>` XML payloads and WeChat plain-text quote headers so only the speaker's own text is inspected."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message
+
+    if is_wechat_xml_payload(raw):
+        parsed = parse_wechat_xml_message(raw)
+        raw = (parsed[1] if parsed else "").strip()
+    raw = _PLAIN_QUOTE_HEADER_RE.sub("", raw).strip()
+    return raw
 
 
 def detect_cross_region_signals(text: str | None) -> set[RegionCode]:

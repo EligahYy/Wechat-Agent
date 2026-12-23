@@ -122,10 +122,15 @@ docker compose --env-file "$ENV_FILE" -f "$COMPOSE_DIR/docker-compose.yml" up -d
 
 echo "==> [4/4] 导出 Caddy 内置根证书..."
 CA_OUT="$DATA_ROOT/collector-ca.crt"
+CRM_CA_OUT="$DATA_ROOT/crm/collector-ca.crt"
 for _ in $(seq 1 20); do
   if [[ -f "$DATA_ROOT/caddy_data/caddy/pki/authorities/local/root.crt" ]]; then
     cp "$DATA_ROOT/caddy_data/caddy/pki/authorities/local/root.crt" "$CA_OUT"
-    chmod 644 "$CA_OUT"
+    cp "$DATA_ROOT/caddy_data/caddy/pki/authorities/local/root.crt" "$CRM_CA_OUT"
+    chmod 644 "$CA_OUT" "$CRM_CA_OUT"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown 10001:10001 "$CRM_CA_OUT"
+    fi
     break
   fi
   sleep 1
@@ -139,5 +144,5 @@ if [[ -n "$GENERATED_PASS" ]]; then
   echo "初始管理员账号: ${ADMIN_USER}"
   echo "初始管理员密码: ${GENERATED_PASS}  (首次登录后请立即在「设置」页修改)"
 fi
-echo "请先通过 SSH 安全分发 $CA_OUT 至每台 Mac 的 ~/.wechat-agent-collector/collector-ca.crt，再从设置页复制安装命令。"
+echo "Caddy 根证书已导出至: $CA_OUT（成员登录后复制的采集器安装命令会自动写入并严格校验该 CA 证书，无需向同事开放 SSH）。"
 echo "=========================================================="

@@ -10,7 +10,11 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 
 _LEADING_WIRE_XML_RE = re.compile(
-    r"^\s*(?:[A-Za-z0-9_@.\-]+:\s*)?(?:<\?xml\b[^>]*\?>\s*)?<(?:msg\b|appmsg\b|sysmsg\b|voicemsg\b|videomsg\b|emoji\b|location\b|img\b|msgsource\b)",
+    r"^\s*(?:"
+    r"(?:[A-Za-z0-9_@.\-]+:\s*)?(?:<\?xml\b[^>]*\?>\s*)?<(?:msg\b|appmsg\b|sysmsg\b|voicemsg\b|videomsg\b|emoji\b|location\b|img\b|msgsource\b)"
+    r"|"
+    r"[^<\r\n:：]{1,64}[:：]\s*(?:<\?xml\b[^>]*\?>\s*<(?:msg\b|appmsg\b|sysmsg\b|voicemsg\b|videomsg\b|emoji\b|location\b|img\b)|<msg(?:\s[^>]*)?>\s*<(?:appmsg|img|emoji|voicemsg|videomsg|location)\b|<appmsg\b[^>]*\b(?:appid|sdkver)\s*=|<sysmsg\b)"
+    r")",
     re.IGNORECASE,
 )
 _SVRID_RE = re.compile(r"<svrid>\s*(\d+)\s*</svrid>", re.IGNORECASE)
@@ -90,8 +94,8 @@ def parse_wechat_xml_message(
 
     if s.startswith("&lt;"):
         s = html.unescape(s)
-    # Strip optional group sender prefix (`wxid_xxx:\n`) and XML declaration (`<?xml version="1.0"?>`)
-    stripped = re.sub(r"^\s*[A-Za-z0-9_@.\-]+:\s*(?=<)", "", s, count=1)
+    # Strip optional group sender prefix (`wxid_xxx:\n` or `蓝禾-小陈: `) and XML declaration (`<?xml version="1.0"?>`)
+    stripped = re.sub(r"^\s*[^<\r\n:：]{1,64}[:：]\s*(?=<)", "", s, count=1)
     stripped = _XML_PROLOG_RE.sub("", stripped)
 
     # Revoke / system XML (`<sysmsg type="revokemsg">...` or rows already typed `revoke` / `system`)

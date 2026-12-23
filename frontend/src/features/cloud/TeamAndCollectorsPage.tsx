@@ -742,14 +742,14 @@ export function TeamAndCollectorsPage({
             </div>
           </header>
 
-          <div className="cloud-model-info-bar" style={{ gridTemplateColumns: "1fr" }}>
+          <div className="cloud-model-info-bar cloud-model-single-row">
             <div className="cloud-model-info-cell">
               <span className="crm-muted">当前启用模型</span>
               <strong>{settings.model?.model_id || "尚未接入模型"}</strong>
             </div>
-            <div className="cloud-model-info-cell cloud-auto-org-admin-row">
+            <div className="cloud-auto-org-inline-bar">
               <div className="cloud-auto-org-admin-left">
-                <span className="crm-muted">AI 自动整理</span>
+                <span className="crm-muted cloud-auto-org-label">AI 自动整理</span>
                 <button
                   type="button"
                   aria-label="切换云端AI自动整理"
@@ -760,19 +760,12 @@ export function TeamAndCollectorsPage({
                   {orgEnabled ? <Pause size={12} /> : <Play size={12} />}
                   <span>{orgEnabled ? "已开启（点击暂停）" : "已暂停（点击开启）"}</span>
                 </button>
-                {onManualOrganize && (
-                  <button
-                    type="button"
-                    className="bento-btn ghost xs"
-                    disabled={autoRunning || orgSaving}
-                    onClick={() => onManualOrganize()}
-                  >
-                    <RefreshCw size={12} className={autoRunning ? "spin" : undefined} />
-                    <span>立即整理</span>
-                  </button>
-                )}
               </div>
-              <div className="cloud-auto-org-interval-group" role="group" aria-label="AI 自动整理间隔">
+              <div
+                className={`cloud-auto-org-interval-group${orgEnabled ? "" : " is-paused"}`}
+                role="group"
+                aria-label="AI 自动整理间隔"
+              >
                 {CLOUD_AUTO_ORGANIZE_INTERVALS.map((opt) => (
                   <button
                     key={opt.value}
@@ -786,6 +779,17 @@ export function TeamAndCollectorsPage({
                   </button>
                 ))}
               </div>
+              {onManualOrganize && (
+                <button
+                  type="button"
+                  className="bento-btn ghost xs"
+                  disabled={autoRunning || orgSaving}
+                  onClick={() => onManualOrganize()}
+                >
+                  <RefreshCw size={12} className={autoRunning ? "spin" : undefined} />
+                  <span>立即整理</span>
+                </button>
+              )}
             </div>
           </div>
         </section>

@@ -105,6 +105,18 @@ def is_buyer_merchandising_only_message(body: str | None) -> bool:
     return bool(BUYER_MERCHANDISING_RE.search(raw))
 
 
+PROVIDER_PAYMENT_DUNNING_RE = re.compile(
+    r"(?:催款|催缴(?:运费|货款|款项|账单)|催付(?:运费|货款|款项|账单)|催促?(?:商家|客户)?.{0,10}(?:付(?:款|运费|费)|支付|结清|打款)"
+    r"|支付(?:货运款|运费|货款|尾款|账单)|(?:运费|货运款|物流费|账单).{0,10}(?:未付|待付|催收|催缴|打款|水单|付款审核|付款进度))",
+    re.IGNORECASE,
+)
+
+PROVIDER_PROMISED_QUOTE_RE = re.compile(
+    r"(?:稍等|核实|核价|查一下|查下|问下|算一下|确认下(?:价格|运价|舱位|时效)|晚点报|马上报)",
+    re.IGNORECASE,
+)
+
+
 def is_buyer_merchandising_todo(
     title: str | None,
     reason: str | None = "",
@@ -118,6 +130,35 @@ def is_buyer_merchandising_todo(
         return True
     if evidence_body and is_buyer_merchandising_only_message(evidence_body):
         return True
+    return False
+
+
+def is_provider_dunning_or_inverted_todo(
+    title: str | None,
+    reason: str | None = "",
+    *,
+    kind: str | None = "",
+    evidence_body: str | None = "",
+    evidence_sender_role: str | None = "",
+) -> bool:
+    """Return True when an AI-proposed todo either:
+    1) Tracks post-shipment freight-fee dunning / invoice payment collection between 3PL provider & merchant finance; or
+    2) Emits an inverted `chase_provider` ('催服务商...') todo whose evidence message was actually sent BY a confirmed
+       `provider` nudging/chasing the merchant (without promising a pending quote).
+    """
+    t_str = (title or "").strip()
+    r_str = (reason or "").strip()
+    ev_str = (evidence_body or "").strip()
+    role_str = (evidence_sender_role or "").strip().lower()
+    k_str = (kind or "").strip().lower()
+
+    if PROVIDER_PAYMENT_DUNNING_RE.search(f"{t_str} {r_str}"):
+        return True
+    if role_str == "provider" and ev_str and PROVIDER_PAYMENT_DUNNING_RE.search(ev_str):
+        return True
+    if (k_str == "chase_provider" or t_str.startswith("催服务商")) and role_str == "provider":
+        if not PROVIDER_PROMISED_QUOTE_RE.search(ev_str):
+            return True
     return False
 
 

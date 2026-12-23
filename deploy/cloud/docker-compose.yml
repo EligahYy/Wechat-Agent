@@ -17,6 +17,7 @@ services:
       TZ: "Asia/Shanghai"
     volumes:
       - ../../.cloud-data/crm:/data/crm
+      - ../../.cloud-data/caddy_data:/caddy_data:ro
     expose:
       - "8000"
 

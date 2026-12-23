@@ -269,7 +269,7 @@ def list_user_collector_accounts(conn: sqlite3.Connection, user_id: str) -> list
         SELECT collector_wxid, display_name, default_region, status, wechat_version,
                last_heartbeat_at, last_push_at, pushed_today_count
         FROM collector_accounts
-        WHERE owner_user_id = ? AND enabled = 1
+        WHERE owner_user_id = ? AND enabled = 1 AND trim(COALESCE(token_hash, '')) != ''
         ORDER BY created_at ASC
         """,
         (user_id,),

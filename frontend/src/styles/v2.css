@@ -8441,29 +8441,50 @@ html[data-theme="dark"] .bento-badge.cloud-cross-badge {
   user-select: none;
 }
 
-.cloud-auto-org-admin-row {
+.cloud-model-info-bar.cloud-model-single-row {
   display: flex;
+  flex-direction: row;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 10px;
-  padding-top: 8px;
-  border-top: 1px solid var(--ag-border);
+  gap: 12px 20px;
+}
+
+.cloud-auto-org-inline-bar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-left: auto;
+}
+
+.cloud-auto-org-label {
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 
 .cloud-auto-org-admin-left {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .cloud-auto-org-interval-group {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   flex-wrap: wrap;
-  gap: 3px;
+  gap: 2px;
   padding: 3px;
   border-radius: 9px;
   background: var(--ag-surface-subtle, rgba(15, 23, 42, 0.045));
+  transition: opacity 0.16s ease;
+}
+
+.cloud-auto-org-interval-group.is-paused {
+  opacity: 0.72;
 }

@@ -2014,6 +2014,72 @@ class V2RoleUpdateRequest(BaseModel):
     role: V2ContactRole
 
 
+def _authorize_cloud_contact_mutation(
+    conn: sqlite3.Connection,
+    request: Request,
+    account_id: str,
+    contact_ids: list[str],
+    *,
+    allow_shared_cross_region: bool,
+) -> None:
+    if not getattr(request.app.state.settings, "is_cloud_mode", False):
+        return
+    from ..cloud.auth import require_cloud_user
+    from ..operations.service import OperationError
+
+    user = require_cloud_user(request)
+    if user.role == "admin":
+        return
+    regs = [r for r in user.allowed_regions if r in ("eu", "us")] or ["eu"]
+    rph = ",".join("?" for _ in regs)
+    for cid in contact_ids:
+        if not allow_shared_cross_region:
+            in_other_region_co = conn.execute(
+                f"""
+                SELECT 1
+                FROM company_contacts cc
+                JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id
+                WHERE cc.account_id = ? AND cc.contact_id = ? AND COALESCE(co.region, 'eu') NOT IN ({rph})
+                LIMIT 1
+                """,
+                [account_id, cid, *regs],
+            ).fetchone()
+            if in_other_region_co is not None:
+                raise OperationError("forbidden_company_access", 403)
+        in_allowed_co = conn.execute(
+            f"""
+            SELECT 1
+            FROM company_contacts cc
+            JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id
+            WHERE cc.account_id = ? AND cc.contact_id = ? AND COALESCE(co.region, 'eu') IN ({rph})
+            LIMIT 1
+            """,
+            [account_id, cid, *regs],
+        ).fetchone()
+        if in_allowed_co is not None:
+            continue
+        in_allowed_col = conn.execute(
+            f"""
+            SELECT 1
+            FROM collector_accounts ca
+            WHERE (ca.owner_user_id = ? OR ca.default_region IN ({rph}))
+              AND (
+                EXISTS (SELECT 1 FROM contact_collector_remarks r WHERE r.collector_wxid = ca.collector_wxid AND r.contact_id = ?)
+                OR EXISTS (SELECT 1 FROM conversations cv WHERE cv.account_id = ? AND cv.collector_wxid = ca.collector_wxid AND cv.peer_contact_id = ?)
+                OR EXISTS (
+                  SELECT 1 FROM conversation_collectors cc2
+                  JOIN members m ON m.account_id = cc2.account_id AND m.conversation_id = cc2.conversation_id
+                  WHERE cc2.account_id = ? AND cc2.collector_wxid = ca.collector_wxid AND m.contact_id = ?
+                )
+              )
+            LIMIT 1
+            """,
+            [user.user_id, *regs, cid, account_id, cid, account_id, cid],
+        ).fetchone()
+        if in_allowed_col is None:
+            raise OperationError("forbidden_company_access", 403)
+
+
 @router.post("/contacts/roles")
 def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
     """一键/批量修改或确认联系人身份并加锁（确认是商家时永久消除疑似非商家提示并解除范围屏蔽；改为非商家时清理未确认建议待办）。"""
@@ -2025,6 +2091,13 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
     promoted_primary_id: str | None = None
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        _authorize_cloud_contact_mutation(
+            conn,
+            request,
+            body.account_id,
+            unique_ids,
+            allow_shared_cross_region=(body.role == "merchant"),
+        )
         non_merchant_target_set = set(unique_ids) if body.role != "merchant" else set()
         with atomic_transaction(conn):
             for cid in unique_ids:
@@ -2433,6 +2506,13 @@ def update_v2_contact_remark(request: Request, contact_id: str, body: ContactRem
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="联系人不存在")
+        _authorize_cloud_contact_mutation(
+            conn,
+            request,
+            body.account_id,
+            [contact_id],
+            allow_shared_cross_region=False,
+        )
 
         next_custom = body.custom_remark.strip() if body.custom_remark is not None else (row["custom_remark"] or "")
         next_note = body.contact_note.strip() if body.contact_note is not None else (row["contact_note"] or "")
