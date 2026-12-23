@@ -123,6 +123,8 @@ export function SettingsPage({
   const blSearchInputRef = useRef<HTMLInputElement | null>(null);
   const blSelectedPillRef = useRef<HTMLDivElement | null>(null);
   const blSearchReqSeqRef = useRef(0);
+  const blDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blQueryCacheRef = useRef<Map<string, PersonalBlacklistCandidate[]>>(new Map());
 
   const [modelOpen, setModelOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -210,12 +212,21 @@ export function SettingsPage({
   const fetchBlacklistCandidates = useCallback(
     async (typeVal: "contact" | "group", queryVal: string) => {
       if (!isCloudMode) return;
+      const trimmed = queryVal.trim();
+      const cacheKey = `${typeVal}:${trimmed.toLowerCase()}`;
+      const cached = blQueryCacheRef.current.get(cacheKey);
+      if (cached) {
+        setBlCandidates(cached);
+        setBlSearchLoading(false);
+        setBlActiveIdx((prev) => (prev >= 0 && prev < cached.length ? prev : -1));
+        return;
+      }
       const seq = ++blSearchReqSeqRef.current;
       setBlSearchLoading(true);
       try {
         const qs = new URLSearchParams({
           target_type: typeVal,
-          q: queryVal.trim(),
+          q: trimmed,
           limit: "25",
         });
         const res = await request<{ items?: PersonalBlacklistCandidate[] }>(
@@ -223,6 +234,7 @@ export function SettingsPage({
         );
         if (seq !== blSearchReqSeqRef.current) return;
         const nextItems = Array.isArray(res?.items) ? res.items : [];
+        blQueryCacheRef.current.set(cacheKey, nextItems);
         setBlCandidates(nextItems);
         setBlActiveIdx((prev) => (prev >= 0 && prev < nextItems.length ? prev : -1));
       } catch {
@@ -239,9 +251,29 @@ export function SettingsPage({
   );
 
   useEffect(() => {
-    if (!isCloudMode || !blSearchOpen) return;
-    void fetchBlacklistCandidates(blType, blMatchName);
-  }, [isCloudMode, blSearchOpen, blType, blMatchName, fetchBlacklistCandidates]);
+    if (!isCloudMode || !blSearchOpen || blSelectedCand) return;
+    const trimmed = blMatchName.trim();
+    const cacheKey = `${blType}:${trimmed.toLowerCase()}`;
+    const cached = blQueryCacheRef.current.get(cacheKey);
+    if (cached) {
+      setBlCandidates(cached);
+      setBlSearchLoading(false);
+      return;
+    }
+    setBlSearchLoading(true);
+    if (blDebounceTimerRef.current) {
+      clearTimeout(blDebounceTimerRef.current);
+    }
+    blDebounceTimerRef.current = setTimeout(() => {
+      void fetchBlacklistCandidates(blType, blMatchName);
+    }, 90);
+    return () => {
+      if (blDebounceTimerRef.current) {
+        clearTimeout(blDebounceTimerRef.current);
+        blDebounceTimerRef.current = null;
+      }
+    };
+  }, [isCloudMode, blSearchOpen, blSelectedCand, blType, blMatchName, fetchBlacklistCandidates]);
 
   useEffect(() => {
     if (!blSearchOpen) return;
@@ -414,6 +446,7 @@ export function SettingsPage({
           target_id: payloadId,
         }),
       });
+      blQueryCacheRef.current.clear();
       setBlSelectedCand(null);
       setBlMatchName("");
       setBlCandidates([]);
@@ -436,6 +469,7 @@ export function SettingsPage({
       await request(`/api/cloud/me/blacklist/${encodeURIComponent(entryId)}`, {
         method: "DELETE",
       });
+      blQueryCacheRef.current.clear();
       await loadPersonalBlacklist();
       onImported?.();
     } catch (err) {
@@ -826,10 +860,22 @@ export function SettingsPage({
                       const val = e.target.value;
                       setBlMatchName(val);
                       setBlActiveIdx(-1);
-                      if (val.trim().length > 0) {
+                      const trimmed = val.trim();
+                      if (trimmed.length > 0) {
                         setBlSearchOpen(true);
+                        const cached = blQueryCacheRef.current.get(
+                          `${blType}:${trimmed.toLowerCase()}`,
+                        );
+                        if (cached) {
+                          setBlCandidates(cached);
+                          setBlSearchLoading(false);
+                        } else {
+                          setBlSearchLoading(true);
+                        }
                       } else {
+                        blSearchReqSeqRef.current += 1;
                         setBlSearchOpen(false);
+                        setBlSearchLoading(false);
                         setBlCandidates([]);
                       }
                     }}
@@ -837,6 +883,7 @@ export function SettingsPage({
                       if (ev.key === "ArrowDown") {
                         ev.preventDefault();
                         if (!blSearchOpen) {
+                          setBlSearchLoading(true);
                           setBlSearchOpen(true);
                           return;
                         }
@@ -854,9 +901,13 @@ export function SettingsPage({
                           selectBlacklistCandidate(blCandidates[blActiveIdx]);
                         } else if (blMatchName.trim().length > 0) {
                           setBlSearchOpen(true);
-                          if (blCandidates.length > 0) {
+                          if (!blSearchLoading && blCandidates.length > 0) {
                             setBlActiveIdx(0);
                           } else {
+                            if (blDebounceTimerRef.current) {
+                              clearTimeout(blDebounceTimerRef.current);
+                              blDebounceTimerRef.current = null;
+                            }
                             void fetchBlacklistCandidates(blType, blMatchName);
                           }
                         }
@@ -871,45 +922,65 @@ export function SettingsPage({
                         : "输入备注名、微信昵称或 wxid 搜索…"
                     }
                   />
+                  {blSearchLoading && (
+                    <span className="cloud-bl-input-spinner" aria-hidden="true">
+                      <RefreshCw size={13} className="spin" />
+                    </span>
+                  )}
                 </>
               )}
               {!blSelectedCand &&
                 blSearchOpen &&
-                (blCandidates.length > 0 || (blMatchName.trim() !== "" && !blSearchLoading)) && (
+                (blSearchLoading || blCandidates.length > 0 || blMatchName.trim() !== "") && (
                   <div
                     id="cloud-personal-bl-listbox"
                     className="cloud-bl-suggest-popover"
                     role="listbox"
                   >
-                    {blCandidates.length === 0 ? (
+                    {blSearchLoading && blCandidates.length === 0 ? (
+                      <div className="cloud-bl-suggest-loading" role="status" aria-live="polite">
+                        <RefreshCw size={13.5} className="spin" aria-hidden="true" />
+                        <span>
+                          {blType === "group" ? "正在搜索匹配群聊…" : "正在搜索匹配联系人…"}
+                        </span>
+                      </div>
+                    ) : blCandidates.length === 0 ? (
                       <div className="cloud-bl-suggest-empty">
                         无已同步匹配项，可直接点右侧「添加黑名单」按此名称拦截
                       </div>
                     ) : (
-                      blCandidates.map((cand, idx) => (
-                        <button
-                          key={`${cand.target_type}:${cand.target_id}`}
-                          type="button"
-                          role="option"
-                          aria-selected={idx === blActiveIdx}
-                          className={`cloud-bl-suggest-item${idx === blActiveIdx ? " is-active" : ""}`}
-                          onMouseDown={(e) => e.preventDefault()}
-                          onMouseEnter={() => setBlActiveIdx(idx)}
-                          onClick={() => selectBlacklistCandidate(cand)}
-                        >
-                          <span className="cloud-bl-suggest-main">
-                            <strong>{cand.display_name}</strong>
-                            {cand.secondary_name && cand.secondary_name !== cand.display_name && (
-                              <span className="cloud-bl-suggest-nick">
-                                昵称: {cand.secondary_name}
-                              </span>
+                      <>
+                        {blSearchLoading && (
+                          <div className="cloud-bl-suggest-updating" role="status" aria-live="polite">
+                            <RefreshCw size={12} className="spin" aria-hidden="true" />
+                            <span>正在更新搜索结果…</span>
+                          </div>
+                        )}
+                        {blCandidates.map((cand, idx) => (
+                          <button
+                            key={`${cand.target_type}:${cand.target_id}`}
+                            type="button"
+                            role="option"
+                            aria-selected={idx === blActiveIdx}
+                            className={`cloud-bl-suggest-item${idx === blActiveIdx ? " is-active" : ""}`}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onMouseEnter={() => setBlActiveIdx(idx)}
+                            onClick={() => selectBlacklistCandidate(cand)}
+                          >
+                            <span className="cloud-bl-suggest-main">
+                              <strong>{cand.display_name}</strong>
+                              {cand.secondary_name && cand.secondary_name !== cand.display_name && (
+                                <span className="cloud-bl-suggest-nick">
+                                  昵称: {cand.secondary_name}
+                                </span>
+                              )}
+                            </span>
+                            {cand.target_id && cand.target_id !== cand.display_name && (
+                              <code className="cloud-bl-suggest-id">{cand.target_id}</code>
                             )}
-                          </span>
-                          {cand.target_id && cand.target_id !== cand.display_name && (
-                            <code className="cloud-bl-suggest-id">{cand.target_id}</code>
-                          )}
-                        </button>
-                      ))
+                          </button>
+                        ))}
+                      </>
                     )}
                   </div>
                 )}

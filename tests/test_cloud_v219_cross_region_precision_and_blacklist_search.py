@@ -287,3 +287,82 @@ def test_personal_blacklist_candidate_search_by_remark_nickname_and_group_title(
         assert len(aaron_items) == 1
         assert aaron_items[0]["display_name"] == "Aaron"
         assert aaron_items[0]["secondary_name"] == ""
+
+
+def test_personal_blacklist_candidate_search_scales_fast_on_3000_contacts(tmp_path: Path):
+    import time
+    from wechat_agent.cloud.blacklist import search_personal_blacklist_candidates
+
+    db_path = tmp_path / "perf_bl.sqlite3"
+    now = "2026-12-23T06:00:00.000000Z"
+    with closing(open_db(db_path)) as conn:
+        migrate(conn)
+        conn.execute(
+            "INSERT INTO accounts (account_id, display_name, created_at) VALUES (?, 'Cloud Shared', ?) ON CONFLICT DO NOTHING",
+            (CLOUD_SHARED_ACCOUNT_ID, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO cloud_users (user_id, username, password_hash, display_name, role, allowed_regions_json, active, created_at, updated_at)
+            VALUES ('u_perf', 'perf_admin', 'x', 'Perf', 'admin', '["eu","us"]', 1, ?, ?)
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO collector_accounts (collector_wxid, display_name, owner_user_id, default_region, enabled, created_at, updated_at)
+            VALUES ('wxid_col_perf', 'PerfWX', 'u_perf', 'eu', 1, ?, ?)
+            """,
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO conversations (account_id, conversation_id, kind, title, collector_wxid) VALUES (?, 'grp_big@chatroom', 'group', '三千人大群', '')",
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        )
+        conn.execute(
+            "INSERT INTO conversation_collectors (account_id, conversation_id, collector_wxid, first_seen_at, last_seen_at) VALUES (?, 'grp_big@chatroom', 'wxid_col_perf', ?, ?)",
+            (CLOUD_SHARED_ACCOUNT_ID, now, now),
+        )
+        contact_rows = [
+            (
+                CLOUD_SHARED_ACCOUNT_ID,
+                f"wxid_bulk_{i}",
+                f"商家备注_{i} (wxid_bulk_{i})",
+                "",
+                f"Nick_{i} (wxid_bulk_{i})",
+                0,
+                "merchant",
+                0,
+                "active",
+            )
+            for i in range(3000)
+        ]
+        contact_rows.append(
+            (CLOUD_SHARED_ACCOUNT_ID, "wxid_target_zhao", "gbase 赵景喜", "", "Zhao_JX", 0, "unknown", 0, "active")
+        )
+        conn.executemany(
+            """
+            INSERT INTO contacts (account_id, contact_id, remark, custom_remark, nickname, is_self, role, role_locked, identity_state)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            contact_rows,
+        )
+        conn.executemany(
+            "INSERT INTO contact_collector_remarks (collector_wxid, contact_id, remark, nickname, updated_at) VALUES ('wxid_col_perf', ?, ?, ?, ?)",
+            [(r[1], r[2], r[4], now) for r in contact_rows],
+        )
+        conn.executemany(
+            "INSERT INTO members (account_id, conversation_id, contact_id) VALUES (?, 'grp_big@chatroom', ?)",
+            [(CLOUD_SHARED_ACCOUNT_ID, r[1]) for r in contact_rows],
+        )
+        conn.commit()
+
+        t0 = time.perf_counter()
+        res = search_personal_blacklist_candidates(conn, "u_perf", target_type="contact", q="赵景喜", limit=25)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        assert len(res["items"]) == 1
+        assert res["items"][0]["target_id"] == "wxid_target_zhao"
+        assert res["items"][0]["display_name"] == "gbase 赵景喜"
+        assert res["items"][0]["secondary_name"] == "Zhao_JX"
+        assert elapsed_ms < 50.0, f"Expected <50ms SQL-pushed-down search on 3000 contacts, took {elapsed_ms:.1f}ms"

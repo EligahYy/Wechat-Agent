@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { request } from "../../api/client";
 import type { AppSettings } from "../../api/types";
@@ -52,77 +52,91 @@ const cloudSettings: AppSettings = {
   },
 };
 
-describe("v2.1.10 Streamlined Single-Row Personal Blacklist Picker", () => {
+describe("v2.1.11 Instant Loading Dropdown & Fast Personal Blacklist Picker", () => {
   beforeEach(() => {
     mockedRequest.mockReset();
   });
 
-  it("uses a single unified search row (no redundant wxid box, no empty-focus popup dump), prevents accidental Enter submit, and adds selected candidate chip", async () => {
-    mockedRequest.mockImplementation(async (url: string, init?: RequestInit) => {
+  it("opens dropdown immediately with a loading spinner on first keystroke, resolves candidates smoothly, and adds selected candidate chip", async () => {
+    let resolveCandidates: ((val: unknown) => void) | null = null;
+
+    mockedRequest.mockImplementation((url: string, init?: RequestInit) => {
       if (url === "/api/cloud/me/collector-onboarding") {
-        return {
+        return Promise.resolve({
           bind_token: "bind_123",
           server_origin: "http://127.0.0.1:8768",
           install_command: 'curl -fsSLk "http://127.0.0.1:8768/api/collector/v1/install.sh?token=bind_123" | bash',
           command_download_url: "http://127.0.0.1:8768/api/collector/v1/install.command?token=bind_123",
           collectors: cloudSettings.bound_collectors,
-        };
+        });
       }
       if (url === "/api/cloud/me/blacklist" && (!init || !init.method || init.method === "GET")) {
-        return { policy_version: 1, items: [] };
+        return Promise.resolve({ policy_version: 1, items: [] });
       }
       if (url.startsWith("/api/cloud/me/blacklist/candidates?")) {
-        return {
-          items: [
-            {
-              target_type: "contact",
-              target_id: "wxid_uncle_li",
-              display_name: "二舅",
-              secondary_name: "Li_Uncle_88",
-              subtitle: "wxid_uncle_li",
-            },
-            {
-              target_type: "contact",
-              target_id: "purejang",
-              display_name: "purejang",
-              secondary_name: "",
-              subtitle: "purejang",
-            },
-          ],
-        };
+        return new Promise((resolve) => {
+          resolveCandidates = resolve;
+        });
       }
       if (url === "/api/cloud/me/blacklist" && init?.method === "POST") {
-        return { ok: true, entry: { entry_id: "bl_new_1" } };
+        return Promise.resolve({ ok: true, entry: { entry_id: "bl_new_1" } });
       }
-      return {};
+      return Promise.resolve({});
     });
 
     render(<SettingsPage settings={cloudSettings} saving={false} onSave={async () => {}} />);
 
     const searchInput = await screen.findByLabelText("搜索黑名单联系人或群聊");
-
-    // 1. Redundant side-by-side wxid input box is removed so toolbar stays on one clean horizontal row
     expect(screen.queryByLabelText("黑名单微信ID选填")).toBeNull();
 
-    // 2. Focusing an empty input MUST NOT pop open an unfiltered dump covering existing blacklist items
+    // Focusing an empty input keeps dropdown closed
     fireEvent.focus(searchInput);
     expect(screen.queryByRole("listbox")).toBeNull();
 
-    // 3. Typing a query opens matching candidates; pressing Enter while typing MUST NOT submit raw text
+    // As soon as the user types, the dropdown MUST appear IMMEDIATELY with a visible loading spinner!
     fireEvent.change(searchInput, { target: { value: "二舅" } });
+    const listboxWhileLoading = screen.getByRole("listbox");
+    expect(listboxWhileLoading).toBeTruthy();
+    expect(listboxWhileLoading.textContent).toContain("正在搜索");
+    expect(listboxWhileLoading.querySelector(".spin")).toBeTruthy();
+
+    // Pressing Enter while searching MUST NOT submit raw text prematurely
     fireEvent.keyDown(searchInput, { key: "Enter", code: "Enter" });
     const prematurePosts = mockedRequest.mock.calls.filter(
       ([u, opts]) => u === "/api/cloud/me/blacklist" && opts?.method === "POST",
     );
     expect(prematurePosts.length).toBe(0);
 
-    // 4. Candidate option shows remark + nickname cleanly, and raw-ID-only contact does NOT duplicate its ID twice
+    // Wait for debounce to fire the candidates request, then resolve it
+    await waitFor(() => {
+      expect(resolveCandidates).not.toBeNull();
+    });
+    await act(async () => {
+      resolveCandidates?.({
+        items: [
+          {
+            target_type: "contact",
+            target_id: "wxid_uncle_li",
+            display_name: "二舅",
+            secondary_name: "Li_Uncle_88",
+            subtitle: "wxid_uncle_li",
+          },
+          {
+            target_type: "contact",
+            target_id: "purejang",
+            display_name: "purejang",
+            secondary_name: "",
+            subtitle: "purejang",
+          },
+        ],
+      });
+    });
+
     const optionBtn = await screen.findByRole("option", { name: /二舅/ });
     expect(optionBtn.textContent).toContain("Li_Uncle_88");
     const rawOnlyOption = screen.getByRole("option", { name: "purejang" });
     expect(rawOnlyOption.querySelectorAll("code").length).toBe(0);
 
-    // 5. Clicking option locks selection into a clear chip; clicking "添加黑名单" submits exact target_id + match_name
     fireEvent.click(optionBtn);
     expect(screen.getByLabelText("清除已选黑名单对象")).toBeTruthy();
 
