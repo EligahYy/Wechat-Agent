@@ -20,6 +20,7 @@ from ..services import Services
 from ..source.adapter import SourceError, WXCLIAdapter
 from ..source.probe import SourceConfig
 from ..storage.db import SCHEMA_VERSION, migrate, open_db
+from ..v2.company_links import atomic_transaction
 from ..v2.auto_pipeline import AutoPipelineCoordinator
 from .attachments import router as attachments_router
 from .cloud_auth_admin import router as cloud_auth_admin_router
@@ -51,17 +52,19 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
             repair_xml_polluted_contacts_and_messages,
         )
 
-        with closing(open_db(database_path)) as conn:
-            migrate(conn)
-            ensure_cloud_bootstrap(conn, app.state.settings)
         if app.state.settings.run_mode == "cloud":
             from ..cloud.seed_from_local import auto_seed_cloud_on_first_boot
 
-            auto_seed_cloud_on_first_boot(database_path, data_dir=app.state.settings.data_dir)
+            auto_seed_cloud_on_first_boot(database_path, settings=app.state.settings)
         with closing(open_db(database_path)) as conn:
-            repair_xml_polluted_contacts_and_messages(conn)
-            repair_false_positive_cross_region_companies(conn)
-            repair_ungrounded_company_cargo_and_shipments(conn)
+            migrate(conn)
+            ensure_cloud_bootstrap(conn, app.state.settings)
+        with closing(open_db(database_path)) as conn, atomic_transaction(conn):
+            if not conn.execute("SELECT 1 FROM cloud_meta WHERE meta_key='startup_repairs_v214'").fetchone():
+                repair_xml_polluted_contacts_and_messages(conn)
+                repair_false_positive_cross_region_companies(conn)
+                repair_ungrounded_company_cargo_and_shipments(conn)
+                conn.execute("INSERT INTO cloud_meta(meta_key,int_value) VALUES('startup_repairs_v214',1)")
         if app.state.services.auto_run:
             if app.state.settings.run_mode != "cloud":
                 app.state.worker = WorkerRuntime(

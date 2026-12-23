@@ -103,6 +103,8 @@ def test_task1_schema44_self_service_bind_bundle_and_wrong_wechat_physical_purge
         bind_tok = ob["bind_token"]
         assert bind_tok.startswith("bind_")
         assert "/api/collector/v1/install.sh?token=" in ob["install_command"]
+        assert "https://" in ob["install_command"] and "--cacert" in ob["install_command"]
+        assert "fsSLk" not in ob["install_command"]
         assert "/api/collector/v1/install.command?token=" in ob["command_download_url"]
         assert ob["collectors"] == []
 
@@ -941,6 +943,10 @@ def test_self_service_install_script_macos_bash32_utf8_and_zero_args_execution(t
         '#!/usr/bin/env python3\n'
         'import json, pathlib, sys\n'
         'cfg = pathlib.Path(sys.argv[sys.argv.index("--config") + 1])\n'
+        'if "run-once" in sys.argv:\n'
+        '    import os\n'
+        '    print(json.dumps({"status":os.getenv("TEST_STATUS","ok")}))\n'
+        '    sys.exit(int("TEST_STATUS" in os.environ))\n'
         'if "bind" in sys.argv:\n'
         '    cfg.parent.mkdir(parents=True, exist_ok=True)\n'
         '    cfg.write_text(json.dumps({"expected_wxid": "wxid_fast_bound_01", "collector_token": "col_live_123"}))\n',
@@ -963,6 +969,17 @@ def test_self_service_install_script_macos_bash32_utf8_and_zero_args_execution(t
     assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "系统管理员" in proc.stdout
     assert "wxid_fast_bound_01" in proc.stdout
+    assert "--trusted-host" not in script_text and "fsSLk" not in script_text
+    assert 'nohup "${VENV_DIR}/bin/wechat-collector"' not in script_text
+    for status in ("wx_cli_unreachable", "partial_success", "paused_account_mismatch"):
+        failed = subprocess.run(["bash"], input=script_text, env={**env, "TEST_STATUS": status},
+                                capture_output=True, text=True)
+        assert failed.returncode and "首次同步未完成" in failed.stderr
+        assert "已绑定并启动" not in failed.stdout
+    (fake_bin / "launchctl").write_text("#!/usr/bin/env bash\nexit 1\n")
+    failed = subprocess.run(["bash"], input=script_text, env=env, capture_output=True, text=True)
+    assert failed.returncode and "后台服务注册失败" in failed.stderr
+    assert "已绑定并启动" not in failed.stdout
 
 
 def test_wx_cli_server_run_subcommand_and_admin_user_delete_edit_reset(tmp_path: Path):
@@ -1026,11 +1043,11 @@ def test_wx_cli_server_run_subcommand_and_admin_user_delete_edit_reset(tmp_path:
         tok = admin_c.get("/api/cloud/me/collector-onboarding").json()["bind_token"]
         install_sh = admin_c.get(f"/api/collector/v1/install.sh?token={tok}").text
         assert "<string>serve</string>" not in install_sh
-        assert "<string>server</string>" in install_sh and "<string>run</string>" in install_sh
+        assert "<string>server</string>" in install_sh and "<string>_worker</string>" in install_sh
 
         repo_sh = (Path(__file__).resolve().parents[1] / "scripts/install-mac-collector.sh").read_text(encoding="utf-8")
         assert "<string>serve</string>" not in repo_sh
-        assert "<string>server</string>" in repo_sh and "<string>run</string>" in repo_sh
+        assert "<string>server</string>" in repo_sh and "<string>_worker</string>" in repo_sh
 
         # Create rep user -> edit regions -> reset password -> prevent self-delete -> delete rep user
         c_res = admin_c.post(
@@ -1385,7 +1402,7 @@ def test_v214_personal_blacklist_idempotent_unbind_and_wxcli_single_instance_loc
     2) Deleting a user account (`DELETE /api/cloud/admin/users/{uid}`) completely unbinds & purges their collector seat
        (no orphan disabled row), and `POST /api/cloud/me/collectors/{wxid}/unbind-purge` is idempotent (200 even if already deleted).
     3) `discover_local_wechat_candidates` & `install.sh` automatically clear existing `wx-cli` single-instance lock
-       (`error: server already running with different launch configuration`) via `wx-cli server stop` + LaunchAgent unload before bind.
+       (`error: server already running with different launch configuration`) without stopping other apps’ wx-cli workers.
     """
     db_path = tmp_path / "archive.sqlite3"
     with closing(open_db(db_path)) as conn:
@@ -1482,10 +1499,11 @@ def test_v214_personal_blacklist_idempotent_unbind_and_wxcli_single_instance_loc
         remaining_cols = admin_c.get("/api/cloud/admin/collectors").json()["items"]
         assert all(c["collector_wxid"] != "wxid_col_zhang" for c in remaining_cols)
 
-        # 3a. install.sh unloads com.temucrm.wx-cli-serve.plist and stops wx-cli server BEFORE step [3/4] bind
+        # 3a. install.sh unloads com.temucrm.wx-cli-serve.plist and stops only owned workers before binding
         admin_bind = admin_c.get("/api/cloud/me/collector-onboarding").json()["bind_token"]
         install_sh = anon_client.get(f"/api/collector/v1/install.sh?token={admin_bind}").text
-        assert install_sh.index("server stop") < install_sh.index(" bind ")
+        assert "server stop" not in install_sh
+        assert install_sh.index("stop-managed") < install_sh.index(" bind ")
 
     # 3b. discover_local_wechat_candidates self-heals when an orphan wx-cli lock rejects `server run`
     from wechat_agent.collector_daemon import cli as collector_cli
@@ -1525,6 +1543,5 @@ def test_v214_personal_blacklist_idempotent_unbind_and_wxcli_single_instance_loc
         wx_cli_base_url="http://127.0.0.1:9",
         timeout_seconds=4.0,
     )
-    assert len(cands) == 1
-    assert cands[0]["wxid"] == "wxid_unlocked_ok"
-    assert cands[0]["nickname"] == "Danil77"
+    assert not cands
+    assert lock_file.read_text() == "locked_on_9100"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # 腾讯云轻量应用服务器（2核 2GB / 40GB SSD / 3Mbps）公网 IP 一键部署脚本
-# 特性：自动挂载 2GB /swapfile 防 OOM、校验预编译 frontend/dist（严禁在 2核2G 云机执行前端打包）、支持首次启动自动载入 init_seed.sqlite3
+# 特性：自动挂载 2GB /swapfile 防 OOM、校验预编译 frontend/dist（严禁在 2核2G 云机执行前端打包）、仅在全新部署时指定单机版底库
 set -euo pipefail
+umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_DIR="$ROOT_DIR/deploy/cloud"
@@ -20,13 +21,13 @@ while [[ $# -gt 0 ]]; do
       ADMIN_USER="$2"
       shift 2
       ;;
-    --seed-db)
+    --base-db|--seed-db)
       SEED_DB="$2"
       shift 2
       ;;
     *)
       echo "未知参数: $1" >&2
-      echo "用法: bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP> [--admin-user admin] [--seed-db ./init_seed.sqlite3]" >&2
+      echo "用法: bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP> [--admin-user admin] [--base-db /path/to/archive.sqlite3]" >&2
       exit 2
       ;;
   esac
@@ -67,14 +68,36 @@ echo "==> [2/4] 初始化云端环境变量与高强度会话密钥..."
 mkdir -p "$DATA_ROOT/crm" "$DATA_ROOT/caddy_data" "$DATA_ROOT/caddy_config" "$DATA_ROOT/backups"
 chmod 700 "$DATA_ROOT/crm"
 
-if [[ ! -f "$DATA_ROOT/crm/init_seed.sqlite3.done" && ! -f "$DATA_ROOT/crm/init_seed.sqlite3" ]]; then
-  for cand_seed in "$SEED_DB" "$ROOT_DIR/init_seed.sqlite3" "$ROOT_DIR/deploy/cloud/init_seed.sqlite3"; do
-    if [[ -n "$cand_seed" && -f "$cand_seed" ]]; then
-      cp "$cand_seed" "$DATA_ROOT/crm/init_seed.sqlite3"
-      echo "已载入本地版初始化种子库 ($cand_seed)，首次启动后将自动导入并永久锁定，不再重复覆盖。"
-      break
-    fi
-  done
+# The host bind mount hides the Dockerfile's /data/crm ownership.
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown 10001:10001 "$DATA_ROOT/crm"
+fi
+if [[ -n "$SEED_DB" ]]; then
+  python3 - "$SEED_DB" "$DATA_ROOT/crm" <<'PY'
+from contextlib import closing
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+source, directory = map(Path, sys.argv[1:])
+if any(directory.glob("archive.sqlite3*")) or any(directory.glob("init_seed.sqlite3*")):
+    sys.exit("目标目录已有数据库或底库文件，已停止。升级现有服务请去掉 --base-db。")
+with tempfile.TemporaryDirectory(dir=directory) as tmp:
+    path = Path(tmp) / "archive.sqlite3"
+    with closing(sqlite3.connect(source.resolve().as_uri()+"?mode=ro", uri=True)) as src, closing(sqlite3.connect(path)) as dst:
+        src.backup(dst)
+        if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            sys.exit("底库完整性检查失败")
+        accounts = dst.execute("SELECT account_id FROM accounts").fetchall()
+        if len(accounts) != 1 or accounts[0][0] == "cloud_shared":
+            sys.exit("需要只含一个工作微信的单机版 archive.sqlite3")
+    path.chmod(0o600)
+    if os.geteuid() == 0:
+        os.chown(path, 10001, 10001)
+    os.link(path, directory / "init_seed.sqlite3")
+PY
 fi
 
 ENV_FILE="$COMPOSE_DIR/.env"
@@ -95,7 +118,7 @@ else
 fi
 
 echo "==> [3/4] 构建并启动 Docker Compose 服务 (crm-api --workers 1 + Caddy tls internal)..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_DIR/docker-compose.yml" up -d --build
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_DIR/docker-compose.yml" up -d --build --wait --wait-timeout 900
 
 echo "==> [4/4] 导出 Caddy 内置根证书..."
 CA_OUT="$DATA_ROOT/collector-ca.crt"
@@ -116,5 +139,5 @@ if [[ -n "$GENERATED_PASS" ]]; then
   echo "初始管理员账号: ${ADMIN_USER}"
   echo "初始管理员密码: ${GENERATED_PASS}  (首次登录后请立即在「设置」页修改)"
 fi
-echo "同事接入采集器: 登录网页 -> 「设置」-> 一键复制安装命令到 Mac 终端粘贴回车即可"
+echo "请先通过 SSH 安全分发 $CA_OUT 至每台 Mac 的 ~/.wechat-agent-collector/collector-ca.crt，再从设置页复制安装命令。"
 echo "=========================================================="

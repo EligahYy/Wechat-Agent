@@ -3867,6 +3867,16 @@ def push_price_card_to_unconverted(
     }
 
 
+def _has_operator_edits(company: sqlite3.Row) -> bool:
+    values = dict(company)
+    return bool(
+        values.get("name_confirmed") or values.get("stage_locked")
+        or str(values.get("manual_note") or "").strip()
+        or values.get("last_operator_event_at") or values.get("lead_source") == "manual"
+        or str(values.get("cargo_locks_json") or "{}") != "{}"
+    )
+
+
 def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> dict[str, int]:
     """Idempotent startup repair that scrubs:
     1) Legacy v41 prompt-template cargo echoes ('不锈钢餐厨刀具', '18箱 · 340KG', '德国 DTM2 / 英国', '德国卡航 16.5/kg含税')
@@ -3936,10 +3946,13 @@ def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> d
                 r_dec = classify_by_rules(c_disp) or classify_by_rules(c_copy)
                 if r_dec is None or r_dec.role not in ("platform", "provider"):
                     continue
-                bound_co_row = conn.execute(
+                bindings = conn.execute(
                     "SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?",
                     (c_acc, c_id),
-                ).fetchone()
+                ).fetchall()
+                if len(bindings) > 1:
+                    continue
+                bound_co_row = bindings[0] if bindings else None
                 can_reclassify = True
                 if bound_co_row is not None:
                     b_coid = str(bound_co_row["company_id"])
@@ -3956,19 +3969,17 @@ def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> d
                     b_protected = bool(
                         b_co is None
                         or b_mem_cnt > 1
-                        or bool(b_co["name_confirmed"])
-                        or bool(b_co["stage_locked"])
-                        or bool(str(b_co["manual_note"] or "").strip())
+                        or _has_operator_edits(b_co)
                         or conn.execute(
                             "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
                             (c_acc, b_coid),
                         ).fetchone() is not None
                         or conn.execute(
-                            "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR status = 'ordered') LIMIT 1",
+                            "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR status = 'ordered' OR field_locks_json <> '{}') LIMIT 1",
                             (c_acc, b_coid),
                         ).fetchone() is not None
                         or conn.execute(
-                            "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
+                            "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR due_snoozed_by_user=1 OR status != 'open') LIMIT 1",
                             (c_acc, b_coid),
                         ).fetchone() is not None
                         or conn.execute(
@@ -4016,19 +4027,17 @@ def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> d
             has_any_recorded = any(contact_has_recorded_messages(conn, acc_id, cid) for cid in cids)
             if not has_any_recorded:
                 has_protected = (
-                    bool(co["name_confirmed"])
-                    or bool(co["stage_locked"])
-                    or bool(str(co["manual_note"] or "").strip())
+                    _has_operator_edits(co)
                     or conn.execute(
                         "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
                         (acc_id, co_id),
                     ).fetchone() is not None
                     or conn.execute(
-                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR status = 'ordered') LIMIT 1",
+                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR status = 'ordered' OR field_locks_json <> '{}') LIMIT 1",
                         (acc_id, co_id),
                     ).fetchone() is not None
                     or conn.execute(
-                        "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR reason = '手动标记商家，待首轮破冰触达') LIMIT 1",
+                        "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND (source = 'manual' OR due_snoozed_by_user=1 OR status != 'open' OR reason = '手动标记商家，待首轮破冰触达') LIMIT 1",
                         (acc_id, co_id),
                     ).fetchone() is not None
                     or conn.execute(
@@ -4066,7 +4075,7 @@ def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> d
                 SELECT td.todo_id, td.title, td.reason, COALESCE(m.body, '') AS ev_body
                 FROM company_todos td
                 LEFT JOIN messages m ON m.account_id = td.account_id AND m.message_id = td.evidence_msg_id
-                WHERE td.account_id = ? AND td.company_id = ? AND td.status = 'open' AND td.source = 'ai'
+                WHERE td.account_id = ? AND td.company_id = ? AND td.status = 'open' AND td.source = 'ai' AND td.due_snoozed_by_user=0
                 """,
                 (acc_id, co_id),
             ).fetchall()
@@ -4333,11 +4342,11 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
     r"""Idempotent startup cleanup for false-positive `lead_source='cross_region'` companies:
     - Previously, generic freight words (`海卡`, `快船`, `正班船`, `以星`), case-insensitive `ORD\d+` matches,
       or shorthand `FH...` numbers caused pure EU chats to spawn bogus `region='us'` (`美区 GLO`) cross-region leads.
-    - For any unedited `lead_source='cross_region'` company (0 manual locks, notes, shops, manual shipments/todos, or logs),
+    - For any unedited `lead_source='cross_region'` company (0 manual locks, notes, shops, shipments/todos, or logs),
       we re-verify all bound-contact messages and company text fields with the hardened `detect_cross_region_signals`.
     - If `co.region` has 0 genuine signals:
       * If the contact has no company in the opposite region AND opposite-region signals exist, migrate it back to `native` in the opposite region.
-      * Otherwise (the contact already has its real `eu` company, or 0 regional signals exist), delete the polluted duplicate cleanly.
+      * Remove only empty duplicates with all contacts represented by one native company.
     """
     from ..cloud.regions import detect_cross_region_signals, normalize_region
 
@@ -4367,42 +4376,13 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
             reg = normalize_region(str(co["region"] or "eu"))
             opp_reg = "eu" if reg == "us" else "us"
 
-            is_protected = bool(
-                bool(co["name_confirmed"])
-                or bool(co["stage_locked"])
-                or bool(str(co["manual_note"] or "").strip())
-                or (
-                    "company_shops" in existing_tables
-                    and conn.execute(
-                        "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
-                        (acc_id, co_id),
-                    ).fetchone()
-                    is not None
-                )
-                or (
-                    "company_shipments" in existing_tables
-                    and conn.execute(
-                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
-                        (acc_id, co_id),
-                    ).fetchone()
-                    is not None
-                )
-                or (
-                    "company_todos" in existing_tables
-                    and conn.execute(
-                        "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
-                        (acc_id, co_id),
-                    ).fetchone()
-                    is not None
-                )
-                or (
-                    "company_logs" in existing_tables
-                    and conn.execute(
-                        "SELECT 1 FROM company_logs WHERE account_id = ? AND company_id = ? LIMIT 1",
-                        (acc_id, co_id),
-                    ).fetchone()
-                    is not None
-                )
+            is_protected = _has_operator_edits(co) or co["name_evidence_msg_id"] or any(
+                conn.execute(
+                    f"SELECT 1 FROM {table} WHERE account_id=? AND company_id=? LIMIT 1",
+                    (acc_id, co_id),
+                ).fetchone()
+                for table in ("company_shops", "company_shipments", "company_todos", "company_logs",
+                              "company_merge_suggestions") if table in existing_tables
             )
             if is_protected:
                 continue
@@ -4418,6 +4398,9 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
             prim_cid = str(co["primary_contact_id"] or "").strip()
             if prim_cid and prim_cid not in cids:
                 cids.append(prim_cid)
+
+            if len(cids) != 1:
+                continue
 
             detected: set[str] = set()
             for field_name in ("target_markets", "rolling_memory", "latest_quote_summary", "blocker_note"):
@@ -4474,12 +4457,13 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
                 )
                 migrated += 1
             else:
-                for child_tbl in ("company_todos", "company_shipments", "company_merge_suggestions", "company_contacts"):
-                    if child_tbl in existing_tables:
-                        conn.execute(
-                            f'DELETE FROM "{child_tbl}" WHERE account_id = ? AND company_id = ?',
-                            (acc_id, co_id),
-                        )
+                # Missing regional signals alone cannot establish that a row is disposable.
+                if not conn.execute(
+                    """SELECT 1 FROM company_contacts cc JOIN companies c USING(account_id, company_id)
+                       WHERE cc.account_id=? AND cc.region=? AND cc.contact_id=?
+                         AND c.lead_source != 'cross_region'""", (acc_id, opp_reg, cids[0])
+                ).fetchone():
+                    continue
                 conn.execute(
                     "DELETE FROM companies WHERE account_id = ? AND company_id = ?",
                     (acc_id, co_id),
@@ -4623,7 +4607,7 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
             sug_expr = f"COALESCE({sug_col}, '')" if sug_col else "''"
             for r in conn.execute(
                 f"""
-                SELECT account_id, company_id, company_name, {sug_expr} AS sug_val, primary_contact_id
+                SELECT account_id, company_id, company_name, name_confirmed, {sug_expr} AS sug_val, primary_contact_id
                 FROM companies
                 WHERE company_name LIKE '%<%' OR company_name LIKE '%&lt;%'
                    OR {sug_expr} LIKE '%<%' OR {sug_expr} LIKE '%&lt;%'
@@ -4635,7 +4619,7 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
                 sname = str(r["sug_val"] or "")
                 new_sname = "" if is_wechat_xml_payload(sname) else sname
                 new_cname = cname
-                if is_wechat_xml_payload(cname):
+                if not r["name_confirmed"] and is_wechat_xml_payload(cname):
                     pcid = str(r["primary_contact_id"] or "")
                     fallback_name = pcid or co_id
                     if pcid and "contacts" in existing_tables:
@@ -4678,7 +4662,7 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
                 )
                 AND body NOT LIKE '{%}'
                 """
-            ).fetchall():
+            ):
                 b_val = str(r["body"] or "")
                 if not is_wechat_xml_payload(b_val):
                     continue
@@ -4699,7 +4683,14 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
                 if new_kind == orig_kind and final_body == b_val and new_reply_to == r["reply_to"]:
                     continue
                 conn.execute(
-                    "UPDATE messages SET kind = ?, body = ?, reply_to = ? WHERE account_id = ? AND message_id = ?",
+                    """INSERT INTO message_revisions
+                       (account_id,message_id,revision,source_revision,sender_id,sent_at,kind,body,reply_to,raw_json)
+                       SELECT account_id,message_id,revision,source_revision,sender_id,sent_at,kind,body,reply_to,raw_json
+                       FROM messages WHERE account_id=? AND message_id=?""",
+                    (r["account_id"], r["message_id"]),
+                )
+                conn.execute(
+                    "UPDATE messages SET revision=revision+1, kind = ?, body = ?, reply_to = ? WHERE account_id = ? AND message_id = ?",
                     (new_kind, final_body, new_reply_to, r["account_id"], mid_str),
                 )
                 messages_cleaned += 1

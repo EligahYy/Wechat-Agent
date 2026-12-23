@@ -5,6 +5,8 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import gzip
+import hashlib
+import ssl
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -221,10 +223,37 @@ def normalize_wx_wire_message_for_cloud(raw: dict[str, Any]) -> CollectorMessage
 
 
 
+def cloud_tls(base_url: str, ca_cert_path: Path | None, transport=None) -> ssl.SSLContext:
+    url = urlparse(base_url)
+    if url.scheme != "https" and not (url.scheme == "http" and (
+        url.hostname in {"127.0.0.1", "::1", "localhost"} or isinstance(transport, (httpx.ASGITransport, httpx.MockTransport))
+    )):
+        raise ValueError("collector_requires_https")
+    ctx = ssl.create_default_context()
+    if ca_cert_path:
+        ctx.load_verify_locations(cafile=str(Path(ca_cert_path).expanduser()))
+    return ctx
+
+
+def signal_owned_process(pid: int, command: str, sig: int) -> bool:
+    """PID files can outlive their process. Verify the command and scoped path at each signal."""
+    if pid <= 1 or pid == os.getpid():
+        return False
+    try:
+        result = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
+                                capture_output=True, text=True, timeout=2, check=True)
+        if f" {command} " not in f" {result.stdout.strip()} ":
+            return False
+        os.kill(pid, sig)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def terminate_collector_wx_cli_workers(collector_home: Path, wx_cli_bin: Path | None = None) -> None:
-    """Stop any managed foreground `wx-cli server _worker` (via `wx-cli.pid` and `wx-runtime/state.json`)
-    as well as any legacy global-singleton `wx-cli server run` orphan (`wx-cli server stop`).
-    """
+    """Stop only the worker launched with this collector's private runtime root."""
+    if not wx_cli_bin:
+        return
     home_p = Path(collector_home).expanduser()
     candidate_pids: list[int] = []
 
@@ -248,11 +277,8 @@ def terminate_collector_wx_cli_workers(collector_home: Path, wx_cli_bin: Path | 
             pass
 
     for pid in candidate_pids:
-        if pid == os.getpid():
-            continue
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
+        command = f"{wx_cli_bin} server _worker --runtime-root {home_p / 'wx-runtime'}"
+        if not signal_owned_process(pid, command, signal.SIGTERM):
             continue
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
@@ -264,29 +290,7 @@ def terminate_collector_wx_cli_workers(collector_home: Path, wx_cli_bin: Path | 
                 break
             time.sleep(0.05)
         else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-    for f in (pid_file, rt_state_file):
-        try:
-            if f.is_file():
-                f.unlink()
-        except OSError:
-            pass
-
-    if wx_cli_bin and Path(wx_cli_bin).is_file() and os.access(wx_cli_bin, os.X_OK):
-        try:
-            subprocess.run(
-                [str(wx_cli_bin), "server", "stop"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5.0,
-                check=False,
-            )
-        except Exception:
-            pass
+            signal_owned_process(pid, command, signal.SIGKILL)
 
 
 def discover_default_wx_cli_binary() -> Path | None:
@@ -355,11 +359,7 @@ class CollectorDaemon:
         )
 
     def _build_cloud_client(self) -> httpx.AsyncClient:
-        verify: bool | str = False
-        if self.config.ca_cert_path and Path(self.config.ca_cert_path).is_file():
-            verify = str(self.config.ca_cert_path)
-        elif self._cloud_transport is not None:
-            verify = True
+        verify = cloud_tls(self.config.cloud_base_url, self.config.ca_cert_path, self._cloud_transport)
         return httpx.AsyncClient(
             base_url=self.config.cloud_base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {self.config.collector_token}"},
@@ -608,6 +608,9 @@ class CollectorDaemon:
             items = data.get("items") or []
             out.extend(items)
             paging = data.get("paging") or {}
+            if path.endswith("/sessions") and ((data.get("stats") or {}).get("shard_warnings")
+                    or (data.get("stats") or {}).get("skipped") or (not items and paging.get("has_more"))):
+                raise ValueError("incomplete_session_page")
             if not paging.get("has_more") or not items:
                 break
             offset += len(items)
@@ -759,8 +762,9 @@ class CollectorDaemon:
 
             try:
                 # 2. Pre-first-sync local_blacklist.txt registration (zero personal leakage before sync starts)
-                if self.state_db.get_meta("local_blacklist_registered", "0") != "1":
-                    local_items = parse_local_blacklist_file(self.config.local_blacklist_path)
+                local_items = parse_local_blacklist_file(self.config.local_blacklist_path)
+                fingerprint = hashlib.sha256(json.dumps(local_items, sort_keys=True).encode()).hexdigest()
+                if self.state_db.get_meta("local_blacklist_registered") != fingerprint:
                     if local_items:
                         reg_resp = await cloud_client.post(
                             "/api/collector/v1/blacklist/register",
@@ -769,7 +773,7 @@ class CollectorDaemon:
                         if reg_resp.status_code == 409:
                             return {"status": "paused_account_mismatch", "pushed_messages": 0}
                         reg_resp.raise_for_status()
-                    self.state_db.set_meta("local_blacklist_registered", "1")
+                    self.state_db.set_meta("local_blacklist_registered", fingerprint)
 
                 # 3. Cloud heartbeat: check account-mismatch circuit breaker, blacklist policy & resync tasks
                 hb_resp = await cloud_client.post(
@@ -809,18 +813,14 @@ class CollectorDaemon:
                 bl_contacts, bl_groups, bl_names = self.state_db.load_blacklist_sets()
 
                 pending_resync = hb_data.get("pending_resync_targets") or []
-                resync_task_ids: list[str] = []
-                full_history_resync = False
+                targets = {}
                 for task in pending_resync:
                     tid = str(task.get("target_id") or "").strip()
                     task_id = str(task.get("task_id") or "").strip()
-                    if tid == "*":
-                        self.state_db.reset_all_cursors()
-                        full_history_resync = True
-                    elif tid:
-                        self.state_db.reset_conversation_cursor(tid)
-                    if task_id:
-                        resync_task_ids.append(task_id)
+                    if tid and task_id:
+                        targets[task_id] = tid
+                        self.state_db.start_resync(task_id, tid)
+                completed: set[str] = set()
 
                 # 4. Read local contacts, groups, and sessions; tolerate WeChat 4.2.1 partial endpoint errors gracefully
                 cur_gen = (
@@ -935,7 +935,7 @@ class CollectorDaemon:
                 # 5. Scan new messages per conversation (applying 30-day lookback cutoff on initial scan).
                 now_ts = int(time.time())
                 raw_lookback = int(self.config.initial_lookback_days)
-                if full_history_resync or raw_lookback <= 0:
+                if "*" in targets.values() or raw_lookback <= 0:
                     initial_cutoff_ts = 0
                 else:
                     initial_cutoff_ts = now_ts - raw_lookback * 86400
@@ -954,6 +954,7 @@ class CollectorDaemon:
                             else (0, 0, 0)
                         )
                         is_initial_scan = cur is None
+                        cutoff = 0 if conv.conversation_id in targets.values() else initial_cutoff_ts
                         prefetched_data: dict[str, Any] | None = None
 
                         while True:
@@ -977,6 +978,9 @@ class CollectorDaemon:
 
                             page_items = m_data.get("items") or []
                             paging = m_data.get("paging") or {}
+                            stats = m_data.get("stats") or {}
+                            if stats.get("skipped") or stats.get("shard_warnings") or (not page_items and paging.get("has_more")):
+                                raise ValueError("incomplete_message_page")
                             if not page_items:
                                 break
 
@@ -988,13 +992,13 @@ class CollectorDaemon:
                                 and int(paging.get("total") or 0) > self.config.page_limit * 2
                             ):
                                 p0_last_ct = _normalize_unix_seconds(page_items[-1].get("create_time"))
-                                if 0 < p0_last_ct < initial_cutoff_ts:
+                                if 0 < p0_last_ct < cutoff:
                                     jumped_off, jumped_data, skipped_key = await self._binary_jump_initial_scan_page(
                                         wx_client,
                                         conv.conversation_id,
                                         total_messages=int(paging["total"]),
                                         now_ts=now_ts,
-                                        initial_cutoff_ts=initial_cutoff_ts,
+                                        initial_cutoff_ts=cutoff,
                                     )
                                     last_key = max(last_key, skipped_key)
                                     if jumped_data is None:
@@ -1022,7 +1026,7 @@ class CollectorDaemon:
                                 if cur is not None and key <= last_key:
                                     continue
                                 new_last_key = max(new_last_key, key)
-                                if is_initial_scan and c_time > 0 and c_time < initial_cutoff_ts:
+                                if is_initial_scan and c_time > 0 and c_time < cutoff:
                                     continue
                                 norm_item = normalize_wx_wire_message_for_cloud(raw_msg)
                                 if norm_item is not None:
@@ -1110,32 +1114,40 @@ class CollectorDaemon:
                             )
                             if not paging.get("has_more"):
                                 break
+                        completed.add(conv.conversation_id)
                     except Exception as conv_exc:
                         failed_conversations += 1
-                        last_conv_err = f"{conv.conversation_id}: {conv_exc}"
+                        last_conv_err = type(conv_exc).__name__
                         continue
 
                 # 6. Acknowledge completed resync tasks
                 acked_count = 0
+                resync_task_ids = [
+                    task_id for task_id, target in targets.items()
+                    if target in completed or (target == "*" and completed and not failed_conversations)
+                ]
                 if resync_task_ids:
                     ack_resp = await cloud_client.post(
                         "/api/collector/v1/resync-ack",
                         json={"task_ids": resync_task_ids},
                     )
                     ack_resp.raise_for_status()
-                    acked_count = int(ack_resp.json().get("acked_count") or len(resync_task_ids))
+                    acked_count = int(ack_resp.json().get("acked_count", 0))
 
-                if failed_conversations > 0 and total_pushed == 0 and last_conv_err:
+                pending = len(targets) - acked_count
+                status = "ok"
+                if failed_conversations or pending:
+                    status = "partial_success" if completed else "failed"
                     await self._report_diagnostic_heartbeat(
                         cloud_client,
                         active_wxid=active_wxid,
                         wechat_unlocked=True,
                         wx_cli_reachable=True,
-                        last_error=f"会话读取失败 ({failed_conversations} 个): {last_conv_err}",
+                        last_error=f"失败会话 {failed_conversations}，待补采任务 {pending} {last_conv_err}",
                     )
 
                 return {
-                    "status": "ok",
+                    "status": status,
                     "active_wxid": active_wxid,
                     "scanned_conversations": len(conversations_to_scan),
                     "failed_conversations": failed_conversations,

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 一键部署半托头程CRM Mac 纯文本静默采集器（兼容 macOS 微信 4.1.7+ / 4.2.x+ + LaunchAgent 开机自启）
 set -euo pipefail
+umask 077
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CLOUD_SERVER=""
@@ -101,7 +102,9 @@ TXT
   fi
 fi
 
-if [[ -n "$CA_CERT_PATH" && -f "$CA_CERT_PATH" ]]; then
+if [[ -z "$CA_CERT_PATH" && -f "$COLLECTOR_HOME/collector-ca.crt" ]]; then
+  CA_CERT_PATH="$COLLECTOR_HOME/collector-ca.crt"
+elif [[ -n "$CA_CERT_PATH" && ! "$CA_CERT_PATH" -ef "$COLLECTOR_HOME/collector-ca.crt" ]]; then
   cp "$CA_CERT_PATH" "$COLLECTOR_HOME/collector-ca.crt"
   CA_CERT_PATH="$COLLECTOR_HOME/collector-ca.crt"
 fi
@@ -114,9 +117,7 @@ if [[ -n "$BIND_TOKEN" ]]; then
   echo "==> [3/5] 按微信昵称选择要绑定的工作微信并自动关联云端账号..."
   launchctl unload "$HOME/Library/LaunchAgents/com.temucrm.wechat-collector.plist" >/dev/null 2>&1 || true
   launchctl unload "$HOME/Library/LaunchAgents/com.temucrm.wx-cli-serve.plist" >/dev/null 2>&1 || true
-  if [[ -n "$WX_CLI_BIN" && -x "$WX_CLI_BIN" ]]; then
-    "$WX_CLI_BIN" server stop >/dev/null 2>&1 || true
-  fi
+  "$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" stop-managed --wx-cli-bin "$WX_CLI_BIN"
   BIND_ARGS=(--server "$CLOUD_SERVER" --bind-token "$BIND_TOKEN" --wx-port "$WX_CLI_PORT" --blacklist-file "$LOCAL_BLACKLIST_PATH")
   if [[ -n "$WX_CLI_BIN" ]]; then
     BIND_ARGS+=(--wx-cli-bin "$WX_CLI_BIN")
@@ -132,18 +133,20 @@ if [[ -n "$BIND_TOKEN" ]]; then
 else
   echo "==> [3/5] 写入加密权限配置文件 $COLLECTOR_HOME/config.json ..."
   "$VENV_DIR/bin/python" - "$CONFIG_JSON" "$CLOUD_SERVER" "$COLLECTOR_TOKEN" "$WX_CLI_PORT" "$CA_CERT_PATH" "$LOCAL_BLACKLIST_PATH" <<'PY'
+import hashlib
 import json
 from pathlib import Path
 import sys
 
 cfg_path = Path(sys.argv[1])
+scope = hashlib.sha256(json.dumps(sys.argv[2:4]).encode()).hexdigest()[:32]
 payload = {
     "cloud_base_url": sys.argv[2].rstrip("/"),
     "collector_token": sys.argv[3],
     "wx_cli_base_url": f"http://127.0.0.1:{sys.argv[4]}",
     "ca_cert_path": sys.argv[5],
     "local_blacklist_path": sys.argv[6],
-    "state_db_path": str(cfg_path.parent / "collector_state.sqlite3"),
+    "state_db_path": str(cfg_path.parent / f"collector_state_{scope}.sqlite3"),
     "initial_lookback_days": 0,
 }
 cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -153,7 +156,7 @@ fi
 
 echo "==> [4/5] 注册 macOS LaunchAgent 后台守护服务..."
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
-mkdir -p "$LAUNCH_AGENTS_DIR"
+mkdir -p "$LAUNCH_AGENTS_DIR" "$COLLECTOR_HOME/wx-runtime"
 
 WX_PLIST="$LAUNCH_AGENTS_DIR/com.temucrm.wx-cli-serve.plist"
 WX_ACCOUNT_XML=""
@@ -173,7 +176,9 @@ if [[ -n "$WX_CLI_BIN" && -x "$WX_CLI_BIN" ]]; then
   <array>
     <string>${WX_CLI_BIN}</string>
     <string>server</string>
-    <string>run</string>
+    <string>_worker</string>
+    <string>--runtime-root</string>
+    <string>${COLLECTOR_HOME}/wx-runtime</string>
     <string>--host</string>
     <string>127.0.0.1</string>
     <string>--port</string>
@@ -226,7 +231,7 @@ if command -v launchctl >/dev/null 2>&1; then
   launchctl unload "$COLLECTOR_PLIST" >/dev/null 2>&1 || true
   if [[ -f "$WX_PLIST" ]]; then
     launchctl unload "$WX_PLIST" >/dev/null 2>&1 || true
-    launchctl load -w "$WX_PLIST" || true
+    launchctl load -w "$WX_PLIST"
     for _ in $(seq 1 30); do
       if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${WX_CLI_PORT}/api/v1/health" >/dev/null 2>&1; then
         break
@@ -237,9 +242,14 @@ if command -v launchctl >/dev/null 2>&1; then
 fi
 
 echo "==> [5/5] 执行首次连通性与全量历史会话同步..."
-"$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" run-once || true
-
-if command -v launchctl >/dev/null 2>&1; then
-  launchctl load -w "$COLLECTOR_PLIST" || true
+sync_rc=0
+"$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" run-once || sync_rc=$?
+if ! launchctl load -w "$COLLECTOR_PLIST" || ! launchctl list com.temucrm.wechat-collector >/dev/null; then
+  echo "后台服务注册失败，请检查 LaunchAgent" >&2
+  exit 1
+fi
+if [[ "$sync_rc" != 0 ]]; then
+  echo "首次同步未完成，后台将定期重试，请查看 $COLLECTOR_HOME/logs" >&2
+  exit 1
 fi
 echo "部署完成！后台采集日志位于: $COLLECTOR_HOME/logs/collector.out.log"

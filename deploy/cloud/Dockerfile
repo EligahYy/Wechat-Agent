@@ -32,7 +32,7 @@ RUN useradd --create-home --uid 10001 crm \
 USER crm
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=14m --retries=3 \
   CMD curl -fsS http://127.0.0.1:8000/api/health || exit 1
 
 # 强制单 Worker 进程（SQLite WAL 零写锁争用 + 常驻内存控制在 ~180MB）

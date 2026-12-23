@@ -89,7 +89,7 @@ class CollectorStateDB:
                 last_offset=int(row["last_offset"]),
                 last_sort_seq=int(row["last_sort_seq"]),
                 last_create_time=int(row["last_create_time"]),
-                last_server_id=int(row["last_server_id"]),
+                last_server_id=int(row["last_server_id"]) % (1 << 64),
             )
 
     def save_cursor(
@@ -120,10 +120,24 @@ class CollectorStateDB:
                     int(last_offset),
                     int(last_sort_seq),
                     int(last_create_time),
-                    int(last_server_id),
+                    # Preserve all 64 bits in existing SQLite INTEGER columns.
+                    last_server_id if last_server_id < 1 << 63 else last_server_id - (1 << 64),
                     now,
                 ),
             )
+
+    def start_resync(self, task_id: str, target: str) -> None:
+        """Reset only once. Retries after network or acknowledgement errors resume saved pages."""
+        with self._connect() as conn:
+            first = conn.execute(
+                "INSERT OR IGNORE INTO collector_meta(key,value) VALUES(?,?)",
+                (f"resync:{task_id}", target),
+            ).rowcount
+            if first:
+                if target == "*":
+                    conn.execute("DELETE FROM conversation_cursors")
+                else:
+                    conn.execute("DELETE FROM conversation_cursors WHERE conversation_id=?", (target,))
 
     def reset_conversation_cursor(self, target_id: str) -> None:
         tid = (target_id or "").strip()

@@ -212,6 +212,7 @@ export function SettingsPage({
   const fetchBlacklistCandidates = useCallback(
     async (typeVal: "contact" | "group", queryVal: string) => {
       if (!isCloudMode) return;
+      const seq = ++blSearchReqSeqRef.current;
       const trimmed = queryVal.trim();
       const cacheKey = `${typeVal}:${trimmed.toLowerCase()}`;
       const cached = blQueryCacheRef.current.get(cacheKey);
@@ -221,7 +222,6 @@ export function SettingsPage({
         setBlActiveIdx((prev) => (prev >= 0 && prev < cached.length ? prev : -1));
         return;
       }
-      const seq = ++blSearchReqSeqRef.current;
       setBlSearchLoading(true);
       try {
         const qs = new URLSearchParams({
@@ -251,7 +251,12 @@ export function SettingsPage({
   );
 
   useEffect(() => {
-    if (!isCloudMode || !blSearchOpen || blSelectedCand) return;
+    // Invalidate before every early return, including cache hits and closing the menu.
+    blSearchReqSeqRef.current += 1;
+    if (!isCloudMode || !blSearchOpen || blSelectedCand || !active) {
+      setBlSearchLoading(false);
+      return;
+    }
     const trimmed = blMatchName.trim();
     const cacheKey = `${blType}:${trimmed.toLowerCase()}`;
     const cached = blQueryCacheRef.current.get(cacheKey);
@@ -260,6 +265,7 @@ export function SettingsPage({
       setBlSearchLoading(false);
       return;
     }
+    setBlCandidates([]);
     setBlSearchLoading(true);
     if (blDebounceTimerRef.current) {
       clearTimeout(blDebounceTimerRef.current);
@@ -273,7 +279,7 @@ export function SettingsPage({
         blDebounceTimerRef.current = null;
       }
     };
-  }, [isCloudMode, blSearchOpen, blSelectedCand, blType, blMatchName, fetchBlacklistCandidates]);
+  }, [active, isCloudMode, blSearchOpen, blSelectedCand, blType, blMatchName, fetchBlacklistCandidates]);
 
   useEffect(() => {
     if (!blSearchOpen) return;
@@ -858,6 +864,7 @@ export function SettingsPage({
                     }}
                     onChange={(e) => {
                       const val = e.target.value;
+                      blSearchReqSeqRef.current += 1;
                       setBlMatchName(val);
                       setBlActiveIdx(-1);
                       const trimmed = val.trim();
@@ -870,10 +877,10 @@ export function SettingsPage({
                           setBlCandidates(cached);
                           setBlSearchLoading(false);
                         } else {
+                          setBlCandidates([]);
                           setBlSearchLoading(true);
                         }
                       } else {
-                        blSearchReqSeqRef.current += 1;
                         setBlSearchOpen(false);
                         setBlSearchLoading(false);
                         setBlCandidates([]);

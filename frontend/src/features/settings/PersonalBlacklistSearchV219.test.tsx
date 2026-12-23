@@ -158,3 +158,28 @@ describe("v2.1.11 Instant Loading Dropdown & Fast Personal Blacklist Picker", ()
     });
   });
 });
+
+it("ignores a delayed response after switching back to cached results", async () => {
+  let replyB!: (value: unknown) => void;
+  const row = (name: string) => ({
+    items: [{ target_id: "wxid_" + name, target_type: "contact", display_name: name, secondary_name: "", subtitle: name }],
+  });
+  mockedRequest.mockImplementation((url: string) => {
+    if (url.includes("/candidates?")) {
+      return url.includes("q=Alice") ? Promise.resolve(row("Alice")) : new Promise(resolve => { replyB = resolve; });
+    }
+    return Promise.resolve({ items: [], collectors: cloudSettings.bound_collectors });
+  });
+  render(<SettingsPage settings={cloudSettings} saving={false} onSave={async () => {}} />);
+  const input = await screen.findByLabelText("搜索黑名单联系人或群聊");
+  const type = (value: string) => fireEvent.change(input, { target: { value } });
+  type("Alice");
+  await screen.findByRole("option", { name: /Alice/ });
+  type("Bob");
+  expect(screen.queryByRole("option", { name: /Alice/ })).toBeNull();
+  await waitFor(() => expect(replyB).toBeDefined());
+  type("Alice");
+  await act(async () => { replyB(row("Bob")); });
+  expect(input).toHaveValue("Alice");
+  expect(screen.getByRole("listbox")).toHaveTextContent("Alice");
+});

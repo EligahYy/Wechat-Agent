@@ -1,9 +1,12 @@
 """Account-scoped configuration and explicitly requested connection checks."""
 import asyncio
+import logging
 from contextlib import closing
+from functools import partial
 import sqlite3
 import time
 from uuid import uuid4
+from anyio import from_thread
 from fastapi import APIRouter,Request,Query
 from pydantic import BaseModel,ConfigDict,Field,StrictInt
 from ..accounts import authorize_account
@@ -50,9 +53,9 @@ def put_model(request:Request,body:ModelSettingsUpdate):
             coord = getattr(request.app.state, 'auto_pipeline', None)
             if coord is not None and coord.is_enabled(body.account_id):
                 try:
-                    coord.trigger_tick(body.account_id, force=True, manual=False)
+                    from_thread.run_sync(partial(coord.trigger_tick, body.account_id, force=True, manual=False))
                 except Exception:
-                    pass
+                    logging.getLogger(__name__).exception('Model settings saved but pipeline scheduling failed')
         return res
     except ModelCallError as error:raise OperationError(error.code,503) from None
     except sqlite3.Error:raise OperationError('model_settings_write_failed',503) from None

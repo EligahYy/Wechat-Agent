@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import shlex
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -28,6 +29,7 @@ from ..cloud.auth import (
 from ..cloud.regions import VALID_REGIONS, normalize_region
 from ..storage.db import open_existing_db
 from ..v2.company_links import atomic_transaction
+from .cloud_collector import collector_origin
 
 router = APIRouter()
 
@@ -341,11 +343,11 @@ def admin_create_or_update_collector(
             )
         except ValueError as exc:
             return JSONResponse(status_code=400, content={"code": str(exc), "message": "采集器配置无效", "details": {}})
-    base_url = str(request.base_url).rstrip("/")
+    base_url = collector_origin(request)
     return {
         "collector": col,
         "raw_token": raw_tok,
-        "install_command": f"bash scripts/install-mac-collector.sh --server {base_url} --token {raw_tok}",
+        "install_command": f"bash scripts/install-mac-collector.sh --server {shlex.quote(base_url)} --token {raw_tok}",
     }
 
 
@@ -398,11 +400,11 @@ def admin_rotate_collector_token(
             enabled=bool(existing["enabled"]),
             rotate_token=True,
         )
-    base_url = str(request.base_url).rstrip("/")
+    base_url = collector_origin(request)
     return {
         "collector": col,
         "raw_token": raw_tok,
-        "install_command": f"bash scripts/install-mac-collector.sh --server {base_url} --token {raw_tok}",
+        "install_command": f"bash scripts/install-mac-collector.sh --server {shlex.quote(base_url)} --token {raw_tok}",
     }
 
 
@@ -463,12 +465,13 @@ def admin_remove_blacklist(
 
 
 
-def _resolve_public_origin(request: Request) -> str:
-    fwd_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
-    fwd_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
-    if fwd_proto and fwd_host:
-        return f"{fwd_proto}://{fwd_host}".rstrip("/")
-    return str(request.base_url).rstrip("/")
+def _installer_command(url: str) -> str:
+    return (
+        '(set -e; ca="$HOME/.wechat-agent-collector/collector-ca.crt"; '
+        'set --; if [ -f "$ca" ]; then set -- --cacert "$ca"; fi; '
+        'script=$(mktemp); trap \'rm -f "$script"\' EXIT; '
+        f'curl -fsS "$@" {shlex.quote(url)} -o "$script" && bash "$script")'
+    )
 
 
 @router.get("/api/cloud/me/collector-onboarding")
@@ -481,14 +484,14 @@ def me_get_collector_onboarding(
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         bind_tok = get_or_create_user_bind_token(conn, user.user_id, rotate=False)
         collectors = list_user_collector_accounts(conn, user.user_id)
-    origin = _resolve_public_origin(request)
+    origin = collector_origin(request)
     install_sh_url = f"{origin}/api/collector/v1/install.sh?token={bind_tok}"
     command_url = f"{origin}/api/collector/v1/install.command?token={bind_tok}"
     return {
         "bind_token": bind_tok,
         "server_origin": origin,
         "install_url": install_sh_url,
-        "install_command": f'curl -fsSLk "{install_sh_url}" | bash',
+        "install_command": _installer_command(install_sh_url),
         "command_download_url": command_url,
         "collectors": collectors,
     }
@@ -503,14 +506,14 @@ def me_rotate_collector_bind_token(
 
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         bind_tok = get_or_create_user_bind_token(conn, user.user_id, rotate=True)
-    origin = _resolve_public_origin(request)
+    origin = collector_origin(request)
     install_sh_url = f"{origin}/api/collector/v1/install.sh?token={bind_tok}"
     command_url = f"{origin}/api/collector/v1/install.command?token={bind_tok}"
     return {
         "bind_token": bind_tok,
         "server_origin": origin,
         "install_url": install_sh_url,
-        "install_command": f'curl -fsSLk "{install_sh_url}" | bash',
+        "install_command": _installer_command(install_sh_url),
         "command_download_url": command_url,
     }
 

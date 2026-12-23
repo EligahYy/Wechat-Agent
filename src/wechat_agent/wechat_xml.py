@@ -10,11 +10,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 
 _LEADING_WIRE_XML_RE = re.compile(
-    r"^\s*(?:[\w@.\-]+:\s*)?<(?:\?xml\b|msg\b|appmsg\b|sysmsg\b|voicemsg\b|videomsg\b|emoji\b|location\b|img\b|msgsource\b)",
-    re.IGNORECASE,
-)
-_EMBEDDED_WIRE_XML_RE = re.compile(
-    r"(?:<(?:appmsg\b|/appmsg>|refermsg\b|/refermsg>|msgsource>|/msgsource>|appattach>|/appattach>|svrid>\d+</svrid>|emoticonmd5>)|&lt;msgsource&gt;|\bsdkver\s*=\s*[\"'])",
+    r"^\s*(?:[A-Za-z0-9_@.\-]+:\s*)?(?:<\?xml\b[^>]*\?>\s*)?<(?:msg\b|appmsg\b|sysmsg\b|voicemsg\b|videomsg\b|emoji\b|location\b|img\b|msgsource\b)",
     re.IGNORECASE,
 )
 _SVRID_RE = re.compile(r"<svrid>\s*(\d+)\s*</svrid>", re.IGNORECASE)
@@ -33,11 +29,7 @@ def is_wechat_xml_payload(value: str | None) -> bool:
     # Structured JSON envelopes (`{"Quote": {"raw_xml": "..."}}`) are already parsed JSON, not raw XML.
     if s.startswith("{") and s.endswith("}"):
         return False
-    if _LEADING_WIRE_XML_RE.match(s):
-        return True
-    if _EMBEDDED_WIRE_XML_RE.search(s):
-        return True
-    return False
+    return bool(_LEADING_WIRE_XML_RE.match(html.unescape(s) if s.startswith("&lt;") else s))
 
 
 def sanitize_display_name(value: str | None, identifier: str = "") -> str:
@@ -96,12 +88,14 @@ def parse_wechat_xml_message(
     if not s or not is_wechat_xml_payload(s):
         return fk, s, "", None
 
+    if s.startswith("&lt;"):
+        s = html.unescape(s)
     # Strip optional group sender prefix (`wxid_xxx:\n`) and XML declaration (`<?xml version="1.0"?>`)
-    stripped = re.sub(r"^\s*[\w@.\-]+:\s*(?=<)", "", s, count=1)
+    stripped = re.sub(r"^\s*[A-Za-z0-9_@.\-]+:\s*(?=<)", "", s, count=1)
     stripped = _XML_PROLOG_RE.sub("", stripped)
 
     # Revoke / system XML (`<sysmsg type="revokemsg">...` or rows already typed `revoke` / `system`)
-    if fk == "revoke" or re.search(r'<revokemsg\b|type\s*=\s*["\']revokemsg["\']', stripped, re.IGNORECASE):
+    if fk == "revoke" or re.match(r'<sysmsg\b(?:[^>]*>\s*<revokemsg\b|[^>]*\btype\s*=\s*["\']revokemsg["\'])', stripped, re.IGNORECASE):
         rep = _extract_xml_tag_text(stripped, "replacemsg")
         if rep and not is_wechat_xml_payload(rep) and "<" not in rep:
             return "revoke", rep, "", None

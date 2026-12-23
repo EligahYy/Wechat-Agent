@@ -367,7 +367,7 @@ def test_wechat_421_groups_500_failed_refresh_openim_and_per_conversation_fault_
             wx_transport=httpx.MockTransport(wechat_421_handler),
         )
         res = asyncio.run(daemon.run_sync_cycle())
-        assert res["status"] == "ok", res
+        assert res["status"] == "partial_success", res
         # 150 recent messages from 43510658287@chatroom + 1 recent message from 25984981743030503@openim = 151!
         assert res["pushed_messages"] == 151
         assert res["failed_conversations"] == 1
@@ -513,6 +513,9 @@ def test_rebind_resets_local_state_db_cursors_and_install_sh_uses_direct_termina
         install_sh = anon.get(f"/api/collector/v1/install.sh?token={bind_tok}").text
         syntax_chk = subprocess.run(["bash", "-n"], input=install_sh, text=True, capture_output=True)
         assert syntax_chk.returncode == 0, syntax_chk.stderr
-        assert 'rm -rf "${RUNTIME_DIR}/src/wechat_agent"' in install_sh
+        assert install_sh.index('test -f "${BUNDLE_DIR}/src/wechat_agent/collector_daemon/cli.py"') < install_sh.index(
+            'mv "${RUNTIME_DIR}/src/wechat_agent" "${BUNDLE_DIR}/previous"'
+        )
+        assert '--cacert "${CA_FILE}"' in install_sh and '--ca-cert "${CA_FILE}"' in install_sh
         assert "nohup" in install_sh
         assert 'launchctl load -w "${WX_PLIST}"' not in install_sh

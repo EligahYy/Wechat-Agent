@@ -1,5 +1,5 @@
 import { Toast } from "../components/Toast";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   Building2,
   ListTodo,
@@ -28,7 +28,6 @@ import type {
   V2SourceLiveStatus,
 } from "../api/types";
 import { LoginPage } from "../features/cloud/LoginPage";
-import { TeamAndCollectorsPage } from "../features/cloud/TeamAndCollectorsPage";
 import type { MessageJumpTarget } from "../features/messages/MessageBrowser";
 import {
   CompanyArchivePage,
@@ -45,8 +44,15 @@ import {
   type IdentityDirectoryViewState,
 } from "../features/v2/V2IdentityDirectoryPage";
 import { evaluateAutoPipelineTransition } from "../features/v2/workspaceState";
-import { SettingsPage } from "../features/settings/SettingsPage";
 import { useOperations } from "./useOperations";
+
+const TeamAndCollectorsPage = lazy(() =>
+  import("../features/cloud/TeamAndCollectorsPage").then((module) => ({ default: module.TeamAndCollectorsPage })),
+);
+
+const SettingsPage = lazy(() =>
+  import("../features/settings/SettingsPage").then((module) => ({ default: module.SettingsPage })),
+);
 
 export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -116,6 +122,10 @@ export function App() {
     [saving, setSaving] = useState(false),
     [toast, setToast] = useState(""),
     [theme, setTheme] = useState("light");
+  const [settingsVisited, setSettingsVisited] = useState(false);
+  useEffect(() => {
+    if (page === "settings") setSettingsVisited(true);
+  }, [page]);
   const settingsRef = useRef<AppSettings | null>(null),
     prefLock = useRef(false);
   const loadSettings = useCallback(async () => {
@@ -1109,16 +1119,18 @@ export function App() {
                 )}
                 {page === "team" && isCloudMode && settings.cloud_user?.role === "admin" && (
                   <div className="page-enter">
-                    <TeamAndCollectorsPage
-                      settings={settings}
-                      autoEnabled={autoEnabled}
-                      autoRunning={autoRunning}
-                      onAutoConfigChanged={(snap) => applyAutoSnapshot(snap)}
-                      onManualOrganize={() => void triggerManualSync()}
-                      onUsersChanged={finished}
-                      onModelChanged={() => void loadSettings()}
-                      notify={setToast}
-                    />
+                    <Suspense fallback={<div role="status">加载中…</div>}>
+                      <TeamAndCollectorsPage
+                        settings={settings}
+                        autoEnabled={autoEnabled}
+                        autoRunning={autoRunning}
+                        onAutoConfigChanged={(snap) => applyAutoSnapshot(snap)}
+                        onManualOrganize={() => void triggerManualSync()}
+                        onUsersChanged={finished}
+                        onModelChanged={() => void loadSettings()}
+                        notify={setToast}
+                      />
+                    </Suspense>
                   </div>
                 )}
                 <CompanyChatDrawer
@@ -1137,26 +1149,30 @@ export function App() {
             hidden={page !== "settings"}
             className={page === "settings" ? "page-enter" : undefined}
           >
-            <SettingsPage
-              settings={settings}
-              saving={saving}
-              revision={revision}
-              syncCompletedSeq={syncCompletedSeq}
-              active={page === "settings"}
-              onSave={savePreferences}
-              onImported={finished}
-              onModelChanged={() => void loadSettings()}
-              onAutoConfigChanged={applyAutoSnapshot}
-              onManualSync={triggerManualSync}
-              onSourceStatusUpdated={setSourceLive}
-              onLoggedOut={() => {
-                settingsRef.current = null;
-                setSettings(null);
-                setCollectorOnboarding(null);
-                setOnboardingDismissed(false);
-                setAuthRequired(true);
-              }}
-            />
+            {(page === "settings" || settingsVisited || !isCloudMode) && (
+              <Suspense fallback={<div role="status">加载中…</div>}>
+                <SettingsPage
+                  settings={settings}
+                  saving={saving}
+                  revision={revision}
+                  syncCompletedSeq={syncCompletedSeq}
+                  active={page === "settings"}
+                  onSave={savePreferences}
+                  onImported={finished}
+                  onModelChanged={() => void loadSettings()}
+                  onAutoConfigChanged={applyAutoSnapshot}
+                  onManualSync={triggerManualSync}
+                  onSourceStatusUpdated={setSourceLive}
+                  onLoggedOut={() => {
+                    settingsRef.current = null;
+                    setSettings(null);
+                    setCollectorOnboarding(null);
+                    setOnboardingDismissed(false);
+                    setAuthRequired(true);
+                  }}
+                />
+              </Suspense>
+            )}
           </div>
         </main>
         {toast && <Toast message={toast} onDismiss={() => setToast("")} />}

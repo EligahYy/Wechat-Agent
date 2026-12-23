@@ -1,0 +1,9 @@
+.git
+.venv
+.local
+.cloud-data
+**/*.sqlite3*
+**/*.vault
+**/.env*
+**/node_modules
+**/__pycache__

@@ -13,32 +13,60 @@
 ### 第一步：放行防火墙端口
 在腾讯云控制台「防火墙」仅放行入站 **`TCP 22`**（SSH）、**`TCP 80`** 与 **`TCP 443`**（Caddy `tls internal` 自动签发公网 IP HTTPS 证书并导出 `.cloud-data/collector-ca.crt`）。**切勿开放 `8000` 端口**。
 
-### 第二步：本地打包前端并放入历史种子库（可选）
-在本地开发机 Mac 仓库根目录执行：
+### 第二步　准备单机版底库
+
+在 Mac 仓库根目录构建前端。若要从已有单机版起步，请在最后一次编辑完成后执行下面的快照步骤。请先确认库中只包含可以交给团队使用的工作微信数据。整库包含原文、历史修订和设置，附件文件和 macOS 钥匙串不会随库上传。
 
 ```bash
 npm --prefix frontend ci
 npm --prefix frontend run build
 
-# 【可选】将之前单机版整理好的库作为云端首次启动种子数据
-cp "$HOME/Library/Application Support/Wechat-Agent/archive.sqlite3" ./init_seed.sqlite3
+umask 077
+DB="$HOME/Library/Application Support/Wechat-Agent/archive.sqlite3"
+SNAP=$(mktemp -d)
+sqlite3 -readonly "$DB" ".backup '$SNAP/archive.sqlite3'"
+sqlite3 -readonly "$SNAP/archive.sqlite3" 'SELECT account_id,display_name FROM accounts; SELECT count(*) FROM messages; SELECT count(*) FROM companies; PRAGMA quick_check;'
 ```
 
-- **一次性自动初始化机制**：若存在 `init_seed.sqlite3`，`deploy-cloud.sh` 会自动将其拷入 `.cloud-data/crm/init_seed.sqlite3`，云端服务**仅在首次空库启动时自动调用 `seed_from_local` 导入唯一一次**（迁移全部已整理的公司档案、备货记录、联系人角色锁定与隔离黑名单，并以 0-Token 生成初始记忆账本），完成后立即重命名为 `init_seed.sqlite3.done` 并写入 `initial_local_seed_done=1` 永久锁定。后续重启或升级代码绝不会再次触发导入，也不会在界面保留导入按钮，防止误触覆盖线上协作数据。
+确认账号唯一、消息和公司数量符合预期，最后输出 ok。SQLite 在线备份包含 WAL 中已提交的变动。切换后，单机版中继续编辑的备注或公司资料不会再传到云端。
 
-### 第三步：同步到云主机并一键启动
-确保云主机已安装 Docker 与 Docker Compose 插件（Ubuntu 可执行 `curl -fsSL https://get.docker.com | sudo sh`），在本地 Mac 执行：
+**本机试跑**可以在原来的启动命令中加上下面两项环境变量，替换旧的数据目录。只要目标已有 archive.sqlite3，服务就继续使用原库。不要将单机版目录用作云端数据目录。
 
 ```bash
-rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' --exclude '.local' --exclude '.cloud-data' \
-  ./ ubuntu@<腾讯云公网IP>:/opt/Wechat-Agent/
-
-ssh ubuntu@<腾讯云公网IP> "cd /opt/Wechat-Agent && sudo bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP>"
+export WECHAT_AGENT_DATA_DIR="$PWD/.local/cloud-base-test"
+export CRM_INIT_SEED_DB="$HOME/Library/Application Support/Wechat-Agent/archive.sqlite3"
 ```
 
-启动完成后终端会打印：
-- 访问地址：`https://<腾讯云公网IP>`
-- 首次生成的管理员账号 `admin` 与随机密码（保存在云机 `deploy/cloud/.env`，首次登录后可在网页「设置」修改密码）。
+### 第三步　上传并启动
+
+下面示例假定云主机已安装 Docker 和 Docker Compose v2，且 SSH 主机身份已核实。替换示例 IP 后，在上一步同一终端中执行。快照单独通过 SSH 传输，不进入代码仓库或 Docker 构建上下文。
+
+```bash
+IP=203.0.113.10
+rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' --exclude '.local' --exclude '.cloud-data' --exclude '*.sqlite3*' --exclude '.env*' --exclude '*.vault' \
+  ./ "ubuntu@$IP:/opt/Wechat-Agent/"
+REMOTE=$(ssh "ubuntu@$IP" 'mktemp -d')
+scp "$SNAP/archive.sqlite3" "ubuntu@$IP:$REMOTE/archive.sqlite3"
+ssh -t "ubuntu@$IP" "cd /opt/Wechat-Agent && sudo bash scripts/deploy-cloud.sh --public-ip $IP --base-db '$REMOTE/archive.sqlite3'"
+```
+
+全新空白部署可省略快照、上传快照和 --base-db 参数。部署脚本用 --base-db 显式指定底库，兼容旧参数 --seed-db。若目标已有数据库或待处理快照，指定底库会停止部署。普通升级不要传这两个参数。
+
+首次启动时 seed_from_local 在临时副本上升级表结构，保留原公司 ID、角色锁、备注、店铺、订单、待办和消息。它将单机账号映射到 cloud_shared，私聊按工作微信隔离，原隔离名单绑定到初始管理员，默认区域为欧区。核对记录数量、外键和 SQLite 完整性后，才在 .cloud-data/crm 下生成正式 archive.sqlite3。投放的 init_seed.sqlite3 归档为 init_seed.sqlite3.done。预留足够空间存放快照、正式库及临时 WAL。
+
+**验收与回退**　用部署输出的管理员账号登录，先核对重点公司的阶段、备注、订单和待办，再由同一管理员绑定原工作微信。首次全量回放会按会话与微信消息 ID 去重，推送条数可能高于新增条数。后续消息由采集器增量同步。若已有云库，先保留原服务的数据目录、密钥和备份，在独立目录验证底库。验收失败时停止新实例，切回原目录与原配置。切换后新增的云端编辑需要另行保留。确认验收后将各处快照按敏感备份管理，及时清理传输副本，勿公开分享。
+
+### 第四步　核验 HTTPS 根证书
+
+使用 Caddy 内置证书时，管理员通过已核实的 SSH 连接取回公开根证书，核对 SHA-256 指纹，再安全分发给同事。不要分发根私钥。
+
+```bash
+mkdir -p "$HOME/.wechat-agent-collector"
+ssh "ubuntu@$IP" "sudo cat /opt/Wechat-Agent/.cloud-data/collector-ca.crt" > "$HOME/.wechat-agent-collector/collector-ca.crt"
+openssl x509 -in "$HOME/.wechat-agent-collector/collector-ca.crt" -noout -fingerprint -sha256
+```
+
+每台 Mac 将已核实的证书保存在上述位置，并在浏览器中信任已核验的根证书。安装命令和采集器都校验证书。使用公开受信任证书时无需此文件。本机开发允许通过回环地址使用 HTTP。
 
 ## 3. 管理员首次后台配置
 
@@ -54,7 +82,7 @@ ssh ubuntu@<腾讯云公网IP> "cd /opt/Wechat-Agent && sudo bash scripts/deploy
 
 1. **关闭微信自动升级**：确保使用**官网版 macOS 微信**（`4.1.7+ ~ 4.2.x+`）登录**工作微信**，打开微信「设置 -> 通用」取消勾选「有更新时自动升级微信」。
 2. **复制专属安装命令到终端运行**：
-   - 浏览器打开 `https://<腾讯云公网IP>`（首次提示自签证书时点「高级 -> 继续前往」），用管理员分配的账号密码登录；
+   - 浏览器打开 `https://<腾讯云公网IP>`（先按上文完成证书核验），用管理员分配的账号密码登录；
    - 进入左侧 **「设置 -> 我的工作微信采集状态」**，点击 **「一键复制安装命令」**（底层与 `scripts/install-mac-collector.sh` 同源）；
    - 打开 Mac「终端（Terminal）」粘贴并回车。
 3. **核对昵称选择工作微信号**：

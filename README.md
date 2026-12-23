@@ -11,15 +11,11 @@
      npm --prefix frontend ci
      npm --prefix frontend run build
      ```
-   - **初始化单机版历史数据（自动一次性）**：若需把单机版已整理好的公司、联系人身份与黑名单作为云端初始底表，只需在首次上传前把本机库拷为项目根目录的 `init_seed.sqlite3`：
-     ```bash
-     cp "$HOME/Library/Application Support/Wechat-Agent/archive.sqlite3" ./init_seed.sqlite3
-     ```
-     > 云端**仅在首次启动时自动导入唯一一次**，导入完成后立即归档为 `init_seed.sqlite3.done` 并写入永久锁定标记；后续无论重启或更新代码重部署多少次，均不会覆盖团队线上维护的数据。
+   - **使用原 macOS 单机库做底库**　请在首次启动前按 [底库部署指南](docs/CLOUD_SETUP.md) 生成 SQLite 一致性快照，并在部署时传入 --base-db。已有云库不会被覆盖。工作微信绑定后由采集器增量同步。
 3. **同步至云主机并一键拉起服务**：
    ```bash
-   # 本地 Mac 上传代码、预构建前端与可选的 init_seed.sqlite3
-   rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' --exclude '.local' --exclude '.cloud-data' \
+   # 本地 Mac 上传代码、预构建前端
+   rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' --exclude '.local' --exclude '.cloud-data' --exclude '*.sqlite3*' --exclude '.env*' --exclude '*.vault' \
      ./ ubuntu@<腾讯云公网IP>:/opt/Wechat-Agent/
 
    # SSH 登录云主机（需已装好 Docker 与 Docker Compose 插件）一键启动
@@ -27,7 +23,7 @@
    ```
    终端会输出访问地址 `https://<腾讯云公网IP>` 与首次随机生成的 `admin` 初始密码（保存在云机 `deploy/cloud/.env`）。
 4. **管理员首次登录后台（仅 2 步）**：
-   - 浏览器打开 `https://<腾讯云公网IP>`（公网 IP 自签 HTTPS 证书首次点「高级 -> 继续前往」），用 `admin` 登录后进入左侧 **「应用后台管理」**：
+   - 浏览器打开 `https://<腾讯云公网IP>`（按部署指南核验 Caddy 根证书），用 `admin` 登录后进入左侧 **「应用后台管理」**：
      1. **配置云端 AI 模型与自动整理**：点击「配置云端模型」填入 `https://api.deepseek.com/v1`、`deepseek-flash` 与 API Key；管理员可在该卡片统一管理 **云端 AI 自动整理** 开关与间隔（默认开启、每 **60 分钟** 自动整理一次，支持 `30分钟 ~ 每天` 7 档），普通成员顶部仅显示运行状态并可随时点击 **「立即整理」**。
      2. **创建团队成员账号**：在「团队成员账号」为每位同事添加用户名、姓名、初始密码与可访问大区（`欧区 EU` / `美区 GLO`）。
 

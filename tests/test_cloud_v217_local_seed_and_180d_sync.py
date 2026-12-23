@@ -3,10 +3,7 @@
    and admin `resync-history` (`target_id = '*'`) resets collector cursors to backfill full chat history.
 2. Automatic one-time Cloud startup bootstrap from Local Edition SQLite (`auto_seed_cloud_on_first_boot`),
    with ZERO manual UI import button or admin seed HTTP endpoint:
-   - Automatically imports `<data_dir>/init_seed.sqlite3` (or local default DB on non-pytest first boot) ONCE
-     when Cloud has 0 confirmed companies and `initial_local_seed_done` is not set.
-   - Replaces raw unconfirmed collector auto-shells, imports `purged_contacts` into personal `sync_blacklist`
-     (purging any leaked private chat), preserves active collector tokens, and leaves source Local Edition DB at Schema 42.
+   - Only an absent cloud DB permits whole-file promotion. Preserve existing unconfirmed rows.
    - Marks `initial_local_seed_done = 1` (and renames `init_seed.sqlite3` -> `init_seed.sqlite3.done`) so subsequent
      restarts NEVER overwrite or disturb live team-maintained CRM data.
 """
@@ -32,8 +29,6 @@ from wechat_agent.storage.db import migrate, open_db
 
 def _make_cloud_settings(cloud_dir: Path) -> Settings:
     cloud_dir.mkdir(parents=True, exist_ok=True)
-    with closing(open_db(cloud_dir / "archive.sqlite3")) as conn:
-        migrate(conn)
     return Settings(
         data_dir=cloud_dir,
         run_mode="cloud",
@@ -175,7 +170,10 @@ def test_auto_seed_on_first_boot_runs_exactly_once_without_ui_endpoint_and_never
     local_db_path = tmp_path / "local_edition" / "archive.sqlite3"
     local_db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(open_db(local_db_path)) as lconn:
-        migrate(lconn)
+        from unittest.mock import patch
+        from wechat_agent.storage import db
+        with patch.object(db, "_MIGRATIONS", tuple(m for m in db._MIGRATIONS if m[0] <= 42)):
+            migrate(lconn)
         now = "2026-12-20T10:00:00.000000Z"
         src_wxid = "wxid_aiy75c1qgjcl22"
         lconn.execute("INSERT INTO accounts (account_id, display_name, created_at) VALUES (?, 'Danil77', ?)", (src_wxid, now))
@@ -218,17 +216,17 @@ def test_auto_seed_on_first_boot_runs_exactly_once_without_ui_endpoint_and_never
         )
         lconn.execute(
             """
-            INSERT INTO company_contacts (account_id, region, contact_id, company_id, created_at)
+            INSERT INTO company_contacts (account_id, contact_id, company_id, created_at)
             VALUES
-              (?, 'eu', 'wxid_merchant_boss', 'co_curated_yuntu', ?),
-              (?, 'eu', 'wxid_merchant_ops', 'co_curated_yuntu', ?)
+              (?, 'wxid_merchant_boss', 'co_curated_yuntu', ?),
+              (?, 'wxid_merchant_ops', 'co_curated_yuntu', ?)
             """,
             (src_wxid, now, src_wxid, now),
         )
         lconn.execute(
             """
-            INSERT INTO company_shops (account_id, region, shop_id, company_id, shop_name, merchant_entity_id, route_note, created_at)
-            VALUES (?, 'eu', 'shop_de_888', 'co_curated_yuntu', 'Yuntu Home DE', 'ent_888', '德国半托主店', ?)
+            INSERT INTO company_shops (account_id, shop_id, company_id, shop_name, merchant_entity_id, route_note, created_at)
+            VALUES (?, 'shop_de_888', 'co_curated_yuntu', 'Yuntu Home DE', 'ent_888', '德国半托主店', ?)
             """,
             (src_wxid, now),
         )
@@ -242,7 +240,7 @@ def test_auto_seed_on_first_boot_runs_exactly_once_without_ui_endpoint_and_never
             """,
             (src_wxid, now, now),
         )
-        lconn.execute("UPDATE schema_version SET version = 42 WHERE singleton = 1")
+
         lconn.commit()
 
     # 2. Pre-populate Cloud DB with raw unconfirmed collector rows (as if collector ran before initial seed),
@@ -295,6 +293,16 @@ def test_auto_seed_on_first_boot_runs_exactly_once_without_ui_endpoint_and_never
             cconn.commit()
 
     shutil.copy2(local_db_path, cloud_dir / "init_seed.sqlite3")
+    with TestClient(app_pre) as anon, closing(open_db(cloud_db_path)) as cconn:
+        assert cconn.execute("SELECT company_id FROM companies").fetchone()[0] == "co_auto_shell"
+        assert cconn.execute("SELECT count(*) FROM messages").fetchone()[0] == 1
+        assert anon.post("/api/collector/v1/heartbeat", headers={"Authorization": f"Bearer {col_tok}"},
+                         json={"active_wechat_wxid": src_wxid}).status_code == 200
+
+    cloud_dir = tmp_path / "fresh"
+    settings = _make_cloud_settings(cloud_dir)
+    cloud_db_path = cloud_dir / "archive.sqlite3"
+    shutil.copy2(local_db_path, cloud_dir / "init_seed.sqlite3")
 
     # 3. Boot Cloud app -> lifespan MUST auto-seed from `init_seed.sqlite3` ONCE and rename it to `.done`!
     app_boot1 = create_app(settings, Services(auto_run=False))
@@ -312,7 +320,28 @@ def test_auto_seed_on_first_boot_runs_exactly_once_without_ui_endpoint_and_never
         with closing(sqlite3.connect(local_db_path)) as raw_lconn:
             assert raw_lconn.execute("SELECT version FROM schema_version WHERE singleton = 1").fetchone()[0] == 42
 
-        # Collector token remains valid and receives imported personal blacklist
+        # Bind the same Mac to the new deployment. Historical replay must not duplicate messages.
+        bind_tok = admin_c.get("/api/cloud/me/collector-onboarding").json()["bind_token"]
+        col_tok = anon.post("/api/collector/v1/bind", json={
+            "bind_token": bind_tok, "collector_wxid": src_wxid, "wechat_nickname": "Danil77",
+        }).json()["collector_token"]
+        push = anon.post("/api/collector/v1/push", headers={"Authorization": f"Bearer {col_tok}"}, json={
+            "active_wechat_wxid": src_wxid, "messages": [
+                {"conversation_id": "wxid_merchant_boss", "conversation_kind": "private", "server_id": sid,
+                 "sender_id": "wxid_merchant_boss", "sent_at": now, "kind": "text", "body": "新消息"}
+                for sid in ("5001", "5002")
+            ],
+        })
+        assert push.status_code == 200, push.text
+        with closing(open_db(cloud_db_path)) as cconn:
+            assert cconn.execute("PRAGMA foreign_key_check").fetchall() == []
+            assert [r[0] for r in cconn.execute("SELECT body FROM messages ORDER BY ingest_seq")] == [
+                "8月份德国海运普船两柜已装完", "新消息"]
+            assert cconn.execute("SELECT count(*) FROM messages WHERE ingested_by_wxid=?", (src_wxid,)).fetchone()[0] == 2
+            assert cconn.execute("SELECT contact_note FROM contacts WHERE contact_id='wxid_merchant_ops'").fetchone()[0] == "负责箱单发票"
+            assert cconn.execute("SELECT shop_name FROM company_shops").fetchone()[0] == "Yuntu Home DE"
+            assert cconn.execute("SELECT title FROM company_todos WHERE todo_id='td_curated_1'").fetchone()[0].startswith("跟进")
+
         hb = anon.post(
             "/api/collector/v1/heartbeat",
             headers={"Authorization": f"Bearer {col_tok}"},

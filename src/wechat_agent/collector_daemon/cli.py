@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,7 @@ import urllib.request
 import httpx
 
 from ..source.wechat_app import detect_macos_wechat_app
-from .pusher import CollectorConfig, CollectorDaemon, DEFAULT_INITIAL_LOOKBACK_DAYS, terminate_collector_wx_cli_workers
+from .pusher import cloud_tls, signal_owned_process, CollectorConfig, CollectorDaemon, DEFAULT_INITIAL_LOOKBACK_DAYS, terminate_collector_wx_cli_workers
 
 DEFAULT_CONFIG_PATH = Path.home() / ".wechat-agent-collector" / "config.json"
 
@@ -151,98 +152,66 @@ def discover_local_wechat_candidates(
     last_stderr = ""
     if wx_cli_bin and Path(wx_cli_bin).is_file() and os.access(wx_cli_bin, os.X_OK):
         use_legacy_server_run = False
-        stopped_existing_once = False
-        try:
-            for target_acc in probe_targets:
-                if target_acc and target_acc in by_wxid:
+        for target_acc in probe_targets:
+            if target_acc and target_acc in by_wxid:
+                continue
+            for attempt in range(3):
+                port = _pick_free_port()
+                eph_url = f"http://127.0.0.1:{port}"
+                with tempfile.TemporaryDirectory(prefix="wx_probe_rt_") as tmp_rt:
+                    if use_legacy_server_run:
+                        cmd = [str(wx_cli_bin), "server", "run", "--host", "127.0.0.1", "--port", str(port)]
+                    else:
+                        cmd = [
+                            str(wx_cli_bin),
+                            "server",
+                            "_worker",
+                            "--runtime-root",
+                            tmp_rt,
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            str(port),
+                        ]
+                    if target_acc:
+                        cmd.extend(["--account", target_acc])
+                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                    should_retry_legacy = False
+                    try:
+                        per_target_timeout = timeout_seconds if target_acc is None else min(timeout_seconds, 8.0)
+                        deadline = time.monotonic() + max(1.0, per_target_timeout)
+                        while time.monotonic() < deadline:
+                            probed = _probe_wx_cli_account_and_previews(eph_url, timeout=0.8)
+                            if probed is not None:
+                                probed["is_live"] = target_acc is None or probed["wxid"] in by_wxid
+                                if probed["wxid"] not in by_wxid:
+                                    by_wxid[probed["wxid"]] = probed
+                                break
+                            if proc.poll() is not None:
+                                err_txt = (proc.stderr.read() or "").strip() if proc.stderr is not None else ""
+                                if not use_legacy_server_run and ("unrecognized subcommand" in err_txt or (proc.returncode == 0 and not err_txt)):
+                                    use_legacy_server_run = True
+                                    should_retry_legacy = True
+                                elif target_acc is None and err_txt:
+                                    last_stderr = err_txt
+                                break
+                            time.sleep(0.15)
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=2.5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=1.0)
+                        if proc.stderr is not None:
+                            try:
+                                proc.stderr.close()
+                            except Exception:
+                                pass
+                if should_retry_legacy:
                     continue
-                for attempt in range(3):
-                    port = _pick_free_port()
-                    eph_url = f"http://127.0.0.1:{port}"
-                    with tempfile.TemporaryDirectory(prefix="wx_probe_rt_") as tmp_rt:
-                        if use_legacy_server_run:
-                            cmd = [str(wx_cli_bin), "server", "run", "--host", "127.0.0.1", "--port", str(port)]
-                        else:
-                            cmd = [
-                                str(wx_cli_bin),
-                                "server",
-                                "_worker",
-                                "--runtime-root",
-                                tmp_rt,
-                                "--host",
-                                "127.0.0.1",
-                                "--port",
-                                str(port),
-                            ]
-                        if target_acc:
-                            cmd.extend(["--account", target_acc])
-                        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                        should_retry_legacy = False
-                        should_retry_after_stop = False
-                        try:
-                            per_target_timeout = timeout_seconds if target_acc is None else min(timeout_seconds, 8.0)
-                            deadline = time.monotonic() + max(1.0, per_target_timeout)
-                            while time.monotonic() < deadline:
-                                probed = _probe_wx_cli_account_and_previews(eph_url, timeout=0.8)
-                                if probed is not None:
-                                    probed["is_live"] = target_acc is None or probed["wxid"] in by_wxid
-                                    if probed["wxid"] not in by_wxid:
-                                        by_wxid[probed["wxid"]] = probed
-                                    break
-                                if proc.poll() is not None:
-                                    err_txt = (proc.stderr.read() or "").strip() if proc.stderr is not None else ""
-                                    if not use_legacy_server_run and ("unrecognized subcommand" in err_txt or (proc.returncode == 0 and not err_txt)):
-                                        use_legacy_server_run = True
-                                        should_retry_legacy = True
-                                    elif (
-                                        use_legacy_server_run
-                                        and not stopped_existing_once
-                                        and ("server already running" in err_txt or "different launch configuration" in err_txt)
-                                    ):
-                                        stopped_existing_once = True
-                                        should_retry_after_stop = True
-                                    elif target_acc is None and err_txt:
-                                        last_stderr = err_txt
-                                    break
-                                time.sleep(0.15)
-                        finally:
-                            if proc.poll() is None:
-                                proc.terminate()
-                                try:
-                                    proc.wait(timeout=2.5)
-                                except subprocess.TimeoutExpired:
-                                    proc.kill()
-                                    proc.wait(timeout=1.0)
-                            if proc.stderr is not None:
-                                try:
-                                    proc.stderr.close()
-                                except Exception:
-                                    pass
-                    if should_retry_legacy:
-                        continue
-                    if should_retry_after_stop:
-                        subprocess.run(
-                            [str(wx_cli_bin), "server", "stop"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=5.0,
-                            check=False,
-                        )
-                        time.sleep(0.3)
-                        continue
-                    break
-        finally:
-            if use_legacy_server_run:
-                try:
-                    subprocess.run(
-                        [str(wx_cli_bin), "server", "stop"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5.0,
-                        check=False,
-                    )
-                except Exception:
-                    pass
+                break
     if not by_wxid and last_stderr:
         print(f"[wx-cli 诊断提示] {last_stderr.splitlines()[-1]}", file=sys.stderr)
 
@@ -357,12 +326,7 @@ async def async_bind_collector(
     wechat_version: str = "",
     cloud_transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    verify: bool | str = False
-    if ca_cert_path and Path(ca_cert_path).is_file():
-        verify = str(ca_cert_path)
-    elif cloud_transport is not None:
-        verify = True
-
+    verify = cloud_tls(cloud_base_url, ca_cert_path, cloud_transport)
     async with httpx.AsyncClient(
         base_url=cloud_base_url.rstrip("/"),
         timeout=20.0,
@@ -384,15 +348,11 @@ async def async_bind_collector(
 
     cfg_p = Path(config_path).expanduser()
     cfg_p.parent.mkdir(parents=True, exist_ok=True)
-    state_db_p = cfg_p.parent / "collector_state.sqlite3"
-    # Always reset local cursor DB on bind/re-bind so re-installing after a web unbind-purge performs a clean 30-day sync
-    for suffix in ("", "-wal", "-shm"):
-        cand_db = Path(f"{state_db_p}{suffix}")
-        if cand_db.exists():
-            try:
-                cand_db.unlink()
-            except OSError:
-                pass
+    # Token rotation keeps the registration. Purge + bind creates a new registration.
+    registration = (data.get("collector") or {}).get("created_at") or data["collector_token"]
+    scope = [cloud_base_url.rstrip("/"), selected_wxid.strip(), registration]
+    key = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32]
+    state_db_p = cfg_p.parent / f"collector_state_{key}.sqlite3"
 
     payload = {
         "cloud_base_url": cloud_base_url.rstrip("/"),
@@ -407,9 +367,27 @@ async def async_bind_collector(
         "initial_lookback_days": DEFAULT_INITIAL_LOOKBACK_DAYS,
         "wechat_version": wechat_version.strip(),
     }
-    cfg_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    cfg_p.chmod(0o600)
+    with tempfile.TemporaryDirectory(dir=cfg_p.parent) as staging:
+        new_config = Path(staging) / "config.json"
+        new_config.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        new_config.chmod(0o600)
+        new_config.replace(cfg_p)
     return data
+
+
+def stop_managed(cfg_p: Path, wx_cli_bin: Path | None) -> None:
+    col_pid_p = cfg_p.parent / "collector.pid"
+    if col_pid_p.is_file():
+        try:
+            signal_owned_process(int(col_pid_p.read_text().strip()), f"--config {cfg_p} daemon", signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            col_pid_p.unlink()
+        except OSError:
+            pass
+
+    terminate_collector_wx_cli_workers(cfg_p.parent, wx_cli_bin)
 
 
 async def async_unbind_collector(
@@ -424,11 +402,7 @@ async def async_unbind_collector(
     cfg = load_collector_config(cfg_p)
     result: dict[str, Any] = {"ok": True}
     if purge and cfg.collector_token:
-        verify: bool | str = False
-        if cfg.ca_cert_path and Path(cfg.ca_cert_path).is_file():
-            verify = str(cfg.ca_cert_path)
-        elif cloud_transport is not None:
-            verify = True
+        verify = cloud_tls(cfg.cloud_base_url, cfg.ca_cert_path, cloud_transport)
         async with httpx.AsyncClient(
             base_url=cfg.cloud_base_url.rstrip("/"),
             headers={"Authorization": f"Bearer {cfg.collector_token}"},
@@ -449,18 +423,7 @@ async def async_unbind_collector(
         if plist_p.is_file():
             subprocess.run(["launchctl", "unload", str(plist_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-    col_pid_p = cfg_p.parent / "collector.pid"
-    if col_pid_p.is_file():
-        try:
-            os.kill(int(col_pid_p.read_text(encoding="utf-8").strip()), signal.SIGTERM)
-        except Exception:
-            pass
-        try:
-            col_pid_p.unlink()
-        except OSError:
-            pass
-
-    terminate_collector_wx_cli_workers(cfg_p.parent, cfg.wx_cli_bin)
+    stop_managed(cfg_p, cfg.wx_cli_bin)
 
     if cfg.state_db_path:
         for suffix in ("", "-wal", "-shm"):
@@ -539,6 +502,7 @@ def main(argv: list[str] | None = None) -> int:
     p_daemon = sub.add_parser("daemon", help="常驻后台定时增量推送（供终端后台与 LaunchAgent 调用）")
     p_daemon.add_argument("--interval", type=int, default=180, help="轮询间隔秒数（默认 180 秒 / 3 分钟）")
 
+    sub.add_parser("stop-managed").add_argument("--wx-cli-bin", type=Path)
     p_disc = sub.add_parser("discover-accounts", help="列出本机微信昵称与最近会话预览")
     p_disc.add_argument("--wx-cli-bin", type=Path, default=None)
     p_disc.add_argument("--wx-port", type=int, default=9100)
@@ -558,6 +522,10 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "run-once"
+
+    if cmd == "stop-managed":
+        stop_managed(args.config.expanduser(), args.wx_cli_bin)
+        return 0
 
     if cmd == "discover-accounts":
         cands = discover_local_wechat_candidates(args.wx_cli_bin, f"http://127.0.0.1:{args.wx_port}")
@@ -605,7 +573,7 @@ def main(argv: list[str] | None = None) -> int:
 
     res = asyncio.run(CollectorDaemon(cfg).run_sync_cycle())
     print(json.dumps(res, ensure_ascii=False))
-    return 0 if res.get("status") in ("ok", "paused_account_mismatch") else 1
+    return 0 if res.get("status") == "ok" else 1
 
 
 if __name__ == "__main__":
