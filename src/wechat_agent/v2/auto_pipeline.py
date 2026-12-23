@@ -376,7 +376,9 @@ class AutoPipelineCoordinator:
         if not self.is_enabled(account_id):
             return self.status_snapshot(account_id)
         now_m = time.monotonic()
-        effective_gap = min(self.min_tick_gap_seconds, float(self.get_interval_minutes(account_id) * 60))
+        is_cloud_acc = bool(getattr(self.settings, "is_cloud_mode", False)) or account_id == "cloud_shared"
+        configured_gap = float(self.get_interval_minutes(account_id) * 60)
+        effective_gap = configured_gap if is_cloud_acc else min(self.min_tick_gap_seconds, configured_gap)
         if (
             not force
             and self._last_completed_mono > 0
@@ -405,9 +407,14 @@ class AutoPipelineCoordinator:
                     conn.execute("BEGIN")
                     account_id = selected_account(conn, self.settings, self.services)
                 if account_id:
-                    sleep_seconds = float(self.get_interval_minutes(account_id) * 60)
+                    cfg_seconds = float(self.get_interval_minutes(account_id) * 60)
+                    sleep_seconds = cfg_seconds
                     if self.is_enabled(account_id):
-                        await self.run_cycle(account_id, manual=False)
+                        if self._last_completed_mono <= 0 or (time.monotonic() - self._last_completed_mono) >= cfg_seconds:
+                            await self.run_cycle(account_id, manual=False)
+                            sleep_seconds = float(self.get_interval_minutes(account_id) * 60)
+                        else:
+                            sleep_seconds = max(1.0, cfg_seconds - (time.monotonic() - self._last_completed_mono))
             except AccountError:
                 pass
             except asyncio.CancelledError:

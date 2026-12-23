@@ -25,7 +25,7 @@ from .wx_cli import (
     verified_identity_patch,
 )
 from .identity_wire import WireName
-from ..identities import is_person_identifier
+from ..identities import is_person_identifier, usable_name
 
 
 class SourceError(Exception):
@@ -216,9 +216,10 @@ class WXCLIAdapter:
             kind = 'group' if identifier.endswith('@chatroom') else 'private'
             evidence = []
             sender, value = row.get('last_msg_sender'), row.get('last_sender_display_name')
-            if is_person_identifier(sender) and isinstance(value, str) and value.strip() and value.strip() != sender:
+            clean_val = usable_name(value, sender) if is_person_identifier(sender) else None
+            if is_person_identifier(sender) and clean_val:
                 evidence.append(NameEvidence(contact_id=sender, conversation_id=identifier,
-                    value=value, state='known' if self._latest_metadata else 'unknown', origin='session_sender'))
+                    value=clean_val, state='known' if self._latest_metadata else 'unknown', origin='session_sender'))
             try:
                 rooms[identifier] = ConversationRecord(account_id=self.account_id, conversation_id=identifier,
                     kind=kind, title=row.get('display_name') or None, name_evidence=evidence, origin='session',

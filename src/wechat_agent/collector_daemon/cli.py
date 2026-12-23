@@ -537,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("run-once", help="立即执行一轮增量采集与推送")
     p_daemon = sub.add_parser("daemon", help="常驻后台定时增量推送（供终端后台与 LaunchAgent 调用）")
-    p_daemon.add_argument("--interval", type=int, default=45, help="轮询间隔秒数（默认 45 秒）")
+    p_daemon.add_argument("--interval", type=int, default=180, help="轮询间隔秒数（默认 180 秒 / 3 分钟）")
 
     p_disc = sub.add_parser("discover-accounts", help="列出本机微信昵称与最近会话预览")
     p_disc.add_argument("--wx-cli-bin", type=Path, default=None)
@@ -601,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if cmd == "daemon":
-        return asyncio.run(_daemon_loop(cfg, getattr(args, "interval", 45)))
+        return asyncio.run(_daemon_loop(cfg, getattr(args, "interval", 180)))
 
     res = asyncio.run(CollectorDaemon(cfg).run_sync_cycle())
     print(json.dumps(res, ensure_ascii=False))

@@ -25,9 +25,10 @@ from ..cloud.ingest import (
     CollectorPushBatch,
 )
 from ..identities import is_person_identifier
+from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message, sanitize_display_name
 from .state_db import CollectorStateDB
 
-COLLECTOR_VERSION = "2.1.7"
+COLLECTOR_VERSION = "2.1.12"
 DEFAULT_INITIAL_LOOKBACK_DAYS = 0
 _REFER_SVRID_RE = re.compile(r"<svrid>(\d+)</svrid>")
 
@@ -88,13 +89,13 @@ def _normalize_unix_seconds(raw_ts: Any) -> int:
     return ts
 
 
-def _extract_wire_name(val: Any) -> str:
+def _extract_wire_name(val: Any, identifier: str = "") -> str:
     if isinstance(val, str):
-        return val.strip()
+        return sanitize_display_name(val, identifier)
     if isinstance(val, dict):
         v = val.get("value")
         if isinstance(v, str):
-            return v.strip()
+            return sanitize_display_name(v, identifier)
     return ""
 
 
@@ -152,14 +153,16 @@ def normalize_wx_wire_message_for_cloud(raw: dict[str, Any]) -> CollectorMessage
         msg_type, "text"
     )
     if msg_type == 49:
-        kind = {6: "file", 57: "quote", 19: "merged_messages"}.get(sub_type, "text")
+        kind = {6: "file", 74: "file", 57: "quote", 19: "merged_messages", 40: "merged_messages"}.get(sub_type, "text")
 
     content = raw.get("content")
     body = ""
     file_name = ""
     reply_to_sid: str | None = None
 
-    if kind == "image":
+    if isinstance(content, str) and is_wechat_xml_payload(content):
+        kind, body, file_name, reply_to_sid = parse_wechat_xml_message(content, fallback_kind=kind)
+    elif kind == "image":
         body = "[图片]"
     elif kind == "voice":
         body = "[语音]"
@@ -178,6 +181,8 @@ def normalize_wx_wire_message_for_cloud(raw: dict[str, Any]) -> CollectorMessage
     elif kind == "quote" and isinstance(content, dict) and isinstance(content.get("Quote"), dict):
         q = content["Quote"]
         body = str(q.get("reply_text") or "").strip()
+        if is_wechat_xml_payload(body):
+            _, body, _, _ = parse_wechat_xml_message(body, fallback_kind="quote")
         raw_xml = str(q.get("raw_xml") or "")
         m = _REFER_SVRID_RE.search(raw_xml)
         if m:
@@ -856,8 +861,8 @@ class CollectorDaemon:
                         if isinstance(m, dict) and is_syncable_wechat_target(m.get("user_name")) and not str(m.get("user_name")).endswith("@chatroom"):
                             m_uid = str(m["user_name"])
                             m_list.append(m_uid)
-                            m_disp = str(m.get("display_name") or "").strip()
-                            if m_disp and m_disp != m_uid and m_uid not in group_member_names:
+                            m_disp = sanitize_display_name(str(m.get("display_name") or ""), m_uid)
+                            if m_disp and m_uid not in group_member_names:
                                 group_member_names[m_uid] = m_disp
                     group_members_map[g_id] = m_list
 
@@ -896,18 +901,19 @@ class CollectorDaemon:
                     cid = str(sess.get("username") or "").strip()
                     if not cid or cid in seen_convs or not is_syncable_wechat_target(cid):
                         continue
-                    title = str(sess.get("display_name") or group_titles.get(cid) or "").strip()
+                    title = sanitize_display_name(str(sess.get("display_name") or group_titles.get(cid) or ""), cid)
                     if _is_blacklisted(cid, title):
                         continue
                     seen_convs.add(cid)
                     ckind = "group" if cid.endswith("@chatroom") else "private"
 
                     last_sender = str(sess.get("last_msg_sender") or "").strip()
-                    last_s_disp = str(sess.get("last_sender_display_name") or "").strip()
-                    if last_sender and last_s_disp and last_s_disp != last_sender and is_syncable_wechat_target(last_sender):
-                        if last_s_disp.endswith(f" ({last_sender})"):
-                            last_s_disp = last_s_disp[: -len(f" ({last_sender})")].strip()
-                        if last_s_disp and last_sender not in session_sender_names:
+                    raw_last_disp = str(sess.get("last_sender_display_name") or "").strip()
+                    if last_sender and raw_last_disp.endswith(f" ({last_sender})"):
+                        raw_last_disp = raw_last_disp[: -len(f" ({last_sender})")].strip()
+                    last_s_disp = sanitize_display_name(raw_last_disp, last_sender)
+                    if last_sender and last_s_disp and is_syncable_wechat_target(last_sender):
+                        if last_sender not in session_sender_names:
                             session_sender_names[last_sender] = last_s_disp
 
                     if ckind == "private" and title and title != cid:
@@ -1031,15 +1037,17 @@ class CollectorDaemon:
                                         and norm_item.sender_id != active_wxid
                                         and not _is_blacklisted(norm_item.sender_id)
                                     ):
-                                        s_disp = str(raw_msg.get("sender_display_name") or "").strip()
-                                        if s_disp.endswith(f" ({norm_item.sender_id})"):
-                                            s_disp = s_disp[: -len(f" ({norm_item.sender_id})")].strip()
-                                        if not s_disp or s_disp == norm_item.sender_id:
+                                        raw_s_disp = str(raw_msg.get("sender_display_name") or "").strip()
+                                        if raw_s_disp.endswith(f" ({norm_item.sender_id})"):
+                                            raw_s_disp = raw_s_disp[: -len(f" ({norm_item.sender_id})")].strip()
+                                        s_disp = sanitize_display_name(raw_s_disp, norm_item.sender_id)
+                                        if not s_disp:
                                             s_disp = (
                                                 group_member_names.get(norm_item.sender_id)
                                                 or session_sender_names.get(norm_item.sender_id)
                                                 or ""
                                             )
+                                        s_disp = sanitize_display_name(s_disp, norm_item.sender_id)
                                         if s_disp and not _is_blacklisted(norm_item.sender_id, s_disp):
                                             contact_lookup[norm_item.sender_id] = CollectorContactItem(
                                                 contact_id=norm_item.sender_id,

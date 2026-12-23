@@ -120,8 +120,6 @@ async def collector_push(request: Request):
                 seed_offline_company_signals(conn, CLOUD_SHARED_ACCOUNT_ID)
         except Exception:
             pass
-        if getattr(request.app.state, "auto_pipeline", None) is not None:
-            request.app.state.auto_pipeline.trigger_tick(CLOUD_SHARED_ACCOUNT_ID, force=True, manual=False)
     return {"ok": True, "collector_wxid": wxid, **result}
 
 
@@ -245,7 +243,7 @@ WX_RUNTIME_DIR="${{COLLECTOR_HOME}}/wx-runtime"
 VENV_DIR="${{COLLECTOR_HOME}}/venv"
 CONFIG_JSON="${{COLLECTOR_HOME}}/config.json"
 WX_CLI_PORT="9100"
-SYNC_INTERVAL="45"
+SYNC_INTERVAL="180"
 
 echo "========================================================"
 echo " 半托头程CRM · 工作微信采集器一键安装（当前账号：${{USER_DISPLAY_NAME}}）"

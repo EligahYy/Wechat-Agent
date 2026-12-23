@@ -2,6 +2,8 @@
 import json
 import re
 
+from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message
+
 LABELS={'merged_messages':'转发聊天记录','image':'图片','voice':'语音','video':'视频','file':'文件',
         'quote':'引用消息','app':'应用消息','system':'系统通知','revoke':'撤回消息'}
 VARIANTS={'MergedMessages':'转发聊天记录','Image':'图片','Voice':'语音','Video':'视频','File':'文件',
@@ -14,7 +16,11 @@ def display_body(kind,body):
     fallback=f'[{label}]'
     if kind=='merged_messages':return fallback
     if not body:return ''
-    if WIRE_XML.match(body):return fallback
+    if WIRE_XML.match(body) or is_wechat_xml_payload(body):
+        if kind in ('text','quote','file'):
+            _,parsed_body,_,_=parse_wechat_xml_message(body,fallback_kind=kind)
+            return parsed_body or fallback
+        return fallback
     if body.lstrip().startswith(('{','[')) and re.search(r'"MergedMessages"\s*:',body):return '[转发聊天记录]'
     if body.lstrip().startswith(('{','[')) and '"raw_xml"' in body and len(body)>262144:return fallback
     payload=None

@@ -13,6 +13,7 @@ from typing import Any, Literal
 import uuid
 
 from ..contacts.classifier import classify_by_rules, is_bot_name
+from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message, sanitize_display_name
 from ..time_utils import beijing_day_str, beijing_today
 from .company_links import atomic_transaction
 from .follow_up_rules import VALID_STAGES, normalize_stage
@@ -349,10 +350,10 @@ def generate_company_id() -> str:
 
 
 def _contact_display_and_copy(row: sqlite3.Row | dict) -> tuple[str, str]:
-    custom = str(row["custom_remark"] or "").strip() if "custom_remark" in row.keys() else ""
-    remark = str(row["remark"] or "").strip() if "remark" in row.keys() else ""
-    nickname = str(row["nickname"] or "").strip() if "nickname" in row.keys() else ""
     cid = str(row["contact_id"])
+    custom = sanitize_display_name(str(row["custom_remark"] or ""), cid) if "custom_remark" in row.keys() else ""
+    remark = sanitize_display_name(str(row["remark"] or ""), cid) if "remark" in row.keys() else ""
+    nickname = sanitize_display_name(str(row["nickname"] or ""), cid) if "nickname" in row.keys() else ""
     display = custom or remark or nickname or cid
     copy_name = remark or nickname or cid
     return display, copy_name
@@ -2949,6 +2950,17 @@ def get_company_detail(conn: sqlite3.Connection, account_id: str, company_id: st
         if cand_cid in bound_cids_set or cand_cid in purged_set:
             continue
         disp, copy_n = _contact_display_and_copy(dict(r, contact_id=cand_cid))
+        if disp == cand_cid and has_cn_table:
+            for ar in conn.execute(
+                "SELECT trim(COALESCE(value, '')) FROM contact_names WHERE account_id = ? AND contact_id = ? AND trim(COALESCE(value, '')) != '' ORDER BY current DESC, CASE WHEN origin = 'group_member' THEN 0 ELSE 1 END, observed_at DESC",
+                (account_id, cand_cid),
+            ).fetchall():
+                clean_alias = sanitize_display_name(str(ar[0]), cand_cid)
+                if clean_alias:
+                    disp = clean_alias
+                    break
+        if disp == cand_cid and cand_cid.lower().startswith("wxid_"):
+            continue
         if _is_non_merchant_by_rule(disp, copy_n, bool(r["role_locked"])):
             continue
         seen_sug_cids.add(cand_cid)
@@ -3028,6 +3040,17 @@ def get_company_detail(conn: sqlite3.Connection, account_id: str, company_id: st
                 ):
                     continue
                 disp, copy_n = _contact_display_and_copy(mr)
+                if disp == cand_cid and has_cn_table:
+                    for ar in conn.execute(
+                        "SELECT trim(COALESCE(value, '')) FROM contact_names WHERE account_id = ? AND contact_id = ? AND trim(COALESCE(value, '')) != '' ORDER BY current DESC, CASE WHEN origin = 'group_member' THEN 0 ELSE 1 END, observed_at DESC",
+                        (account_id, cand_cid),
+                    ).fetchall():
+                        clean_alias = sanitize_display_name(str(ar[0]), cand_cid)
+                        if clean_alias:
+                            disp = clean_alias
+                            break
+                if disp == cand_cid and cand_cid.lower().startswith("wxid_"):
+                    continue
                 if _is_non_merchant_by_rule(disp, copy_n, bool(mr["role_locked"])):
                     continue
                 grp_id_str = str(mr["conversation_id"])
@@ -3342,9 +3365,9 @@ def load_contact_aliases_and_groups(
             (account_id,),
         ).fetchall():
             cid_s = str(r["contact_id"])
-            val_s = str(r["val"])
+            val_s = sanitize_display_name(str(r["val"]), cid_s)
             orig_s = str(r["origin"] or "")
-            if val_s == cid_s:
+            if not val_s:
                 continue
             cur_list = aliases_by_cid.setdefault(cid_s, [])
             if all(existing_v != val_s for _, existing_v in cur_list):
@@ -3453,9 +3476,11 @@ def list_contact_candidates(
         if cid in bound_here:
             continue
         disp, copy_n = _contact_display_and_copy(r)
+        c_aliases = aliases_by_cid.get(cid, [])
+        if disp == cid and c_aliases:
+            disp = c_aliases[0][1]
         if is_bot_name(disp):
             continue
-        c_aliases = aliases_by_cid.get(cid, [])
         c_groups = groups_by_cid.get(cid, [])
         shared_titles = [gt for gid, gt in c_groups if gid in company_group_titles and gt]
         if is_shared_roster and not shared_titles:
@@ -3480,6 +3505,7 @@ def list_contact_candidates(
         is_non_merch_rule = bool(r_dec is not None and r_dec.role in ("platform", "provider"))
         is_same_grp_rec = bool(
             shared_titles
+            and not (disp == cid and cid.lower().startswith("wxid_"))
             and r["role"] not in ("platform", "provider")
             and not (r["role"] == "unknown" and is_locked)
             and not is_non_merch_rule
@@ -4461,3 +4487,216 @@ def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> di
                 purged += 1
 
     return {"purged": purged, "migrated": migrated}
+
+
+def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[str, int]:
+    """Idempotent startup cleanup for raw WeChat XML (`<msg>`, `<appmsg>`, etc.) that previously leaked
+    from `wx-cli` `last_sender_display_name` / `sender_display_name` or unparsed `msg_type=49` rows into:
+    - `contact_collector_remarks` (`remark`, `nickname`)
+    - `contact_names` (`value`)
+    - `contacts` (`custom_remark`, `remark`, `nickname`, backfilling clean names from collector remarks or group cards)
+    - `conversations` (`title`)
+    - `companies` (`suggested_name`, unconfirmed `company_name`)
+    - `messages` (`kind`, `body`, `reply_to` extracted from quote-reply `<type>57</type>` or file `<type>6/74</type>`)
+    """
+    existing_tables = {
+        str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+    contacts_cleaned = 0
+    messages_cleaned = 0
+    conversations_cleaned = 0
+    companies_cleaned = 0
+
+    with atomic_transaction(conn):
+        if "contact_collector_remarks" in existing_tables:
+            for r in conn.execute(
+                """
+                SELECT collector_wxid, contact_id, remark, nickname
+                FROM contact_collector_remarks
+                WHERE remark LIKE '%<%' OR remark LIKE '%&lt;%' OR nickname LIKE '%<%' OR nickname LIKE '%&lt;%'
+                """
+            ).fetchall():
+                cid = str(r["contact_id"])
+                old_rem = str(r["remark"] or "")
+                old_nick = str(r["nickname"] or "")
+                new_rem = sanitize_display_name(old_rem, cid) if (is_wechat_xml_payload(old_rem) or '"raw_xml"' in old_rem) else old_rem
+                new_nick = sanitize_display_name(old_nick, cid) if (is_wechat_xml_payload(old_nick) or '"raw_xml"' in old_nick) else old_nick
+                if new_rem != old_rem or new_nick != old_nick:
+                    conn.execute(
+                        "UPDATE contact_collector_remarks SET remark = ?, nickname = ? WHERE collector_wxid = ? AND contact_id = ?",
+                        (new_rem, new_nick, r["collector_wxid"], cid),
+                    )
+
+        if "contact_names" in existing_tables:
+            for r in conn.execute(
+                """
+                SELECT account_id, contact_id, origin, conversation_id, value
+                FROM contact_names
+                WHERE value LIKE '%<%' OR value LIKE '%&lt;%' OR value LIKE '%raw_xml%'
+                """
+            ).fetchall():
+                val = str(r["value"] or "")
+                if is_wechat_xml_payload(val) or (val.lstrip().startswith("{") and '"raw_xml"' in val):
+                    conn.execute(
+                        "UPDATE contact_names SET value = '', state = 'empty' WHERE account_id = ? AND contact_id = ? AND origin = ? AND conversation_id = ?",
+                        (r["account_id"], r["contact_id"], r["origin"], r["conversation_id"]),
+                    )
+
+        if "contacts" in existing_tables:
+            c_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(contacts)").fetchall()}
+            cust_expr = "COALESCE(custom_remark, '')" if "custom_remark" in c_cols else "''"
+            for r in conn.execute(
+                f"""
+                SELECT account_id, contact_id, COALESCE(remark, '') AS remark, COALESCE(nickname, '') AS nickname, {cust_expr} AS custom_remark
+                FROM contacts
+                WHERE nickname LIKE '%<%' OR nickname LIKE '%&lt;%'
+                   OR remark LIKE '%<%' OR remark LIKE '%&lt;%'
+                   OR {cust_expr} LIKE '%<%' OR {cust_expr} LIKE '%&lt;%'
+                """
+            ).fetchall():
+                acc_id = str(r["account_id"])
+                cid = str(r["contact_id"])
+                old_rem = str(r["remark"] or "")
+                old_nick = str(r["nickname"] or "")
+                old_cust = str(r["custom_remark"] or "")
+                new_rem = sanitize_display_name(old_rem, cid) if (is_wechat_xml_payload(old_rem) or '"raw_xml"' in old_rem) else old_rem
+                new_nick = sanitize_display_name(old_nick, cid) if (is_wechat_xml_payload(old_nick) or '"raw_xml"' in old_nick) else old_nick
+                new_cust = sanitize_display_name(old_cust, cid) if (is_wechat_xml_payload(old_cust) or '"raw_xml"' in old_cust) else old_cust
+                if new_rem == old_rem and new_nick == old_nick and new_cust == old_cust:
+                    continue
+
+                if (not new_rem or not new_nick) and "contact_collector_remarks" in existing_tables:
+                    for cr in conn.execute(
+                        "SELECT remark, nickname FROM contact_collector_remarks WHERE contact_id = ? ORDER BY updated_at DESC",
+                        (cid,),
+                    ).fetchall():
+                        cand_r = sanitize_display_name(str(cr["remark"] or ""), cid)
+                        cand_n = sanitize_display_name(str(cr["nickname"] or ""), cid)
+                        if not new_rem and cand_r:
+                            new_rem = cand_r
+                        if not new_nick and cand_n:
+                            new_nick = cand_n
+                        if new_rem and new_nick:
+                            break
+
+                if not new_nick and "contact_names" in existing_tables:
+                    for nr in conn.execute(
+                        """
+                        SELECT value FROM contact_names
+                        WHERE account_id = ? AND contact_id = ? AND trim(COALESCE(value, '')) != ''
+                        ORDER BY current DESC, CASE WHEN origin = 'group_member' THEN 0 ELSE 1 END, observed_at DESC
+                        """,
+                        (acc_id, cid),
+                    ).fetchall():
+                        cand_alias = sanitize_display_name(str(nr[0] or ""), cid)
+                        if cand_alias:
+                            new_nick = cand_alias
+                            break
+
+                if "custom_remark" in c_cols:
+                    conn.execute(
+                        "UPDATE contacts SET remark = ?, nickname = ?, custom_remark = ? WHERE account_id = ? AND contact_id = ?",
+                        (new_rem, new_nick, new_cust, acc_id, cid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE contacts SET remark = ?, nickname = ? WHERE account_id = ? AND contact_id = ?",
+                        (new_rem, new_nick, acc_id, cid),
+                    )
+                contacts_cleaned += 1
+
+        if "conversations" in existing_tables:
+            for r in conn.execute(
+                "SELECT account_id, conversation_id, title FROM conversations WHERE title LIKE '%<%' OR title LIKE '%&lt;%'"
+            ).fetchall():
+                t_val = str(r["title"] or "")
+                if is_wechat_xml_payload(t_val):
+                    conn.execute(
+                        "UPDATE conversations SET title = '' WHERE account_id = ? AND conversation_id = ?",
+                        (r["account_id"], r["conversation_id"]),
+                    )
+                    conversations_cleaned += 1
+
+        if "companies" in existing_tables:
+            co_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+            sug_col = "suggested_company_name" if "suggested_company_name" in co_cols else ("suggested_name" if "suggested_name" in co_cols else "")
+            sug_expr = f"COALESCE({sug_col}, '')" if sug_col else "''"
+            for r in conn.execute(
+                f"""
+                SELECT account_id, company_id, company_name, {sug_expr} AS sug_val, primary_contact_id
+                FROM companies
+                WHERE company_name LIKE '%<%' OR company_name LIKE '%&lt;%'
+                   OR {sug_expr} LIKE '%<%' OR {sug_expr} LIKE '%&lt;%'
+                """
+            ).fetchall():
+                acc_id = str(r["account_id"])
+                co_id = str(r["company_id"])
+                cname = str(r["company_name"] or "")
+                sname = str(r["sug_val"] or "")
+                new_sname = "" if is_wechat_xml_payload(sname) else sname
+                new_cname = cname
+                if is_wechat_xml_payload(cname):
+                    pcid = str(r["primary_contact_id"] or "")
+                    fallback_name = pcid or co_id
+                    if pcid and "contacts" in existing_tables:
+                        pc_row = conn.execute(
+                            "SELECT * FROM contacts WHERE account_id = ? AND contact_id = ?",
+                            (acc_id, pcid),
+                        ).fetchone()
+                        if pc_row is not None:
+                            fallback_name, _ = _contact_display_and_copy(pc_row)
+                    new_cname = fallback_name
+                if new_cname != cname or new_sname != sname:
+                    if sug_col:
+                        conn.execute(
+                            f"UPDATE companies SET company_name = ?, {sug_col} = ? WHERE account_id = ? AND company_id = ?",
+                            (new_cname, new_sname, acc_id, co_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE companies SET company_name = ? WHERE account_id = ? AND company_id = ?",
+                            (new_cname, acc_id, co_id),
+                        )
+                    companies_cleaned += 1
+
+        if "messages" in existing_tables:
+            for r in conn.execute(
+                """
+                SELECT account_id, message_id, kind, body, reply_to
+                FROM messages
+                WHERE (
+                    body LIKE '%<msg%'
+                    OR body LIKE '%<appmsg%'
+                    OR body LIKE '%<?xml%'
+                    OR body LIKE '%<sysmsg%'
+                    OR body LIKE '%<voicemsg%'
+                    OR body LIKE '%<videomsg%'
+                    OR body LIKE '%<emoji%'
+                    OR body LIKE '%<location%'
+                    OR body LIKE '%<img%'
+                    OR body LIKE '%&lt;msgsource&gt;%'
+                )
+                AND body NOT LIKE '{%}'
+                """
+            ).fetchall():
+                b_val = str(r["body"] or "")
+                if not is_wechat_xml_payload(b_val):
+                    continue
+                new_kind, new_body, _, svrid = parse_wechat_xml_message(b_val, fallback_kind=str(r["kind"] or "text"))
+                new_reply_to = r["reply_to"]
+                mid_str = str(r["message_id"] or "")
+                if not new_reply_to and svrid and mid_str.startswith("wx-cli:") and ":" in mid_str[7:]:
+                    prefix = mid_str.rpartition(":")[0]
+                    new_reply_to = f"{prefix}:{svrid}"
+                conn.execute(
+                    "UPDATE messages SET kind = ?, body = ?, reply_to = ? WHERE account_id = ? AND message_id = ?",
+                    (new_kind, new_body, new_reply_to, r["account_id"], mid_str),
+                )
+                messages_cleaned += 1
+
+    return {
+        "contacts_cleaned": contacts_cleaned,
+        "messages_cleaned": messages_cleaned,
+        "conversations_cleaned": conversations_cleaned,
+        "companies_cleaned": companies_cleaned,
+    }

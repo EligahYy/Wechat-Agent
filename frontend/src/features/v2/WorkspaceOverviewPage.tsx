@@ -721,7 +721,9 @@ export function WorkspaceOverviewPage({
             <strong>当前待办已全部清空</strong>
             <p>
               {isCloudMode && isModelConfigured && autoEnabled === false
-                ? "当前后台自动整理处于「已暂停」状态，点击右上角「已暂停」或「立即同步」即可对已同步的微信消息执行 AI 商家归档与待办提取。"
+                ? (settings.run_mode === "cloud"
+                  ? "当前云端 AI 自动整理处于「已暂停」状态，点击右上角「立即整理」即可对已入库消息执行商家归档与待办提炼。"
+                  : "当前后台自动整理处于「已暂停」状态，点击右上角「已暂停」或「立即同步」即可对已同步的微信消息执行 AI 商家归档与待办提取。")
                 : "有新价卡发布时可点击上方「价卡更新推进」一键触达未转化商家。"}
             </p>
           </div>

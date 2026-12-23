@@ -305,7 +305,7 @@ export function App() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    if (autoEnabled) {
+    if (autoEnabled && settings?.run_mode !== "cloud") {
       void request<V2AutoPipelineStatus>("/api/v2/pipeline/auto-tick", {
         method: "POST",
         body: JSON.stringify({ account_id: accountId, force: false }),
@@ -371,7 +371,15 @@ export function App() {
         body: JSON.stringify({ account_id: settings.account_id, enabled: targetEnabled }),
       });
       applyAutoSnapshot(snap);
-      setToast(targetEnabled ? "已启动全自动同步与待办整理" : "已暂停后台自动同步");
+      setToast(
+        settings?.run_mode === "cloud"
+          ? targetEnabled
+            ? "已开启云端 AI 自动整理"
+            : "已暂停云端 AI 自动整理"
+          : targetEnabled
+            ? "已启动全自动同步与待办整理"
+            : "已暂停后台自动同步",
+      );
     } catch (reason) {
       setToast(messageFor(reason));
     } finally {
@@ -396,7 +404,7 @@ export function App() {
         const waitSec = snap.manual_cooldown_remaining_seconds || 30;
         setToast(`操作过快，请 ${waitSec} 秒后再试`);
       } else {
-        setToast("已触发立即同步与待办整理");
+        setToast(settings?.run_mode === "cloud" ? "已触发立即整理" : "已触发立即同步与待办整理");
       }
     } catch (reason) {
       setToast(messageFor(reason));
@@ -846,6 +854,9 @@ export function App() {
             </div>
           )}
           {(() => {
+            const isCloudAdmin = !isCloudMode || settings.cloud_user?.role === "admin";
+            const autoLabel = isCloudMode ? "自动整理" : "自动同步";
+            const manualLabel = isCloudMode ? "立即整理" : "立即同步";
             const autoSyncControls = (
               <div className="ag-sync-control-group">
                 <button
@@ -853,34 +864,55 @@ export function App() {
                   className="ag-sync-now-btn"
                   disabled={manualSyncing || autoRunning || !settings.account_id}
                   onClick={() => void triggerManualSync()}
-                  title="立即触发待办与记忆整理（最快间隔 30 秒）"
+                  title="立即对已入库消息执行待办与记忆整理（最快间隔 30 秒）"
                 >
                   <RefreshCw size={12} className={manualSyncing ? "spin" : undefined} />
-                  <span>立即同步</span>
+                  <span>{manualLabel}</span>
                 </button>
-                <button
-                  type="button"
-                  className={`ag-sync-compact${!autoEnabled && !autoRunning ? " is-paused" : autoRunning ? " is-running" : " is-active"}`}
-                  disabled={autoToggling || !settings.account_id}
-                  onClick={() => void toggleAutoPipeline()}
-                  title={`${autoStatusText}（点击${autoEnabled ? "暂停" : "启动"}自动同步）`}
-                >
-                  {autoRunning ? (
-                    <RefreshCw size={12} className="spin" />
-                  ) : (
-                    <span className="ag-auto-dot" aria-hidden="true" />
-                  )}
-                  <span>
-                    {autoToggling
-                      ? "切换中…"
-                      : autoRunning
+                {isCloudAdmin ? (
+                  <button
+                    type="button"
+                    className={`ag-sync-compact${!autoEnabled && !autoRunning ? " is-paused" : autoRunning ? " is-running" : " is-active"}`}
+                    disabled={autoToggling || !settings.account_id}
+                    onClick={() => void toggleAutoPipeline()}
+                    title={`${autoStatusText}（点击${autoEnabled ? "暂停" : "开启"}${autoLabel}）`}
+                  >
+                    {autoRunning ? (
+                      <RefreshCw size={12} className="spin" />
+                    ) : (
+                      <span className="ag-auto-dot" aria-hidden="true" />
+                    )}
+                    <span>
+                      {autoToggling
+                        ? "切换中…"
+                        : autoRunning
+                          ? autoStatusText
+                          : autoEnabled
+                            ? autoLabel
+                            : "已暂停"}
+                    </span>
+                    {autoEnabled ? <Pause size={11} /> : <Play size={11} />}
+                  </button>
+                ) : (
+                  <span
+                    aria-label="云端自动整理状态"
+                    className={`ag-sync-compact is-readonly${!autoEnabled && !autoRunning ? " is-paused" : autoRunning ? " is-running" : " is-active"}`}
+                    title={autoRunning ? autoStatusText : autoEnabled ? "云端定时自动整理已开启" : "管理员已暂停云端定时自动整理，仍可点击左侧「立即整理」"}
+                  >
+                    {autoRunning ? (
+                      <RefreshCw size={12} className="spin" />
+                    ) : (
+                      <span className="ag-auto-dot" aria-hidden="true" />
+                    )}
+                    <span>
+                      {autoRunning
                         ? autoStatusText
                         : autoEnabled
-                          ? "自动同步"
-                          : "已暂停"}
+                          ? "自动整理中"
+                          : "自动整理已暂停"}
+                    </span>
                   </span>
-                  {autoEnabled ? <Pause size={11} /> : <Play size={11} />}
-                </button>
+                )}
               </div>
             );
             return (
@@ -1079,6 +1111,10 @@ export function App() {
                   <div className="page-enter">
                     <TeamAndCollectorsPage
                       settings={settings}
+                      autoEnabled={autoEnabled}
+                      autoRunning={autoRunning}
+                      onAutoConfigChanged={(snap) => applyAutoSnapshot(snap)}
+                      onManualOrganize={() => void triggerManualSync()}
                       onUsersChanged={finished}
                       onModelChanged={() => void loadSettings()}
                       notify={setToast}

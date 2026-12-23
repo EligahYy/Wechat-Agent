@@ -4,7 +4,9 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Pause,
   Pencil,
+  Play,
   Radio,
   RefreshCw,
   Shield,
@@ -13,7 +15,7 @@ import {
   Users,
 } from "lucide-react";
 import { messageFor, request } from "../../api/client";
-import type { AppSettings, CloudRegion, CloudUserPublic } from "../../api/types";
+import type { AppSettings, CloudRegion, CloudUserPublic, V2AutoPipelineStatus } from "../../api/types";
 import { Dialog } from "../../components/Dialog";
 import { ModelConfigDialog } from "../settings/ModelConfigDialog";
 import { ModelConnectionStatus } from "../settings/ModelConnectionStatus";
@@ -36,17 +38,35 @@ type AdminCollectorItem = {
 };
 
 
+const CLOUD_AUTO_ORGANIZE_INTERVALS: Array<{ value: number; label: string }> = [
+  { value: 30, label: "30分钟" },
+  { value: 60, label: "60分钟" },
+  { value: 120, label: "2小时" },
+  { value: 240, label: "4小时" },
+  { value: 480, label: "8小时" },
+  { value: 720, label: "12小时" },
+  { value: 1440, label: "每天" },
+];
+
 function formatRegionLabel(reg: CloudRegion): string {
   return reg === "us" ? "美区 (GLO)" : "欧区 (EU)";
 }
 
 export function TeamAndCollectorsPage({
   settings,
+  autoEnabled = true,
+  autoRunning = false,
+  onAutoConfigChanged,
+  onManualOrganize,
   onUsersChanged,
   onModelChanged,
   notify,
 }: {
   settings: AppSettings;
+  autoEnabled?: boolean;
+  autoRunning?: boolean;
+  onAutoConfigChanged?: (snap: V2AutoPipelineStatus) => void;
+  onManualOrganize?: () => void;
   onUsersChanged?: () => void;
   onModelChanged?: () => void;
   notify: (msg: string) => void;
@@ -79,24 +99,76 @@ export function TeamAndCollectorsPage({
   // Delete user confirmation modal state
   const [deleteTarget, setDeleteTarget] = useState<CloudUserPublic | null>(null);
 
-  // Cloud AI Model dialog
+  // Cloud AI Model dialog & Auto-Organize schedule state
   const [modelOpen, setModelOpen] = useState(false);
+  const [orgEnabled, setOrgEnabled] = useState<boolean>(autoEnabled);
+  const [orgIntervalMinutes, setOrgIntervalMinutes] = useState<number>(60);
+  const [orgSaving, setOrgSaving] = useState(false);
+
+  useEffect(() => {
+    setOrgEnabled(autoEnabled);
+  }, [autoEnabled]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [uRes, cRes] = await Promise.all([
+      const accId = settings.account_id || "cloud_shared";
+      const [uRes, cRes, autoSnap] = await Promise.all([
         request<{ items: CloudUserPublic[] }>("/api/cloud/admin/users"),
         request<{ items: AdminCollectorItem[] }>("/api/cloud/admin/collectors"),
+        request<V2AutoPipelineStatus>(
+          `/api/v2/pipeline/auto-status?${new URLSearchParams({ account_id: accId })}`,
+        ).catch(() => null),
       ]);
       setUsers(Array.isArray(uRes?.items) ? uRes.items : []);
       setCollectors(Array.isArray(cRes?.items) ? cRes.items : []);
+      if (autoSnap && typeof autoSnap.enabled === "boolean") {
+        setOrgEnabled(autoSnap.enabled);
+        if (typeof autoSnap.interval_minutes === "number" && autoSnap.interval_minutes >= 5) {
+          setOrgIntervalMinutes(autoSnap.interval_minutes);
+        }
+      }
     } catch (err) {
       notify(messageFor(err));
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [notify, settings.account_id]);
+
+  const handleUpdateAutoOrganize = async (patch: {
+    enabled?: boolean;
+    interval_minutes?: number;
+  }) => {
+    if (orgSaving) return;
+    setOrgSaving(true);
+    try {
+      const accId = settings.account_id || "cloud_shared";
+      const snap = await request<V2AutoPipelineStatus>("/api/v2/pipeline/auto-config", {
+        method: "POST",
+        body: JSON.stringify({
+          account_id: accId,
+          ...patch,
+        }),
+      });
+      if (typeof snap.enabled === "boolean") {
+        setOrgEnabled(snap.enabled);
+      }
+      if (typeof snap.interval_minutes === "number") {
+        setOrgIntervalMinutes(snap.interval_minutes);
+      }
+      onAutoConfigChanged?.(snap);
+      if (patch.interval_minutes !== undefined) {
+        const matched = CLOUD_AUTO_ORGANIZE_INTERVALS.find((o) => o.value === patch.interval_minutes);
+        notify(`已将 AI 自动整理间隔设为 ${matched ? matched.label : `${patch.interval_minutes} 分钟`}`);
+      } else if (patch.enabled !== undefined) {
+        notify(patch.enabled ? "已开启云端 AI 自动整理" : "已暂停云端 AI 自动整理");
+      }
+    } catch (err) {
+      notify(messageFor(err));
+    } finally {
+      setOrgSaving(false);
+    }
+  };
 
   useEffect(() => {
     void loadAll();
@@ -674,6 +746,46 @@ export function TeamAndCollectorsPage({
             <div className="cloud-model-info-cell">
               <span className="crm-muted">当前启用模型</span>
               <strong>{settings.model?.model_id || "尚未接入模型"}</strong>
+            </div>
+            <div className="cloud-model-info-cell cloud-auto-org-admin-row">
+              <div className="cloud-auto-org-admin-left">
+                <span className="crm-muted">AI 自动整理</span>
+                <button
+                  type="button"
+                  aria-label="切换云端AI自动整理"
+                  className={`bento-btn ${orgEnabled ? "ghost" : "primary"} xs`}
+                  disabled={orgSaving}
+                  onClick={() => void handleUpdateAutoOrganize({ enabled: !orgEnabled })}
+                >
+                  {orgEnabled ? <Pause size={12} /> : <Play size={12} />}
+                  <span>{orgEnabled ? "已开启（点击暂停）" : "已暂停（点击开启）"}</span>
+                </button>
+                {onManualOrganize && (
+                  <button
+                    type="button"
+                    className="bento-btn ghost xs"
+                    disabled={autoRunning || orgSaving}
+                    onClick={() => onManualOrganize()}
+                  >
+                    <RefreshCw size={12} className={autoRunning ? "spin" : undefined} />
+                    <span>立即整理</span>
+                  </button>
+                )}
+              </div>
+              <div className="cloud-auto-org-interval-group" role="group" aria-label="AI 自动整理间隔">
+                {CLOUD_AUTO_ORGANIZE_INTERVALS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-label={`自动整理间隔 ${opt.label}`}
+                    className={`bento-seg-btn${orgIntervalMinutes === opt.value ? " is-active" : ""}`}
+                    disabled={orgSaving}
+                    onClick={() => void handleUpdateAutoOrganize({ interval_minutes: opt.value })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </section>

@@ -1343,7 +1343,7 @@ def _fallback_auto_status() -> dict:
 
 @router.post("/pipeline/auto-tick")
 async def trigger_auto_pipeline_tick(request: Request, body: AutoTickRequest):
-    """打开工作台自动唤醒，或点击「立即同步」（manual=True，带 30 秒最快防抖上限）触发单飞流水线。"""
+    """打开工作台自动唤醒，或点击「立即同步 / 立即整理」（manual=True，带 30 秒最快防抖上限）触发单飞流水线。"""
     db_path = request.app.state.database_path
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
@@ -1351,12 +1351,23 @@ async def trigger_auto_pipeline_tick(request: Request, body: AutoTickRequest):
     coord = getattr(request.app.state, "auto_pipeline", None)
     if coord is None:
         return _fallback_auto_status()
+    if request.app.state.settings.run_mode == "cloud" and not body.manual:
+        return coord.status_snapshot(body.account_id)
     return coord.trigger_tick(body.account_id, force=body.force, manual=body.manual)
 
 
 @router.post("/pipeline/auto-toggle")
 async def toggle_auto_pipeline(request: Request, body: AutoToggleRequest):
-    """一键启动或暂停工作台全自动同步与待办整理流水线。"""
+    """一键启动或暂停工作台全自动同步 / 云端 AI 自动整理流水线（云端模式仅管理员可操作）。"""
+    if request.app.state.settings.run_mode == "cloud":
+        from ..cloud.auth import resolve_request_cloud_user
+
+        cu = resolve_request_cloud_user(request)
+        if cu is None or cu.role != "admin":
+            return JSONResponse(
+                status_code=403,
+                content={"code": "forbidden_admin_only", "message": "仅管理员可开启或暂停云端 AI 自动整理", "details": {}},
+            )
     db_path = request.app.state.database_path
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
         conn.execute("BEGIN")
@@ -1371,13 +1382,22 @@ async def toggle_auto_pipeline(request: Request, body: AutoToggleRequest):
 
 @router.post("/pipeline/auto-config")
 async def configure_auto_pipeline(request: Request, body: AutoConfigRequest):
-    """配置后台自动同步启停与触发间隔（最快上限硬限制 5 分钟）。"""
+    """配置后台自动同步 / 云端 AI 自动整理启停与触发间隔（云端模式仅管理员可操作）。"""
+    if request.app.state.settings.run_mode == "cloud":
+        from ..cloud.auth import resolve_request_cloud_user
+
+        cu = resolve_request_cloud_user(request)
+        if cu is None or cu.role != "admin":
+            return JSONResponse(
+                status_code=403,
+                content={"code": "forbidden_admin_only", "message": "仅管理员可修改云端 AI 自动整理周期", "details": {}},
+            )
     if body.interval_minutes is not None and not (
         MIN_AUTO_INTERVAL_MINUTES <= body.interval_minutes <= MAX_AUTO_INTERVAL_MINUTES
     ):
         raise HTTPException(
             status_code=422,
-            detail=f"自动同步频率最快不能低于 {MIN_AUTO_INTERVAL_MINUTES} 分钟（可选 {MIN_AUTO_INTERVAL_MINUTES} ~ {MAX_AUTO_INTERVAL_MINUTES} 分钟）",
+            detail=f"自动整理频率最快不能低于 {MIN_AUTO_INTERVAL_MINUTES} 分钟（可选 {MIN_AUTO_INTERVAL_MINUTES} ~ {MAX_AUTO_INTERVAL_MINUTES} 分钟）",
         )
     db_path = request.app.state.database_path
     with closing(open_existing_db(db_path, readonly=True)) as conn, conn:

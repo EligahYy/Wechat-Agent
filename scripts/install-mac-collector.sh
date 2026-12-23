@@ -10,7 +10,7 @@ NICKNAME_FILTER=""
 CA_CERT_PATH=""
 LOCAL_BLACKLIST_PATH=""
 WX_CLI_PORT="9100"
-SYNC_INTERVAL="45"
+SYNC_INTERVAL="180"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

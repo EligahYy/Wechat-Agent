@@ -2,6 +2,8 @@
 
 import unicodedata
 
+from .wechat_xml import is_wechat_xml_payload
+
 
 def is_person_identifier(value):
     return (
@@ -23,6 +25,8 @@ def usable_name(value, identifier):
     if not isinstance(value, str) or not value.strip() or value.strip() == identifier:
         return None
     if "\ufffd" in value or any(unicodedata.category(c) in {"Cc", "Cs"} for c in value):
+        return None
+    if is_wechat_xml_payload(value) or (value.lstrip().startswith("{") and '"raw_xml"' in value):
         return None
     return value.strip()
 

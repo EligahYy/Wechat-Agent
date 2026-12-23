@@ -48,6 +48,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
         from ..v2.companies_service import (
             repair_false_positive_cross_region_companies,
             repair_ungrounded_company_cargo_and_shipments,
+            repair_xml_polluted_contacts_and_messages,
         )
 
         with closing(open_db(database_path)) as conn:
@@ -58,6 +59,7 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
 
             auto_seed_cloud_on_first_boot(database_path, data_dir=app.state.settings.data_dir)
         with closing(open_db(database_path)) as conn:
+            repair_xml_polluted_contacts_and_messages(conn)
             repair_false_positive_cross_region_companies(conn)
             repair_ungrounded_company_cargo_and_shipments(conn)
         if app.state.services.auto_run:

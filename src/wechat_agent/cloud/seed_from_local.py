@@ -16,6 +16,7 @@ import uuid
 from ..storage.db import migrate, open_db, open_existing_db
 from ..v2.company_links import atomic_transaction
 from ..v2.memory_ledger import bootstrap_company_memory_doc, normalize_topic_key
+from ..wechat_xml import sanitize_display_name
 from .regions import CLOUD_SHARED_ACCOUNT_ID, RegionCode, normalize_region
 
 
@@ -325,9 +326,9 @@ def seed_cloud_from_local_sqlite(
                     is_op_self = bool(cr["is_self"]) or cid == src_acc
                     role = "platform" if is_op_self else str(cr["role"] or "unknown")
                     role_locked = 1 if is_op_self else int(cr["role_locked"] if "role_locked" in l_c_keys else 0)
-                    remark = str(cr["remark"] or "").strip()
-                    nickname = str(cr["nickname"] or "").strip()
-                    custom_remark = str(cr["custom_remark"] or "").strip() if "custom_remark" in l_c_keys else ""
+                    remark = sanitize_display_name(str(cr["remark"] or ""), cid)
+                    nickname = sanitize_display_name(str(cr["nickname"] or ""), cid)
+                    custom_remark = sanitize_display_name(str(cr["custom_remark"] or ""), cid) if "custom_remark" in l_c_keys else ""
                     contact_note = str(cr["contact_note"] or "").strip() if "contact_note" in l_c_keys else ""
 
                     cconn.execute(
@@ -399,7 +400,7 @@ def seed_cloud_from_local_sqlite(
                         ON CONFLICT(account_id, conversation_id) DO UPDATE SET
                             title = COALESCE(NULLIF(conversations.title, ''), excluded.title)
                         """,
-                        (CLOUD_SHARED_ACCOUNT_ID, new_cid, kind, cv["title"], src_acc if kind == "private" else "", peer_cid),
+                        (CLOUD_SHARED_ACCOUNT_ID, new_cid, kind, sanitize_display_name(str(cv["title"] or ""), old_cid), src_acc if kind == "private" else "", peer_cid),
                     )
                     cconn.execute(
                         """

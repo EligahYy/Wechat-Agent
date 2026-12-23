@@ -16,6 +16,7 @@ from urllib.parse import quote
 from pydantic import BaseModel, Field
 
 from ..identities import is_person_identifier
+from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message, sanitize_display_name
 from ..time_utils import beijing_today
 from ..v2.company_links import atomic_transaction
 from .regions import CLOUD_SHARED_ACCOUNT_ID, VALID_REGIONS, normalize_region
@@ -298,8 +299,10 @@ def resolve_best_contact_remark(
         "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ?",
         (CLOUD_SHARED_ACCOUNT_ID, contact_id),
     ).fetchone()
-    if c_row is not None and str(c_row["custom_remark"] or "").strip():
-        return str(c_row["custom_remark"]).strip()
+    if c_row is not None:
+        c_cust = sanitize_display_name(str(c_row["custom_remark"] or ""), contact_id)
+        if c_cust:
+            return c_cust
 
     if preferred_owner_user_id:
         owner_rem = conn.execute(
@@ -313,8 +316,10 @@ def resolve_best_contact_remark(
             """,
             (contact_id, preferred_owner_user_id),
         ).fetchone()
-        if owner_rem is not None and str(owner_rem["remark"] or "").strip():
-            return str(owner_rem["remark"]).strip()
+        if owner_rem is not None:
+            o_clean = sanitize_display_name(str(owner_rem["remark"] or ""), contact_id)
+            if o_clean:
+                return o_clean
 
     team_rem = conn.execute(
         """
@@ -325,14 +330,18 @@ def resolve_best_contact_remark(
         """,
         (contact_id,),
     ).fetchone()
-    if team_rem is not None and str(team_rem["remark"] or "").strip():
-        return str(team_rem["remark"]).strip()
+    if team_rem is not None:
+        t_clean = sanitize_display_name(str(team_rem["remark"] or ""), contact_id)
+        if t_clean:
+            return t_clean
 
     if c_row is not None:
-        if str(c_row["remark"] or "").strip():
-            return str(c_row["remark"]).strip()
-        if str(c_row["nickname"] or "").strip():
-            return str(c_row["nickname"]).strip()
+        c_rem = sanitize_display_name(str(c_row["remark"] or ""), contact_id)
+        if c_rem:
+            return c_rem
+        c_nick = sanitize_display_name(str(c_row["nickname"] or ""), contact_id)
+        if c_nick:
+            return c_nick
     return contact_id
 
 
@@ -345,23 +354,33 @@ def _extract_safe_basename(raw: str) -> str:
     return PurePosixPath(s).name
 
 
-def _normalize_pure_text_body(kind: str, body: str, file_name: str = "") -> tuple[str, str]:
+def _normalize_pure_text_body(
+    kind: str,
+    body: str,
+    file_name: str = "",
+) -> tuple[str, str, str, str | None]:
     mk = (kind or "text").strip().lower()
     raw_body = (body or "").strip()
+    if is_wechat_xml_payload(raw_body):
+        xml_kind, xml_body, xml_fname, xml_svrid = parse_wechat_xml_message(raw_body, fallback_kind=mk)
+        eff_fname = _extract_safe_basename(file_name) or xml_fname
+        if xml_kind == "file" and eff_fname:
+            return "file", f"[文件: {eff_fname}]", eff_fname, xml_svrid
+        return xml_kind, xml_body, eff_fname, xml_svrid
     if mk == "file":
         fname = _extract_safe_basename(file_name) or _extract_safe_basename(raw_body) or "未命名文件"
         if fname.startswith("[文件:") and fname.endswith("]"):
-            return "file", fname
-        return "file", f"[文件: {fname}]"
+            return "file", fname, "", None
+        return "file", f"[文件: {fname}]", fname, None
     if mk == "image":
-        return "image", "[图片]"
+        return "image", "[图片]", "", None
     if mk in ("voice", "audio"):
-        return "voice", "[语音]"
+        return "voice", "[语音]", "", None
     if mk == "video":
-        return "video", "[视频]"
+        return "video", "[视频]", "", None
     if mk in ("emoji", "sticker"):
-        return "emoji", "[表情]"
-    return mk or "text", raw_body
+        return "emoji", "[表情]", "", None
+    return mk or "text", raw_body, _extract_safe_basename(file_name), None
 
 
 def _collector_blacklist_scopes(conn: sqlite3.Connection, collector_wxid: str) -> list[str]:
@@ -537,8 +556,8 @@ def ingest_collector_batch(
             cid = (ct.contact_id or "").strip()
             if not cid or cid.endswith("@chatroom") or not is_person_identifier(cid):
                 continue
-            rem = (ct.remark or "").strip()
-            nick = (ct.nickname or "").strip()
+            rem = sanitize_display_name(ct.remark, cid)
+            nick = sanitize_display_name(ct.nickname, cid)
             if cid in bl_contacts or (rem and rem.lower() in bl_names) or (nick and nick.lower() in bl_names):
                 blacklisted_by_name_cids.add(cid)
                 continue
@@ -598,7 +617,7 @@ def ingest_collector_batch(
                 continue
             ckind = "group" if raw_cid.endswith("@chatroom") else cv.kind
             norm_cid, peer_cid = _resolve_conv(raw_cid, ckind)
-            title = (cv.title or "").strip()
+            title = sanitize_display_name(cv.title, raw_cid)
             if ckind == "group" and (norm_cid in bl_groups or (title and title.lower() in bl_names)):
                 dropped_blacklisted += 1
                 continue
@@ -735,13 +754,14 @@ def ingest_collector_batch(
 
             enc_conv = norm_cid if norm_cid.startswith("priv:") else quote(norm_cid, safe="")
             message_id = f"wx-cli:{enc_conv}:{srv_id}"
-            reply_to_mid = f"wx-cli:{enc_conv}:{msg.reply_to_server_id.strip()}" if msg.reply_to_server_id else None
-            norm_kind, norm_body = _normalize_pure_text_body(msg.kind, msg.body, msg.file_name)
+            norm_kind, norm_body, norm_fname, xml_reply_sid = _normalize_pure_text_body(msg.kind, msg.body, msg.file_name)
+            eff_reply_sid = (msg.reply_to_server_id or "").strip() or (xml_reply_sid or "")
+            reply_to_mid = f"wx-cli:{enc_conv}:{eff_reply_sid}" if eff_reply_sid else None
             raw_meta: dict[str, Any] = {"collector_wxid": collector_wxid, "server_id": srv_id}
             if reply_to_mid:
                 raw_meta["reply_to"] = reply_to_mid
-            if msg.file_name:
-                raw_meta["file_name"] = _extract_safe_basename(msg.file_name)
+            if norm_fname:
+                raw_meta["file_name"] = norm_fname
 
             cur = conn.execute(
                 """
