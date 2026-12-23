@@ -30,7 +30,7 @@ from ..identities import is_person_identifier
 from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message, sanitize_display_name
 from .state_db import CollectorStateDB
 
-COLLECTOR_VERSION = "2.1.12"
+COLLECTOR_VERSION = "2.1.15"
 DEFAULT_INITIAL_LOOKBACK_DAYS = 0
 _REFER_SVRID_RE = re.compile(r"<svrid>(\d+)</svrid>")
 

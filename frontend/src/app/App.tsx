@@ -116,7 +116,19 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null),
     [loadError, setLoadError] = useState(""),
     [prefError, setPrefError] = useState(""),
-    [page, setPage] = useState<"todos" | "companies" | "contacts" | "team" | "settings">("todos"),
+    [page, setPage] = useState<"todos" | "companies" | "contacts" | "team" | "settings">(() => {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const qPage = sp.get("page");
+        if (qPage === "settings" || window.location.hash === "#blacklist" || window.location.hash === "#settings") {
+          return "settings";
+        }
+        if (qPage === "todos" || qPage === "companies" || qPage === "contacts" || qPage === "team") {
+          return qPage;
+        }
+      } catch {}
+      return "todos";
+    }),
     [revision, setRevision] = useState(0),
     [syncCompletedSeq, setSyncCompletedSeq] = useState(0),
     [saving, setSaving] = useState(false),

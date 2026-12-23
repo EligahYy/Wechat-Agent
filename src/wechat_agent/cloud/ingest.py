@@ -37,6 +37,37 @@ class CollectorAccountMismatchError(Exception):
         super().__init__(f"expected {expected_wxid}, got {actual_wxid}")
 
 
+class CollectorOwnershipConflictError(Exception):
+    def __init__(self, collector_wxid: str) -> None:
+        self.collector_wxid = collector_wxid
+        super().__init__(f"collector_wxid {collector_wxid} is already bound to another active user")
+
+
+def _assert_collector_not_owned_by_other_active_user(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+    caller_owner_uid: str | None,
+) -> None:
+    wxid = (collector_wxid or "").strip()
+    if not wxid:
+        return
+    row = conn.execute(
+        """
+        SELECT c.owner_user_id, COALESCE(u.active, 0) AS owner_active
+        FROM collector_accounts c
+        LEFT JOIN cloud_users u ON u.user_id = c.owner_user_id
+        WHERE c.collector_wxid = ?
+        """,
+        (wxid,),
+    ).fetchone()
+    if row is None:
+        return
+    existing_owner = str(row["owner_user_id"] or "").strip()
+    caller_uid = (caller_owner_uid or "").strip()
+    if existing_owner and existing_owner != caller_uid and int(row["owner_active"] or 0) == 1:
+        raise CollectorOwnershipConflictError(wxid)
+
+
 class CollectorContactItem(BaseModel):
     contact_id: str
     remark: str = ""
@@ -941,15 +972,17 @@ def claim_collector_by_bind_token(
     else:
         seat_disp = user_disp or nick_clean or collector_wxid.strip()
 
-    col, raw_col_tok = register_or_update_collector(
-        conn,
-        collector_wxid=collector_wxid,
-        display_name=seat_disp[:64],
-        owner_user_id=uid,
-        default_region=eff_reg,
-        enabled=True,
-        rotate_token=True,
-    )
+    with atomic_transaction(conn):
+        _assert_collector_not_owned_by_other_active_user(conn, collector_wxid, uid)
+        col, raw_col_tok = register_or_update_collector(
+            conn,
+            collector_wxid=collector_wxid,
+            display_name=seat_disp[:64],
+            owner_user_id=uid,
+            default_region=eff_reg,
+            enabled=True,
+            rotate_token=True,
+        )
     assert raw_col_tok is not None
     with atomic_transaction(conn):
         conn.execute(
@@ -976,6 +1009,96 @@ def claim_collector_by_bind_token(
             col = dict(refreshed)
             col["last_error"] = ""
     return col, raw_col_tok
+
+
+def rebind_collector_seat(
+    conn: sqlite3.Connection,
+    current_collector: dict[str, Any],
+    *,
+    new_collector_wxid: str,
+    wechat_nickname: str = "",
+    wechat_version: str = "",
+    purge_previous: bool = False,
+) -> tuple[dict[str, Any], str, dict[str, Any] | None]:
+    """Switch an authenticated Mac collector from `current_collector` to `new_collector_wxid`.
+
+    Preserves `owner_user_id` and `default_region`. If `purge_previous=True` and `new_wxid != old_wxid`,
+    physically scrubs all private chats and exclusive groups uploaded by `old_wxid`; otherwise disables
+    the old seat token while retaining historical business records.
+    """
+    old_wxid = str(current_collector.get("collector_wxid") or "").strip()
+    new_wxid = (new_collector_wxid or "").strip()
+    if not new_wxid or new_wxid.endswith("@chatroom"):
+        raise ValueError("invalid_collector_wxid")
+
+    owner_uid = str(current_collector.get("owner_user_id") or "").strip() or None
+    user_disp = ""
+    if owner_uid:
+        u_row = conn.execute(
+            "SELECT display_name, username, active FROM cloud_users WHERE user_id = ?",
+            (owner_uid,),
+        ).fetchone()
+        if u_row is None or int(u_row["active"] or 0) != 1:
+            raise PermissionError("owner_user_inactive")
+        user_disp = str(u_row["display_name"] or u_row["username"] or "").strip()
+
+    eff_reg = normalize_region(str(current_collector.get("default_region") or "eu"))
+    nick_clean = (wechat_nickname or "").strip()
+    if user_disp and nick_clean and nick_clean != user_disp:
+        seat_disp = f"{user_disp}（{nick_clean}）"
+    else:
+        seat_disp = nick_clean or user_disp or new_wxid
+
+    purge_stats: dict[str, Any] | None = None
+    with atomic_transaction(conn):
+        _assert_collector_not_owned_by_other_active_user(conn, new_wxid, owner_uid)
+        if old_wxid and old_wxid != new_wxid:
+            if purge_previous:
+                purge_stats = purge_and_unbind_collector(conn, old_wxid)
+            else:
+                conn.execute(
+                    """
+                    UPDATE collector_accounts
+                    SET enabled = 0, status = 'offline', updated_at = ?
+                    WHERE collector_wxid = ?
+                    """,
+                    (_utc_now(), old_wxid),
+                )
+
+        col, raw_col_tok = register_or_update_collector(
+            conn,
+            collector_wxid=new_wxid,
+            display_name=seat_disp[:64],
+            owner_user_id=owner_uid,
+            default_region=eff_reg,
+            enabled=True,
+            rotate_token=True,
+        )
+        assert raw_col_tok is not None
+        conn.execute(
+            """
+            UPDATE collector_accounts
+            SET status = 'offline',
+                wechat_version = COALESCE(NULLIF(?, ''), wechat_version),
+                updated_at = ?
+            WHERE collector_wxid = ?
+            """,
+            (wechat_version.strip(), _utc_now(), str(col["collector_wxid"])),
+        )
+        conn.execute("DELETE FROM cloud_meta WHERE meta_key = ?", (_diag_meta_key(str(col["collector_wxid"])),))
+        refreshed = conn.execute(
+            """
+            SELECT c.*, COALESCE(u.display_name, '') AS owner_display_name
+            FROM collector_accounts c
+            LEFT JOIN cloud_users u ON u.user_id = c.owner_user_id
+            WHERE c.collector_wxid = ?
+            """,
+            (str(col["collector_wxid"]),),
+        ).fetchone()
+        if refreshed is not None:
+            col = dict(refreshed)
+            col["last_error"] = ""
+    return col, raw_col_tok, purge_stats
 
 
 def purge_and_unbind_collector(

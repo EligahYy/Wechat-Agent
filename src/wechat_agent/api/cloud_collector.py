@@ -189,7 +189,7 @@ def _require_valid_bind_token(request: Request, token: str) -> dict[str, Any]:
 
 @router.post("/api/collector/v1/bind")
 def collector_self_bind(request: Request, payload: CollectorSelfBindPayload):
-    from ..cloud.ingest import claim_collector_by_bind_token
+    from ..cloud.ingest import CollectorOwnershipConflictError, claim_collector_by_bind_token
 
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         try:
@@ -205,6 +205,15 @@ def collector_self_bind(request: Request, payload: CollectorSelfBindPayload):
             return JSONResponse(
                 status_code=401,
                 content={"code": "bind_token_invalid", "message": "安装绑定令牌无效或账号已停用", "details": {}},
+            )
+        except CollectorOwnershipConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": "collector_wxid_owned_by_other_user",
+                    "message": "该微信号已绑定在其他在职成员账号名下，请联系管理员交接或选择你本人的工作微信",
+                    "details": {"collector_wxid": exc.collector_wxid},
+                },
             )
         except ValueError as exc:
             return JSONResponse(
@@ -226,6 +235,55 @@ def collector_self_unbind_purge(request: Request):
     wxid = str(col["collector_wxid"])
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         return purge_and_unbind_collector(conn, wxid)
+
+
+class CollectorSelfRebindPayload(BaseModel):
+    collector_wxid: str
+    wechat_nickname: str = ""
+    wechat_version: str = ""
+    purge_previous: bool = False
+
+
+@router.post("/api/collector/v1/rebind")
+def collector_self_rebind(request: Request, payload: CollectorSelfRebindPayload):
+    from ..cloud.ingest import CollectorOwnershipConflictError, rebind_collector_seat
+
+    col = _require_collector(request)
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        try:
+            new_col, raw_col_tok, purge_stats = rebind_collector_seat(
+                conn,
+                col,
+                new_collector_wxid=payload.collector_wxid,
+                wechat_nickname=payload.wechat_nickname,
+                wechat_version=payload.wechat_version,
+                purge_previous=bool(payload.purge_previous),
+            )
+        except PermissionError:
+            return JSONResponse(
+                status_code=401,
+                content={"code": "collector_owner_inactive", "message": "所属成员账号已停用，无法切换工作微信", "details": {}},
+            )
+        except CollectorOwnershipConflictError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": "collector_wxid_owned_by_other_user",
+                    "message": "该微信号已绑定在其他在职成员账号名下，请联系管理员交接或选择你本人的工作微信",
+                    "details": {"collector_wxid": exc.collector_wxid},
+                },
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"code": str(exc), "message": "所选微信 ID 不合法", "details": {}},
+            )
+    return {
+        "ok": True,
+        "collector": new_col,
+        "collector_token": raw_col_tok,
+        "purge_previous_result": purge_stats,
+    }
 
 
 def load_collector_ca_pem(settings) -> str:
@@ -354,6 +412,12 @@ if ! "${{VENV_DIR}}/bin/python" -c "import httpx, pydantic" >/dev/null 2>&1; the
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
     || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "httpx>=0.27,<1" "pydantic>=2,<3"
 fi
+if ! "${{VENV_DIR}}/bin/python" -c "import rumps" >/dev/null 2>&1; then
+  "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "rumps>=0.4.0,<1" \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "rumps>=0.4.0,<1" \
+    || echo "   [提示] 右上角状态栏组件 rumps 未就绪，将仅运行后台静默采集守护。" >&2
+fi
 if [[ ! -x "${{VENV_DIR}}/bin/wechat-collector" ]] || grep -q "wechat_agent.collector_daemon" "${{VENV_DIR}}/bin/wechat-collector" 2>/dev/null; then
   cat >"${{VENV_DIR}}/bin/wechat-collector" <<'WRAP'
 #!/usr/bin/env bash
@@ -409,11 +473,13 @@ echo "==> [3/4] 扫描本机微信昵称并选择要绑定的【工作微信】.
 LAUNCH_AGENTS_DIR="${{HOME}}/Library/LaunchAgents"
 mkdir -p "${{LAUNCH_AGENTS_DIR}}"
 COLLECTOR_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wechat-collector.plist"
+MENUBAR_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wechat-collector-menubar.plist"
 WX_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wx-cli-serve.plist"
+launchctl unload "${{MENUBAR_PLIST}}" >/dev/null 2>&1 || true
 launchctl unload "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || true
 launchctl unload "${{WX_PLIST}}" >/dev/null 2>&1 || true
 rm -f "${{WX_PLIST}}" >/dev/null 2>&1 || true
-"${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" stop-managed --wx-cli-bin "${{WX_CLI_BIN}}"
+"${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" stop-managed --wx-cli-bin "${{WX_CLI_BIN}}" --include-menubar
 
 "${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" bind \
   --server "${{CLOUD_SERVER}}" \
@@ -554,6 +620,50 @@ if ! launchctl load -w "${{COLLECTOR_PLIST}}" || ! launchctl list com.temucrm.we
   echo "已绑定，但后台服务注册失败。请检查 LaunchAgent 和日志目录 ${{COLLECTOR_HOME}}/logs" >&2
   exit 1
 fi
+if "${{VENV_DIR}}/bin/python" -c "import rumps" >/dev/null 2>&1; then
+  cat >"${{MENUBAR_PLIST}}" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.temucrm.wechat-collector-menubar</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${{HOME}}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:${{HOME}}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${{VENV_DIR}}/bin/wechat-collector</string>
+    <string>--config</string>
+    <string>${{CONFIG_JSON}}</string>
+    <string>menubar</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${{COLLECTOR_HOME}}/logs/menubar.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>${{COLLECTOR_HOME}}/logs/menubar.err.log</string>
+</dict>
+</plist>
+PLIST
+  if launchctl load -w "${{MENUBAR_PLIST}}" >/dev/null 2>&1; then
+    MENUBAR_READY="1"
+  fi
+fi
 if [[ "${{SYNC_RC}}" != 0 ]]; then
   echo "首次同步未完成。后台服务已注册，将定期重试，请检查 ${{COLLECTOR_HOME}}/logs" >&2
   exit 1
@@ -561,6 +671,9 @@ fi
 
 echo ""
 echo "✅ 工作微信采集器已绑定并启动！（锁定微信号：${{BOUND_WXID}}）"
+if [[ "${{MENUBAR_READY:-0}}" == "1" ]]; then
+  echo "   Mac 右上角状态栏已启动「🟢 头程采集」助手（支持立即同步、暂停与换绑工作微信）。"
+fi
 echo "   网页工作台将在数秒内自动更新在线状态与联系人消息。"
 echo "   ⚠️ 如不小心选错成私人微信号，可随时在网页「设置」一键解绑并清除该号全部云端记录，"
 echo "      或在终端执行：${{VENV_DIR}}/bin/wechat-collector --config ${{CONFIG_JSON}} unbind --purge"

@@ -327,6 +327,13 @@ export function SettingsPage({
     syncCompletedSeq,
   ]);
 
+  useEffect(() => {
+    if (active && typeof window !== "undefined" && window.location.hash === "#blacklist") {
+      const el = document.getElementById("sync-blacklist");
+      el?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    }
+  }, [active]);
+
   const prevActiveRef = useRef(active);
   useEffect(() => {
     if (active && !prevActiveRef.current) {
@@ -762,7 +769,7 @@ export function SettingsPage({
         </section>
 
         {/* 3. 个人同步黑名单（每个成员独立维护自己微信不采集的私人好友与非业务群） */}
-        <section className="ag-settings-card" aria-label="我的同步黑名单">
+        <section id="sync-blacklist" className="ag-settings-card" aria-label="我的同步黑名单">
           <header className="ag-settings-card-head">
             <span className="ag-settings-card-title">
               <ShieldBan size={18} aria-hidden="true" />

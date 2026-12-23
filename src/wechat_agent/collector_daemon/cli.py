@@ -1,6 +1,6 @@
 """Command-line entry point (`wechat-collector`) for macOS LaunchAgent / Terminal silent push daemon,
 nickname-based local WeChat account selector (with recent session previews), self-service bind,
-and 1-click wrong-account unbind & physical cloud purge (`unbind --purge`).
+status bar sync control, and 1-click wrong-account unbind & physical cloud purge (`unbind --purge`).
 """
 from __future__ import annotations
 
@@ -23,7 +23,15 @@ import urllib.request
 import httpx
 
 from ..source.wechat_app import detect_macos_wechat_app
-from .pusher import cloud_tls, signal_owned_process, CollectorConfig, CollectorDaemon, DEFAULT_INITIAL_LOOKBACK_DAYS, terminate_collector_wx_cli_workers
+from .pusher import (
+    CollectorConfig,
+    CollectorDaemon,
+    DEFAULT_INITIAL_LOOKBACK_DAYS,
+    cloud_tls,
+    signal_owned_process,
+    terminate_collector_wx_cli_workers,
+)
+from .status_store import CollectorStatusStore
 
 DEFAULT_CONFIG_PATH = Path.home() / ".wechat-agent-collector" / "config.json"
 
@@ -50,6 +58,33 @@ def load_collector_config(config_path: Path) -> CollectorConfig:
         ca_cert_path=Path(ca_raw).expanduser() if ca_raw else None,
         wechat_version=wechat_ver,
         initial_lookback_days=int(raw["initial_lookback_days"]) if raw.get("initial_lookback_days") is not None else DEFAULT_INITIAL_LOOKBACK_DAYS,
+    )
+
+
+def notify_running_daemon_sigusr1(config_path: Path) -> bool:
+    """Wake a running `wechat-collector daemon` immediately via `SIGUSR1` if owned & alive."""
+    if not hasattr(signal, "SIGUSR1"):
+        return False
+    cfg_p = Path(config_path).expanduser()
+    pid_p = cfg_p.parent / "collector.pid"
+    if not pid_p.is_file():
+        return False
+    try:
+        pid = int(pid_p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    return signal_owned_process(
+        pid,
+        f"--config {cfg_p} daemon",
+        signal.SIGUSR1,
+        required_tokens=("collector_daemon", "daemon"),
+        required_paths=(cfg_p,),
+    ) or signal_owned_process(
+        pid,
+        f"--config {cfg_p} daemon",
+        signal.SIGUSR1,
+        required_tokens=("wechat-collector", "daemon"),
+        required_paths=(cfg_p,),
     )
 
 
@@ -155,7 +190,7 @@ def discover_local_wechat_candidates(
         for target_acc in probe_targets:
             if target_acc and target_acc in by_wxid:
                 continue
-            for attempt in range(3):
+            for _attempt in range(3):
                 port = _pick_free_port()
                 eph_url = f"http://127.0.0.1:{port}"
                 with tempfile.TemporaryDirectory(prefix="wx_probe_rt_") as tmp_rt:
@@ -255,6 +290,8 @@ def select_wechat_account_candidate(
     wxid_query: str = "",
     input_fn: Callable[[str], str] | None = None,
     output_fn: Callable[[str], Any] = print,
+    prefer_gui: bool | None = None,
+    gui_only: bool = False,
 ) -> dict[str, Any]:
     """Select a WeChat account by `--wxid`, `--nickname` substring, or interactive numbered/nickname prompt."""
     if not candidates:
@@ -276,6 +313,27 @@ def select_wechat_account_candidate(
             exact = [c for c in matched if str(c.get("nickname") or "").lower() == nq]
             if len(exact) == 1:
                 return exact[0]
+
+    should_try_gui = gui_only or (
+        prefer_gui is True
+        or (
+            prefer_gui is None
+            and input_fn is None
+            and sys.platform == "darwin"
+            and len(candidates) >= 2
+            and os.environ.get("WECHAT_COLLECTOR_NO_GUI") != "1"
+        )
+    )
+    if should_try_gui:
+        from .macos_dialogs import choose_account_via_macos_dialog
+
+        picked_cand, gui_status = choose_account_via_macos_dialog(candidates)
+        if gui_status == "selected" and picked_cand is not None:
+            return picked_cand
+        if gui_status == "cancelled":
+            raise RuntimeError("已取消绑定（请先切换登录工作微信后再运行安装命令）。")
+        if gui_only:
+            raise RuntimeError("无法弹出 macOS 图形选择窗口，请在终端重新运行安装命令。")
 
     output_fn("检测到本机以下微信账号（请核对昵称与最近会话预览，切勿选择私人微信）：")
     default_idx = 1
@@ -310,6 +368,15 @@ def select_wechat_account_candidate(
         output_fn(f"未匹配到唯一账号「{ans}」，请重新输入序号或更准确的昵称。")
 
     raise RuntimeError("多次输入未匹配到有效工作微信账号，已中止绑定。")
+
+
+def _write_collector_config_atomic(cfg_p: Path, payload: dict[str, Any]) -> None:
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cfg_p.parent) as staging:
+        new_config = Path(staging) / "config.json"
+        new_config.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        new_config.chmod(0o600)
+        new_config.replace(cfg_p)
 
 
 async def async_bind_collector(
@@ -357,6 +424,7 @@ async def async_bind_collector(
     payload = {
         "cloud_base_url": cloud_base_url.rstrip("/"),
         "collector_token": data["collector_token"],
+        "bind_token": bind_token.strip(),
         "expected_wxid": selected_wxid.strip(),
         "selected_nickname": selected_nickname.strip(),
         "wx_cli_base_url": wx_cli_base_url.rstrip("/"),
@@ -367,32 +435,177 @@ async def async_bind_collector(
         "initial_lookback_days": DEFAULT_INITIAL_LOOKBACK_DAYS,
         "wechat_version": wechat_version.strip(),
     }
-    with tempfile.TemporaryDirectory(dir=cfg_p.parent) as staging:
-        new_config = Path(staging) / "config.json"
-        new_config.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        new_config.chmod(0o600)
-        new_config.replace(cfg_p)
+    _write_collector_config_atomic(cfg_p, payload)
+    CollectorStatusStore(cfg_p.parent, config_path=cfg_p).resume_sync()
     return data
 
 
-def stop_managed(cfg_p: Path, wx_cli_bin: Path | None) -> None:
-    col_pid_p = cfg_p.parent / "collector.pid"
-    if col_pid_p.is_file():
-        try:
-            signal_owned_process(
-                int(col_pid_p.read_text().strip()),
-                f"--config {cfg_p} daemon",
-                signal.SIGTERM,
-                required_tokens=("collector_daemon", "daemon"),
-                required_paths=(cfg_p,),
-            )
-        except Exception:
-            pass
-        try:
-            col_pid_p.unlink()
-        except OSError:
-            pass
+async def async_rebind_collector(
+    *,
+    config_path: Path,
+    selected_wxid: str,
+    selected_nickname: str = "",
+    purge_previous: bool = False,
+    wechat_version: str = "",
+    cloud_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Switch the bound work WeChat account on this Mac from Menu Bar / CLI without opening Terminal.
 
+    Uses `POST /api/collector/v1/rebind` with the active `collector_token`, and automatically falls back
+    to `POST /api/collector/v1/bind` with stored `bind_token` if the previous `collector_token` was
+    already revoked via the Web UI.
+    """
+    cfg_p = Path(config_path).expanduser()
+    if not cfg_p.is_file():
+        raise FileNotFoundError(f"未找到本机采集器配置文件：{cfg_p}")
+    raw = json.loads(cfg_p.read_text(encoding="utf-8"))
+    cloud_base_url = str(raw.get("cloud_base_url") or "").strip().rstrip("/")
+    if not cloud_base_url:
+        raise ValueError("配置文件缺少云端地址 cloud_base_url")
+    col_tok = str(raw.get("collector_token") or "").strip()
+    bind_tok = str(raw.get("bind_token") or "").strip()
+    ca_raw = str(raw.get("ca_cert_path") or "").strip()
+    ca_cert_path = Path(ca_raw).expanduser() if ca_raw else None
+    wx_bin_raw = str(raw.get("wx_cli_bin") or "").strip()
+    wx_cli_bin = Path(wx_bin_raw).expanduser() if wx_bin_raw else None
+    eff_ver = wechat_version.strip() or str(raw.get("wechat_version") or detect_macos_wechat_app().get("version") or "").strip()
+
+    verify = cloud_tls(cloud_base_url, ca_cert_path, cloud_transport)
+    data: dict[str, Any] | None = None
+    async with httpx.AsyncClient(
+        base_url=cloud_base_url,
+        timeout=25.0,
+        trust_env=False,
+        verify=verify,
+        transport=cloud_transport,
+    ) as client:
+        if col_tok:
+            resp = await client.post(
+                "/api/collector/v1/rebind",
+                headers={"Authorization": f"Bearer {col_tok}"},
+                json={
+                    "collector_wxid": selected_wxid.strip(),
+                    "wechat_nickname": selected_nickname.strip(),
+                    "wechat_version": eff_ver,
+                    "purge_previous": bool(purge_previous),
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+            elif resp.status_code != 401 or not bind_tok:
+                resp.raise_for_status()
+
+        if data is None:
+            if not bind_tok:
+                raise PermissionError("当前采集令牌已失效且本地无绑定令牌，请前往网页工作台「设置」复制安装命令重新绑定。")
+            resp2 = await client.post(
+                "/api/collector/v1/bind",
+                json={
+                    "bind_token": bind_tok,
+                    "collector_wxid": selected_wxid.strip(),
+                    "wechat_nickname": selected_nickname.strip(),
+                    "wechat_version": eff_ver,
+                },
+            )
+            resp2.raise_for_status()
+            data = resp2.json()
+
+    registration = (data.get("collector") or {}).get("created_at") or data["collector_token"]
+    scope = [cloud_base_url, selected_wxid.strip(), registration]
+    key = hashlib.sha256(json.dumps(scope).encode()).hexdigest()[:32]
+    state_db_p = cfg_p.parent / f"collector_state_{key}.sqlite3"
+
+    new_payload = {
+        **raw,
+        "cloud_base_url": cloud_base_url,
+        "collector_token": data["collector_token"],
+        "expected_wxid": selected_wxid.strip(),
+        "selected_nickname": selected_nickname.strip(),
+        "state_db_path": str(state_db_p),
+        "wechat_version": eff_ver,
+    }
+    _write_collector_config_atomic(cfg_p, new_payload)
+    terminate_collector_wx_cli_workers(cfg_p.parent, wx_cli_bin)
+    store = CollectorStatusStore(cfg_p.parent, config_path=cfg_p)
+    store.resume_sync()
+    store.request_force_sync()
+    notify_running_daemon_sigusr1(cfg_p)
+    return data
+
+
+def _terminate_owned_pid_file(
+    pid_file: Path,
+    *,
+    command: str,
+    subcmd_token: str,
+    cfg_p: Path,
+    wait_seconds: float = 2.5,
+) -> None:
+    if not pid_file.is_file():
+        return
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = 0
+    if pid > 1:
+        signaled = signal_owned_process(
+            pid,
+            command,
+            signal.SIGTERM,
+            required_tokens=("collector_daemon", subcmd_token),
+            required_paths=(cfg_p,),
+        ) or signal_owned_process(
+            pid,
+            command,
+            signal.SIGTERM,
+            required_tokens=("wechat-collector", subcmd_token),
+            required_paths=(cfg_p,),
+        )
+        if signaled:
+            deadline = time.monotonic() + max(0.2, wait_seconds)
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                time.sleep(0.04)
+            else:
+                (
+                    signal_owned_process(
+                        pid,
+                        command,
+                        signal.SIGKILL,
+                        required_tokens=("collector_daemon", subcmd_token),
+                        required_paths=(cfg_p,),
+                    )
+                    or signal_owned_process(
+                        pid,
+                        command,
+                        signal.SIGKILL,
+                        required_tokens=("wechat-collector", subcmd_token),
+                        required_paths=(cfg_p,),
+                    )
+                )
+    try:
+        pid_file.unlink()
+    except OSError:
+        pass
+
+
+def stop_managed(cfg_p: Path, wx_cli_bin: Path | None, *, include_menubar: bool = False) -> None:
+    _terminate_owned_pid_file(
+        cfg_p.parent / "collector.pid",
+        command=f"--config {cfg_p} daemon",
+        subcmd_token="daemon",
+        cfg_p=cfg_p,
+    )
+    if include_menubar:
+        _terminate_owned_pid_file(
+            cfg_p.parent / "menubar.pid",
+            command=f"--config {cfg_p} menubar",
+            subcmd_token="menubar",
+            cfg_p=cfg_p,
+        )
     terminate_collector_wx_cli_workers(cfg_p.parent, wx_cli_bin)
 
 
@@ -424,12 +637,16 @@ async def async_unbind_collector(
                 result = resp.json()
 
     la_dir = Path.home() / "Library/LaunchAgents"
-    for plist_name in ("com.temucrm.wechat-collector.plist", "com.temucrm.wx-cli-serve.plist"):
+    for plist_name in (
+        "com.temucrm.wechat-collector-menubar.plist",
+        "com.temucrm.wechat-collector.plist",
+        "com.temucrm.wx-cli-serve.plist",
+    ):
         plist_p = la_dir / plist_name
         if plist_p.is_file():
             subprocess.run(["launchctl", "unload", str(plist_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-    stop_managed(cfg_p, cfg.wx_cli_bin)
+    stop_managed(cfg_p, cfg.wx_cli_bin, include_menubar=True)
 
     if cfg.state_db_path:
         for suffix in ("", "-wal", "-shm"):
@@ -439,6 +656,13 @@ async def async_unbind_collector(
                     cand_db.unlink()
                 except OSError:
                     pass
+    for state_file in ("runtime_status.json", "control_state.json"):
+        sf = cfg_p.parent / state_file
+        if sf.exists():
+            try:
+                sf.unlink()
+            except OSError:
+                pass
     try:
         cfg_p.unlink()
     except OSError:
@@ -446,8 +670,23 @@ async def async_unbind_collector(
     return result
 
 
-async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int) -> int:
-    lock_dir = Path(cfg.state_db_path).expanduser().parent
+async def _wait_for_stop_or_wake(stop_event: asyncio.Event, wake_event: asyncio.Event, timeout_s: float) -> None:
+    if stop_event.is_set() or wake_event.is_set():
+        return
+    stop_task = asyncio.create_task(stop_event.wait())
+    wake_task = asyncio.create_task(wake_event.wait())
+    try:
+        await asyncio.wait({stop_task, wake_task}, timeout=max(0.5, float(timeout_s)), return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for t in (stop_task, wake_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(stop_task, wake_task, return_exceptions=True)
+
+
+async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int, *, config_path: Path | None = None) -> int:
+    cfg_p = Path(config_path).expanduser() if config_path is not None else None
+    lock_dir = cfg_p.parent if cfg_p is not None else Path(cfg.state_db_path).expanduser().parent
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / "collector.lock"
     pid_path = lock_dir / "collector.pid"
@@ -469,29 +708,76 @@ async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int) -> int:
     except OSError:
         pass
 
+    store = CollectorStatusStore(lock_dir, config_path=cfg_p)
     stop_event = asyncio.Event()
+    wake_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
+        except (NotImplementedError, RuntimeError):
+            pass
+    if hasattr(signal, "SIGUSR1"):
+        try:
+            loop.add_signal_handler(signal.SIGUSR1, wake_event.set)
+        except (NotImplementedError, RuntimeError):
             pass
 
-    daemon = CollectorDaemon(cfg)
+    active_cfg = cfg
+    last_cfg_mtime: int | None = cfg_p.stat().st_mtime_ns if (cfg_p and cfg_p.is_file()) else None
+    daemon = CollectorDaemon(active_cfg)
     try:
         while not stop_event.is_set():
-            try:
-                res = await daemon.run_sync_cycle()
-                print(json.dumps(res, ensure_ascii=False), flush=True)
-                if res.get("status") == "unbound_token_revoked":
-                    break
-            except Exception as exc:
-                print(json.dumps({"status": "cycle_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=max(10, interval_seconds))
-            except asyncio.TimeoutError:
-                continue
+            wake_event.clear()
+            if cfg_p is not None and cfg_p.is_file():
+                try:
+                    cur_mtime = cfg_p.stat().st_mtime_ns
+                    if last_cfg_mtime != cur_mtime:
+                        reloaded = load_collector_config(cfg_p)
+                        if reloaded.collector_token:
+                            active_cfg = reloaded
+                            daemon = CollectorDaemon(active_cfg)
+                        last_cfg_mtime = cur_mtime
+                except Exception:
+                    pass
+
+            eff = store.read_effective_status()
+            force_nonce = store.pending_force_sync_nonce()
+            if eff["is_paused"] and not force_nonce:
+                store.mark_paused_idle(daemon_pid=os.getpid())
+            else:
+                store.mark_syncing(daemon_pid=os.getpid())
+                try:
+                    res = await daemon.run_sync_cycle()
+                    store.record_cycle_result(
+                        res,
+                        daemon_pid=os.getpid(),
+                        handled_force_nonce=force_nonce,
+                    )
+                    print(json.dumps(res, ensure_ascii=False), flush=True)
+                    if res.get("status") == "unbound_token_revoked":
+                        break
+                except Exception as exc:
+                    err_res = {"status": "cycle_error", "error": str(exc), "pushed_messages": 0}
+                    store.record_cycle_result(
+                        err_res,
+                        daemon_pid=os.getpid(),
+                        handled_force_nonce=force_nonce,
+                    )
+                    print(json.dumps({"status": "cycle_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+            wait_s = float(max(10, interval_seconds))
+            post_eff = store.read_effective_status()
+            rem = post_eff.get("pause_remaining_seconds")
+            if isinstance(rem, int) and rem > 0:
+                wait_s = min(wait_s, float(rem) + 0.5)
+            await _wait_for_stop_or_wake(stop_event, wake_event, wait_s)
     finally:
+        if hasattr(signal, "SIGUSR1"):
+            try:
+                loop.remove_signal_handler(signal.SIGUSR1)
+            except Exception:
+                pass
         try:
             lock_fp.close()
         except Exception:
@@ -500,15 +786,24 @@ async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="半托头程CRM Mac 纯文本静默推送采集守护进程")
+    parser = argparse.ArgumentParser(description="半托头程CRM Mac 纯文本静默推送采集守护进程与状态栏助手")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="采集器配置文件路径")
     sub = parser.add_subparsers(dest="cmd", required=False)
 
     sub.add_parser("run-once", help="立即执行一轮增量采集与推送")
     p_daemon = sub.add_parser("daemon", help="常驻后台定时增量推送（供终端后台与 LaunchAgent 调用）")
     p_daemon.add_argument("--interval", type=int, default=180, help="轮询间隔秒数（默认 180 秒 / 3 分钟）")
+    sub.add_parser("menubar", help="启动 macOS 右上角状态栏图形化采集助手（不占 Dock 栏）")
 
-    sub.add_parser("stop-managed").add_argument("--wx-cli-bin", type=Path)
+    sub.add_parser("status", help="输出当前采集器与暂停控制状态 JSON")
+    sub.add_parser("trigger-sync", help="向后台守护进程发送即时同步唤醒信号")
+    p_pause = sub.add_parser("pause", help="暂停后台自动采集")
+    p_pause.add_argument("--minutes", type=int, default=0, help="暂停分钟数（传 0 或不传表示暂停至手动恢复）")
+    sub.add_parser("resume", help="恢复后台自动采集并立即唤醒同步")
+
+    p_stop = sub.add_parser("stop-managed")
+    p_stop.add_argument("--wx-cli-bin", type=Path)
+    p_stop.add_argument("--include-menubar", action="store_true", default=False)
     p_disc = sub.add_parser("discover-accounts", help="列出本机微信昵称与最近会话预览")
     p_disc.add_argument("--wx-cli-bin", type=Path, default=None)
     p_disc.add_argument("--wx-port", type=int, default=9100)
@@ -528,9 +823,45 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "run-once"
+    cfg_path = args.config.expanduser()
 
     if cmd == "stop-managed":
-        stop_managed(args.config.expanduser(), args.wx_cli_bin)
+        stop_managed(cfg_path, args.wx_cli_bin, include_menubar=bool(getattr(args, "include_menubar", False)))
+        return 0
+
+    if cmd == "menubar":
+        from .menubar import run_menubar_app
+
+        return run_menubar_app(cfg_path)
+
+    if cmd == "status":
+        snap = CollectorStatusStore(cfg_path.parent, config_path=cfg_path).read_effective_status()
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "pause":
+        store = CollectorStatusStore(cfg_path.parent, config_path=cfg_path)
+        mins = int(getattr(args, "minutes", 0) or 0)
+        if mins > 0:
+            store.pause_for_seconds(mins * 60)
+        else:
+            store.pause_indefinitely()
+        notify_running_daemon_sigusr1(cfg_path)
+        print(json.dumps(store.read_effective_status(), ensure_ascii=False))
+        return 0
+
+    if cmd == "resume":
+        store = CollectorStatusStore(cfg_path.parent, config_path=cfg_path)
+        store.resume_sync()
+        notify_running_daemon_sigusr1(cfg_path)
+        print(json.dumps(store.read_effective_status(), ensure_ascii=False))
+        return 0
+
+    if cmd == "trigger-sync":
+        store = CollectorStatusStore(cfg_path.parent, config_path=cfg_path)
+        nonce = store.request_force_sync()
+        woke = notify_running_daemon_sigusr1(cfg_path)
+        print(json.dumps({"ok": True, "woke_daemon": woke, "nonce": nonce}, ensure_ascii=False))
         return 0
 
     if cmd == "discover-accounts":
@@ -549,7 +880,7 @@ def main(argv: list[str] | None = None) -> int:
         wx_app = detect_macos_wechat_app()
         res = asyncio.run(
             async_bind_collector(
-                config_path=args.config,
+                config_path=cfg_path,
                 cloud_base_url=args.server,
                 bind_token=args.bind_token,
                 selected_wxid=chosen["wxid"],
@@ -565,19 +896,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
 
     if cmd == "unbind":
-        res = asyncio.run(async_unbind_collector(config_path=args.config, purge=bool(args.purge)))
+        res = asyncio.run(async_unbind_collector(config_path=cfg_path, purge=bool(args.purge)))
         print(json.dumps(res, ensure_ascii=False))
         return 0
 
-    cfg = load_collector_config(args.config)
+    cfg = load_collector_config(cfg_path)
     if not cfg.collector_token:
         print("Missing collector_token in config or CRM_COLLECTOR_TOKEN", file=sys.stderr)
         return 2
 
     if cmd == "daemon":
-        return asyncio.run(_daemon_loop(cfg, getattr(args, "interval", 180)))
+        return asyncio.run(_daemon_loop(cfg, getattr(args, "interval", 180), config_path=cfg_path))
 
+    store = CollectorStatusStore(cfg_path.parent, config_path=cfg_path)
+    store.mark_syncing()
     res = asyncio.run(CollectorDaemon(cfg).run_sync_cycle())
+    store.record_cycle_result(res)
     print(json.dumps(res, ensure_ascii=False))
     return 0 if res.get("status") == "ok" else 1
 

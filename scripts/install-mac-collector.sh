@@ -115,9 +115,10 @@ BOUND_WXID=""
 
 if [[ -n "$BIND_TOKEN" ]]; then
   echo "==> [3/5] 按微信昵称选择要绑定的工作微信并自动关联云端账号..."
+  launchctl unload "$HOME/Library/LaunchAgents/com.temucrm.wechat-collector-menubar.plist" >/dev/null 2>&1 || true
   launchctl unload "$HOME/Library/LaunchAgents/com.temucrm.wechat-collector.plist" >/dev/null 2>&1 || true
   launchctl unload "$HOME/Library/LaunchAgents/com.temucrm.wx-cli-serve.plist" >/dev/null 2>&1 || true
-  "$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" stop-managed --wx-cli-bin "$WX_CLI_BIN"
+  "$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" stop-managed --wx-cli-bin "$WX_CLI_BIN" --include-menubar
   BIND_ARGS=(--server "$CLOUD_SERVER" --bind-token "$BIND_TOKEN" --wx-port "$WX_CLI_PORT" --blacklist-file "$LOCAL_BLACKLIST_PATH")
   if [[ -n "$WX_CLI_BIN" ]]; then
     BIND_ARGS+=(--wx-cli-bin "$WX_CLI_BIN")
@@ -247,6 +248,50 @@ sync_rc=0
 if ! launchctl load -w "$COLLECTOR_PLIST" || ! launchctl list com.temucrm.wechat-collector >/dev/null; then
   echo "后台服务注册失败，请检查 LaunchAgent" >&2
   exit 1
+fi
+MENUBAR_PLIST="$LAUNCH_AGENTS_DIR/com.temucrm.wechat-collector-menubar.plist"
+if "$VENV_DIR/bin/python" -c "import rumps" >/dev/null 2>&1; then
+  launchctl unload "$MENUBAR_PLIST" >/dev/null 2>&1 || true
+  cat >"$MENUBAR_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.temucrm.wechat-collector-menubar</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${VENV_DIR}/bin/wechat-collector</string>
+    <string>--config</string>
+    <string>${CONFIG_JSON}</string>
+    <string>menubar</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${COLLECTOR_HOME}/logs/menubar.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>${COLLECTOR_HOME}/logs/menubar.err.log</string>
+</dict>
+</plist>
+PLIST
+  launchctl load -w "$MENUBAR_PLIST" >/dev/null 2>&1 || true
 fi
 if [[ "$sync_rc" != 0 ]]; then
   echo "首次同步未完成，后台将定期重试，请查看 $COLLECTOR_HOME/logs" >&2
