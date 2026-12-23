@@ -45,7 +45,15 @@ def put_model(request:Request,body:ModelSettingsUpdate):
     try:
         with closing(open_existing_db(request.app.state.database_path)) as conn:
             authorize(conn,request,body.account_id,admin_only_in_cloud=True)
-            return save_settings(conn,body,store(request))
+            res = save_settings(conn,body,store(request))
+        if getattr(getattr(request.app.state, 'services', None), 'auto_run', True):
+            coord = getattr(request.app.state, 'auto_pipeline', None)
+            if coord is not None and coord.is_enabled(body.account_id):
+                try:
+                    coord.trigger_tick(body.account_id, force=True, manual=False)
+                except Exception:
+                    pass
+        return res
     except ModelCallError as error:raise OperationError(error.code,503) from None
     except sqlite3.Error:raise OperationError('model_settings_write_failed',503) from None
 

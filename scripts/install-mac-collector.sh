@@ -144,7 +144,7 @@ payload = {
     "ca_cert_path": sys.argv[5],
     "local_blacklist_path": sys.argv[6],
     "state_db_path": str(cfg_path.parent / "collector_state.sqlite3"),
-    "initial_lookback_days": 30,
+    "initial_lookback_days": 0,
 }
 cfg_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 cfg_path.chmod(0o600)
@@ -236,7 +236,7 @@ if command -v launchctl >/dev/null 2>&1; then
   fi
 fi
 
-echo "==> [5/5] 执行首次连通性与近 30 天会话同步..."
+echo "==> [5/5] 执行首次连通性与全量历史会话同步..."
 "$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" run-once || true
 
 if command -v launchctl >/dev/null 2>&1; then

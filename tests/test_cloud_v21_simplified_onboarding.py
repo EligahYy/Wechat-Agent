@@ -561,7 +561,7 @@ def test_task3_collector_skips_zombie_contacts_and_supports_nickname_bind_and_un
         # 3. Run sync cycle with 200 zombie contacts + 1 stale 120d contact + 1 active private seller + 1 group speaker
         now_ts = int(time.time())
         recent_ts = now_ts - 2 * 86400
-        stale_120d_ts = now_ts - 120 * 86400
+        stale_120d_ts = now_ts - 240 * 86400
 
         contacts_wire = [
             {"user_name": f"wxid_zombie_{i:03d}", "remark": f"躺尸好友{i}", "nick_name": f"Z{i}"}
@@ -686,19 +686,19 @@ def test_task3_collector_skips_zombie_contacts_and_supports_nickname_bind_and_un
         daemon = CollectorDaemon(loaded_cfg, cloud_transport=cloud_transport, wx_transport=httpx.MockTransport(wx_handler))
         sync_res = await daemon.run_sync_cycle()
         assert sync_res["status"] == "ok"
-        assert sync_res["pushed_messages"] == 2
+        assert sync_res["pushed_messages"] == 3
 
         with closing(open_db(db_path)) as conn:
             uploaded_cids = {
                 str(r[0])
                 for r in conn.execute("SELECT contact_id FROM contacts WHERE account_id = ?", (CLOUD_SHARED_ACCOUNT_ID,)).fetchall()
             }
-            # Active contacts ARE uploaded:
+            # Contacts with real chat messages (recent + full history) ARE uploaded:
             assert "wxid_active_seller" in uploaded_cids
             assert "wxid_group_speaker" in uploaded_cids
-            # ZERO zombie address-book contacts and ZERO 120d-stale friends uploaded!
+            assert "wxid_stale_friend" in uploaded_cids
+            # ZERO silent address-book zombie contacts (0 messages) uploaded!
             assert not any(c.startswith("wxid_zombie_") for c in uploaded_cids), f"Zombie contacts leaked: {uploaded_cids}"
-            assert "wxid_stale_friend" not in uploaded_cids
 
         # 4. Execute CLI unbind --purge -> wipes cloud records & cleans local config
         unbind_res = await collector_cli.async_unbind_collector(

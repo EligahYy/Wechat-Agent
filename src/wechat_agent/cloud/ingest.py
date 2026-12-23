@@ -176,7 +176,75 @@ def register_or_update_collector(
     return dict(row), raw_token
 
 
+def _diag_meta_key(collector_wxid: str) -> str:
+    return f"collector_diag:{collector_wxid}"
+
+
+def _save_collector_diagnostic(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+    *,
+    status_override: str = "",
+    last_error: str = "",
+    now: str,
+) -> None:
+    key = _diag_meta_key(collector_wxid)
+    err_clean = (last_error or "").strip()[:360]
+    ov_clean = (status_override or "").strip()
+    if not err_clean and not ov_clean:
+        conn.execute("DELETE FROM cloud_meta WHERE meta_key = ?", (key,))
+        return
+    payload = json.dumps({"status_override": ov_clean, "last_error": err_clean}, ensure_ascii=False)
+    conn.execute(
+        """
+        INSERT INTO cloud_meta (meta_key, int_value, text_value, updated_at)
+        VALUES (?, 0, ?, ?)
+        ON CONFLICT(meta_key) DO UPDATE SET
+            text_value = excluded.text_value,
+            updated_at = excluded.updated_at
+        """,
+        (key, payload, now),
+    )
+
+
+def load_collector_diagnostics_map(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    try:
+        rows = conn.execute(
+            "SELECT meta_key, text_value FROM cloud_meta WHERE meta_key LIKE 'collector_diag:%'"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return out
+    for r in rows:
+        mk = str(r["meta_key"] or "")
+        wxid = mk[len("collector_diag:") :]
+        if not wxid:
+            continue
+        try:
+            parsed = json.loads(str(r["text_value"] or "{}"))
+            if isinstance(parsed, dict):
+                out[wxid] = {
+                    "status_override": str(parsed.get("status_override") or ""),
+                    "last_error": str(parsed.get("last_error") or ""),
+                }
+        except Exception:
+            continue
+    return out
+
+
+def _apply_collector_diag(item: dict[str, Any], diag_map: dict[str, dict[str, str]]) -> dict[str, Any]:
+    d = diag_map.get(str(item.get("collector_wxid") or ""))
+    if d:
+        if d.get("status_override") and item.get("status") == "offline":
+            item["status"] = d["status_override"]
+        item["last_error"] = d.get("last_error") or ""
+    else:
+        item["last_error"] = ""
+    return item
+
+
 def list_collector_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    diag_map = load_collector_diagnostics_map(conn)
     rows = conn.execute(
         """
         SELECT c.collector_wxid, c.display_name, c.owner_user_id,
@@ -190,7 +258,22 @@ def list_collector_accounts(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         ORDER BY c.default_region ASC, c.created_at ASC
         """
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [_apply_collector_diag(dict(r), diag_map) for r in rows]
+
+
+def list_user_collector_accounts(conn: sqlite3.Connection, user_id: str) -> list[dict[str, Any]]:
+    diag_map = load_collector_diagnostics_map(conn)
+    rows = conn.execute(
+        """
+        SELECT collector_wxid, display_name, default_region, status, wechat_version,
+               last_heartbeat_at, last_push_at, pushed_today_count
+        FROM collector_accounts
+        WHERE owner_user_id = ? AND enabled = 1
+        ORDER BY created_at ASC
+        """,
+        (user_id,),
+    ).fetchall()
+    return [_apply_collector_diag(dict(r), diag_map) for r in rows]
 
 
 def authenticate_collector_token(conn: sqlite3.Connection, bearer_token: str | None) -> dict[str, Any] | None:
@@ -316,7 +399,7 @@ def _load_active_blacklist_for_collector(
                 bl_groups.add(tid)
             else:
                 bl_contacts.add(tid)
-        if mname:
+        elif mname:
             bl_names.add(mname)
     return bl_contacts, bl_groups, bl_names
 
@@ -361,15 +444,26 @@ def record_collector_heartbeat(
     wechat_version: str = "",
     collector_version: str = "",
     wechat_unlocked: bool = True,
+    wx_cli_reachable: bool = True,
+    last_error: str = "",
 ) -> dict[str, Any]:
     now = _utc_now()
     act_wxid = (active_wechat_wxid or "").strip()
-    if not wechat_unlocked:
-        status = "wechat_locked"
+    status_override = ""
+    if not wx_cli_reachable:
+        db_status = "offline"
+        status_override = "wx_cli_error"
+    elif not wechat_unlocked:
+        db_status = "wechat_locked"
     elif act_wxid and act_wxid != collector_wxid:
-        status = "account_mismatch"
+        db_status = "account_mismatch"
     else:
-        status = "online"
+        db_status = "online"
+
+    eff_status = status_override or db_status
+    err_msg = (last_error or "").strip()
+    if not wx_cli_reachable and not err_msg:
+        err_msg = "本机 wx-cli 数据源未连接"
 
     with atomic_transaction(conn):
         conn.execute(
@@ -383,11 +477,18 @@ def record_collector_heartbeat(
                 updated_at = ?
             WHERE collector_wxid = ?
             """,
-            (status, act_wxid, wechat_version.strip(), collector_version.strip(), now, now, collector_wxid),
+            (db_status, act_wxid, wechat_version.strip(), collector_version.strip(), now, now, collector_wxid),
+        )
+        _save_collector_diagnostic(
+            conn,
+            collector_wxid,
+            status_override=status_override,
+            last_error=err_msg,
+            now=now,
         )
     snap = get_collector_policy_snapshot(conn, collector_wxid)
-    snap["status"] = status
-    if status == "account_mismatch":
+    snap["status"] = eff_status
+    if db_status == "account_mismatch":
         raise CollectorAccountMismatchError(collector_wxid, act_wxid)
     return snap
 
@@ -509,9 +610,15 @@ def ingest_collector_batch(
                 is_op_peer = peer_cid in all_operator_wxids
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO contacts (
+                    INSERT INTO contacts (
                         account_id, contact_id, remark, nickname, is_self, role, role_locked, identity_state
                     ) VALUES (?, ?, '', ?, 0, ?, ?, 'active')
+                    ON CONFLICT(account_id, contact_id) DO UPDATE SET
+                        nickname = CASE
+                            WHEN (contacts.nickname IS NULL OR trim(contacts.nickname) = '') AND excluded.nickname != ''
+                            THEN excluded.nickname
+                            ELSE contacts.nickname
+                        END
                     """,
                     (CLOUD_SHARED_ACCOUNT_ID, peer_cid, title, "platform" if is_op_peer else "unknown", 1 if is_op_peer else 0),
                 )
@@ -821,15 +928,18 @@ def claim_collector_by_bind_token(
         rotate_token=True,
     )
     assert raw_col_tok is not None
-    if wechat_version.strip():
-        record_collector_heartbeat(
-            conn,
-            str(col["collector_wxid"]),
-            active_wechat_wxid=str(col["collector_wxid"]),
-            wechat_version=wechat_version.strip(),
-            collector_version="2.1.0",
-            wechat_unlocked=True,
+    with atomic_transaction(conn):
+        conn.execute(
+            """
+            UPDATE collector_accounts
+            SET status = 'offline',
+                wechat_version = COALESCE(NULLIF(?, ''), wechat_version),
+                updated_at = ?
+            WHERE collector_wxid = ?
+            """,
+            (wechat_version.strip(), _utc_now(), str(col["collector_wxid"])),
         )
+        conn.execute("DELETE FROM cloud_meta WHERE meta_key = ?", (_diag_meta_key(str(col["collector_wxid"])),))
         refreshed = conn.execute(
             """
             SELECT c.*, COALESCE(u.display_name, '') AS owner_display_name
@@ -841,6 +951,7 @@ def claim_collector_by_bind_token(
         ).fetchone()
         if refreshed is not None:
             col = dict(refreshed)
+            col["last_error"] = ""
     return col, raw_col_tok
 
 
@@ -950,6 +1061,7 @@ def purge_and_unbind_collector(
         conn.execute("DELETE FROM contact_collector_remarks WHERE collector_wxid = ?", (wxid,))
         conn.execute("DELETE FROM collector_resync_tasks WHERE collector_wxid = ?", (wxid,))
         conn.execute("DELETE FROM sync_blacklist WHERE scope_collector_wxid = ?", (wxid,))
+        conn.execute("DELETE FROM cloud_meta WHERE meta_key = ?", (_diag_meta_key(wxid),))
         conn.execute("DELETE FROM collector_accounts WHERE collector_wxid = ?", (wxid,))
 
         other_operator_wxids = {

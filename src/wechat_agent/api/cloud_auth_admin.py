@@ -476,20 +476,11 @@ def me_get_collector_onboarding(
     request: Request,
     user: CloudUser = Depends(require_cloud_user),
 ):
-    from ..cloud.ingest import get_or_create_user_bind_token
+    from ..cloud.ingest import get_or_create_user_bind_token, list_user_collector_accounts
 
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         bind_tok = get_or_create_user_bind_token(conn, user.user_id, rotate=False)
-        rows = conn.execute(
-            """
-            SELECT collector_wxid, display_name, default_region, status, wechat_version,
-                   last_heartbeat_at, last_push_at, pushed_today_count
-            FROM collector_accounts
-            WHERE owner_user_id = ? AND enabled = 1
-            ORDER BY created_at ASC
-            """,
-            (user.user_id,),
-        ).fetchall()
+        collectors = list_user_collector_accounts(conn, user.user_id)
     origin = _resolve_public_origin(request)
     install_sh_url = f"{origin}/api/collector/v1/install.sh?token={bind_tok}"
     command_url = f"{origin}/api/collector/v1/install.command?token={bind_tok}"
@@ -499,7 +490,7 @@ def me_get_collector_onboarding(
         "install_url": install_sh_url,
         "install_command": f'curl -fsSLk "{install_sh_url}" | bash',
         "command_download_url": command_url,
-        "collectors": [dict(r) for r in rows],
+        "collectors": collectors,
     }
 
 
@@ -533,6 +524,27 @@ def me_list_personal_blacklist(
 
     with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
         return list_personal_blacklist(conn, user.user_id)
+
+
+@router.get("/api/cloud/me/blacklist/candidates")
+def me_search_personal_blacklist_candidates(
+    request: Request,
+    target_type: Literal["contact", "group"] = "contact",
+    q: str = "",
+    limit: int = 25,
+    user: CloudUser = Depends(require_cloud_user),
+):
+    from ..cloud.blacklist import search_personal_blacklist_candidates
+
+    safe_limit = max(1, min(int(limit or 25), 50))
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
+        return search_personal_blacklist_candidates(
+            conn,
+            user.user_id,
+            target_type=target_type,
+            q=q,
+            limit=safe_limit,
+        )
 
 
 @router.post("/api/cloud/me/blacklist")
@@ -616,3 +628,44 @@ def admin_delete_and_purge_collector(
         if existing is None:
             return {"ok": True, "already_unbound": True, "collector_wxid": wxid}
         return purge_and_unbind_collector(conn, wxid)
+
+
+@router.post("/api/cloud/admin/collectors/{collector_wxid}/resync-history")
+def admin_trigger_collector_180d_resync(
+    collector_wxid: str,
+    request: Request,
+    _admin: CloudUser = Depends(require_cloud_admin),
+):
+    from datetime import datetime, timezone
+    import uuid
+    from ..v2.company_links import atomic_transaction
+
+    wxid = collector_wxid.strip()
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        col = conn.execute(
+            "SELECT collector_wxid FROM collector_accounts WHERE collector_wxid = ?",
+            (wxid,),
+        ).fetchone()
+        if col is None:
+            return JSONResponse(
+                status_code=404,
+                content={"code": "collector_not_found", "message": "该工作微信席位不存在", "details": {}},
+            )
+        with atomic_transaction(conn):
+            pending = conn.execute(
+                "SELECT task_id FROM collector_resync_tasks WHERE collector_wxid = ? AND target_id = '*' AND status = 'pending' LIMIT 1",
+                (wxid,),
+            ).fetchone()
+            if pending is not None:
+                task_id = str(pending["task_id"])
+            else:
+                task_id = f"rs_{uuid.uuid4().hex[:12]}"
+                conn.execute(
+                    """
+                    INSERT INTO collector_resync_tasks (task_id, collector_wxid, target_type, target_id, status, created_at)
+                    VALUES (?, ?, 'group', '*', 'pending', ?)
+                    """,
+                    (task_id, wxid, now),
+                )
+    return {"ok": True, "collector_wxid": wxid, "task_id": task_id, "lookback_days": 0}

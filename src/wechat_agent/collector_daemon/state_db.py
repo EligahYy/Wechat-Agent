@@ -132,6 +132,10 @@ class CollectorStateDB:
         with self._connect() as conn:
             conn.execute("DELETE FROM conversation_cursors WHERE conversation_id = ?", (tid,))
 
+    def reset_all_cursors(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM conversation_cursors")
+
     def replace_blacklist(self, policy_version: int, entries: list[dict[str, Any]]) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM cached_blacklist")
@@ -168,6 +172,6 @@ class CollectorStateDB:
                         groups.add(tid)
                     else:
                         contacts.add(tid)
-                if mname:
+                elif mname:
                     names.add(mname)
         return contacts, groups, names

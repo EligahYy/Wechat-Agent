@@ -32,7 +32,9 @@ type AdminCollectorItem = {
   last_heartbeat_at: string | null;
   last_push_at: string | null;
   pushed_today_count: number;
+  last_error?: string;
 };
+
 
 function formatRegionLabel(reg: CloudRegion): string {
   return reg === "us" ? "美区 (GLO)" : "欧区 (EU)";
@@ -252,6 +254,20 @@ export function TeamAndCollectorsPage({
     }
   };
 
+  const handleTriggerResync180d = async (wxid: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await request(`/api/cloud/admin/collectors/${encodeURIComponent(wxid)}/resync-history`, {
+        method: "POST",
+      });
+      notify(`已下发全量聊天记录补拉指令（${wxid} 将在下次心跳自动全量同步）`);
+    } catch (err) {
+      notify(messageFor(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const modelConfigured = settings.model?.state === "configured" && Boolean(settings.model?.model_id);
   const currentUserId = settings.cloud_user?.user_id || "";
@@ -805,7 +821,9 @@ export function TeamAndCollectorsPage({
                         className={`bento-badge ${
                           c.status === "online"
                             ? "green"
-                            : c.status === "account_mismatch"
+                            : c.status === "account_mismatch" ||
+                                c.status === "wx_cli_error" ||
+                                c.status === "wechat_locked"
                               ? "amber"
                               : "muted"
                         }`}
@@ -814,7 +832,11 @@ export function TeamAndCollectorsPage({
                           ? "在线"
                           : c.status === "account_mismatch"
                             ? "切号熔断"
-                            : "离线"}
+                            : c.status === "wx_cli_error"
+                              ? "数据源异常"
+                              : c.status === "wechat_locked"
+                                ? "微信未解锁"
+                                : "离线"}
                       </span>{" "}
                       {c.wechat_version && <small>v{c.wechat_version}</small>}{" "}
                       {c.last_heartbeat_at && (
@@ -822,19 +844,36 @@ export function TeamAndCollectorsPage({
                           ({formatBeijingShortTime(c.last_heartbeat_at)})
                         </small>
                       )}
+                      {c.last_error && (
+                        <div className="ag-purge-error" style={{ marginTop: 4, fontSize: 12 }}>
+                          {c.last_error}
+                        </div>
+                      )}
                     </td>
                     <td>{c.pushed_today_count} 条</td>
                     <td>
-                      <button
-                        type="button"
-                        className="bento-btn danger xs"
-                        aria-label={`解绑并清库 ${c.collector_wxid}`}
-                        disabled={busy}
-                        onClick={() => void handleForceUnbindCollector(c.collector_wxid)}
-                      >
-                        <Trash2 size={12} />
-                        <span>解绑并清库</span>
-                      </button>
+                      <div className="bento-asset-actions">
+                        <button
+                          type="button"
+                          className="bento-btn ghost xs"
+                          aria-label={`全量补拉历史 ${c.collector_wxid}`}
+                          disabled={busy}
+                          onClick={() => void handleTriggerResync180d(c.collector_wxid)}
+                        >
+                          <RefreshCw size={12} />
+                          <span>全量补拉历史</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="bento-btn danger xs"
+                          aria-label={`解绑并清库 ${c.collector_wxid}`}
+                          disabled={busy}
+                          onClick={() => void handleForceUnbindCollector(c.collector_wxid)}
+                        >
+                          <Trash2 size={12} />
+                          <span>解绑并清库</span>
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}

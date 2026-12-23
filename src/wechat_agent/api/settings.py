@@ -131,16 +131,9 @@ def _response(conn, request, account_id):
         bound_collectors = []
         if cu is not None:
             try:
-                c_rows = conn.execute(
-                    """
-                    SELECT collector_wxid, display_name, default_region, status, wechat_version, last_heartbeat_at, last_push_at, pushed_today_count
-                    FROM collector_accounts
-                    WHERE owner_user_id = ? AND enabled = 1
-                    ORDER BY created_at ASC
-                    """,
-                    (cu.user_id,),
-                ).fetchall()
-                bound_collectors = [dict(r) for r in c_rows]
+                from ..cloud.ingest import list_user_collector_accounts
+
+                bound_collectors = list_user_collector_accounts(conn, cu.user_id)
             except sqlite3.OperationalError:
                 bound_collectors = []
         payload["bound_collectors"] = bound_collectors

@@ -286,12 +286,11 @@ describe("Cloud v2.1.1 Admin Console (应用后台管理 + 云端 AI 模型配�
 
     await user.click(screen.getByRole("button", { name: "黑名单类型群聊" }));
     await user.type(screen.getByLabelText("黑名单备注或群名"), "内部闲聊水群");
-    await user.type(screen.getByLabelText("黑名单微信ID选填"), "998877@chatroom");
     await user.click(screen.getByRole("button", { name: "添加黑名单" }));
     await waitFor(() => {
       expect(blacklistAddPayload).toMatchObject({
         target_type: "group",
-        target_id: "998877@chatroom",
+        target_id: "",
         match_name: "内部闲聊水群",
       });
     });

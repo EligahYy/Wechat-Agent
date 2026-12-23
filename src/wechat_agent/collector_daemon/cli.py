@@ -1,4 +1,4 @@
-"""Command-line entry point (`wechat-collector`) for macOS LaunchAgent silent push daemon,
+"""Command-line entry point (`wechat-collector`) for macOS LaunchAgent / Terminal silent push daemon,
 nickname-based local WeChat account selector (with recent session previews), self-service bind,
 and 1-click wrong-account unbind & physical cloud purge (`unbind --purge`).
 """
@@ -13,6 +13,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable
 import urllib.error
@@ -21,7 +22,7 @@ import urllib.request
 import httpx
 
 from ..source.wechat_app import detect_macos_wechat_app
-from .pusher import CollectorConfig, CollectorDaemon
+from .pusher import CollectorConfig, CollectorDaemon, DEFAULT_INITIAL_LOOKBACK_DAYS, terminate_collector_wx_cli_workers
 
 DEFAULT_CONFIG_PATH = Path.home() / ".wechat-agent-collector" / "config.json"
 
@@ -33,19 +34,21 @@ def load_collector_config(config_path: Path) -> CollectorConfig:
     ca_raw = str(raw.get("ca_cert_path") or "").strip()
     bl_raw = str(raw.get("local_blacklist_path") or "").strip()
     state_raw = str(raw.get("state_db_path") or "").strip()
+    wx_bin_raw = str(raw.get("wx_cli_bin") or "").strip()
     return CollectorConfig(
         cloud_base_url=str(raw["cloud_base_url"]).strip(),
         collector_token=str(raw.get("collector_token") or os.environ.get("CRM_COLLECTOR_TOKEN") or "").strip(),
         expected_wxid=str(raw.get("expected_wxid") or "").strip(),
         wx_cli_base_url=str(raw.get("wx_cli_base_url") or "http://127.0.0.1:9100").strip(),
         wx_cli_token=str(raw.get("wx_cli_token") or os.environ.get("WX_CLI_TOKEN") or "").strip(),
+        wx_cli_bin=Path(wx_bin_raw).expanduser() if wx_bin_raw else None,
         state_db_path=Path(state_raw).expanduser()
         if state_raw
         else Path.home() / ".wechat-agent-collector" / "collector_state.sqlite3",
         local_blacklist_path=Path(bl_raw).expanduser() if bl_raw else None,
         ca_cert_path=Path(ca_raw).expanduser() if ca_raw else None,
         wechat_version=wechat_ver,
-        initial_lookback_days=int(raw.get("initial_lookback_days") or 30),
+        initial_lookback_days=int(raw["initial_lookback_days"]) if raw.get("initial_lookback_days") is not None else DEFAULT_INITIAL_LOOKBACK_DAYS,
     )
 
 
@@ -108,10 +111,8 @@ def _scan_local_xwechat_account_dirs() -> list[str]:
         for child in sorted(root.iterdir()):
             if not child.is_dir() or child.name.startswith(".") or child.name in skip_names:
                 continue
-            # xwechat_files account folders typically look like `wxid_xxxx_1234` or custom IDs containing `db_storage`
             if (child / "db_storage").is_dir() or child.name.startswith("wxid_"):
                 raw_name = child.name
-                # Strip trailing `_XXXX` suffix used by WeChat 4.x folder names if `wxid_..._`
                 wxid_guess = raw_name
                 if raw_name.startswith("wxid_"):
                     parts = raw_name.rsplit("_", 1)
@@ -126,16 +127,19 @@ def discover_local_wechat_candidates(
     wx_cli_bin: Path | None = None,
     wx_cli_base_url: str = "http://127.0.0.1:9100",
     *,
-    timeout_seconds: float = 12.0,
+    timeout_seconds: float = 20.0,
 ) -> list[dict[str, Any]]:
-    """Discover local WeChat accounts on this Mac with nickname + 3 recent session previews."""
+    """Discover local WeChat accounts on this Mac with nickname + 3 recent session previews.
+
+    Uses isolated `wx-cli server _worker --runtime-root <tempdir>` probes on ephemeral ports so discovery
+    never collides with global `wx-cli server run` state locks, never hits the 10-second `ready=true` kill timer,
+    and never leaves detached orphan `_worker` processes behind.
+    """
     by_wxid: dict[str, dict[str, Any]] = {}
 
     live = _probe_wx_cli_account_and_previews(wx_cli_base_url, timeout=3.0)
     if live is not None:
         by_wxid[live["wxid"]] = live
-        # wx-cli holds a single-server lock on macOS; while a live server is active on wx_cli_base_url,
-        # avoid spawning conflicting ephemeral `server run` instances on different ports.
         return list(by_wxid.values())
 
     local_wxids = _scan_local_xwechat_account_dirs()
@@ -146,53 +150,90 @@ def discover_local_wechat_candidates(
 
     last_stderr = ""
     if wx_cli_bin and Path(wx_cli_bin).is_file() and os.access(wx_cli_bin, os.X_OK):
+        use_legacy_server_run = False
         stopped_existing_once = False
-        for target_acc in probe_targets:
-            for attempt in range(2):
-                port = _pick_free_port()
-                eph_url = f"http://127.0.0.1:{port}"
-                cmd = [str(wx_cli_bin), "server", "run", "--host", "127.0.0.1", "--port", str(port)]
-                if target_acc:
-                    cmd.extend(["--account", target_acc])
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-                should_retry_after_stop = False
+        try:
+            for target_acc in probe_targets:
+                if target_acc and target_acc in by_wxid:
+                    continue
+                for attempt in range(3):
+                    port = _pick_free_port()
+                    eph_url = f"http://127.0.0.1:{port}"
+                    with tempfile.TemporaryDirectory(prefix="wx_probe_rt_") as tmp_rt:
+                        if use_legacy_server_run:
+                            cmd = [str(wx_cli_bin), "server", "run", "--host", "127.0.0.1", "--port", str(port)]
+                        else:
+                            cmd = [
+                                str(wx_cli_bin),
+                                "server",
+                                "_worker",
+                                "--runtime-root",
+                                tmp_rt,
+                                "--host",
+                                "127.0.0.1",
+                                "--port",
+                                str(port),
+                            ]
+                        if target_acc:
+                            cmd.extend(["--account", target_acc])
+                        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                        should_retry_legacy = False
+                        should_retry_after_stop = False
+                        try:
+                            per_target_timeout = timeout_seconds if target_acc is None else min(timeout_seconds, 8.0)
+                            deadline = time.monotonic() + max(1.0, per_target_timeout)
+                            while time.monotonic() < deadline:
+                                probed = _probe_wx_cli_account_and_previews(eph_url, timeout=0.8)
+                                if probed is not None:
+                                    probed["is_live"] = target_acc is None or probed["wxid"] in by_wxid
+                                    if probed["wxid"] not in by_wxid:
+                                        by_wxid[probed["wxid"]] = probed
+                                    break
+                                if proc.poll() is not None:
+                                    err_txt = (proc.stderr.read() or "").strip() if proc.stderr is not None else ""
+                                    if not use_legacy_server_run and ("unrecognized subcommand" in err_txt or (proc.returncode == 0 and not err_txt)):
+                                        use_legacy_server_run = True
+                                        should_retry_legacy = True
+                                    elif (
+                                        use_legacy_server_run
+                                        and not stopped_existing_once
+                                        and ("server already running" in err_txt or "different launch configuration" in err_txt)
+                                    ):
+                                        stopped_existing_once = True
+                                        should_retry_after_stop = True
+                                    elif target_acc is None and err_txt:
+                                        last_stderr = err_txt
+                                    break
+                                time.sleep(0.15)
+                        finally:
+                            if proc.poll() is None:
+                                proc.terminate()
+                                try:
+                                    proc.wait(timeout=2.5)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    proc.wait(timeout=1.0)
+                            if proc.stderr is not None:
+                                try:
+                                    proc.stderr.close()
+                                except Exception:
+                                    pass
+                    if should_retry_legacy:
+                        continue
+                    if should_retry_after_stop:
+                        subprocess.run(
+                            [str(wx_cli_bin), "server", "stop"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5.0,
+                            check=False,
+                        )
+                        time.sleep(0.3)
+                        continue
+                    break
+        finally:
+            if use_legacy_server_run:
                 try:
-                    per_target_timeout = timeout_seconds if target_acc is None else min(timeout_seconds, 6.0)
-                    deadline = time.monotonic() + max(1.0, per_target_timeout)
-                    while time.monotonic() < deadline:
-                        probed = _probe_wx_cli_account_and_previews(eph_url, timeout=0.8)
-                        if probed is not None:
-                            probed["is_live"] = target_acc is None or probed["wxid"] in by_wxid
-                            if probed["wxid"] not in by_wxid:
-                                by_wxid[probed["wxid"]] = probed
-                            break
-                        if proc.poll() is not None:
-                            err_txt = (proc.stderr.read() or "").strip() if proc.stderr is not None else ""
-                            if (
-                                attempt == 0
-                                and not stopped_existing_once
-                                and ("server already running" in err_txt or "different launch configuration" in err_txt)
-                            ):
-                                stopped_existing_once = True
-                                should_retry_after_stop = True
-                            elif target_acc is None and err_txt:
-                                last_stderr = err_txt
-                            break
-                        time.sleep(0.15)
-                finally:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2.5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=1.0)
-                    if proc.stderr is not None:
-                        try:
-                            proc.stderr.close()
-                        except Exception:
-                            pass
-                if should_retry_after_stop:
                     subprocess.run(
                         [str(wx_cli_bin), "server", "stop"],
                         stdout=subprocess.DEVNULL,
@@ -200,9 +241,8 @@ def discover_local_wechat_candidates(
                         timeout=5.0,
                         check=False,
                     )
-                    time.sleep(0.3)
-                    continue
-                break
+                except Exception:
+                    pass
     if not by_wxid and last_stderr:
         print(f"[wx-cli 诊断提示] {last_stderr.splitlines()[-1]}", file=sys.stderr)
 
@@ -311,6 +351,7 @@ async def async_bind_collector(
     selected_wxid: str,
     selected_nickname: str = "",
     wx_cli_base_url: str = "http://127.0.0.1:9100",
+    wx_cli_bin: Path | None = None,
     local_blacklist_path: Path | None = None,
     ca_cert_path: Path | None = None,
     wechat_version: str = "",
@@ -343,16 +384,28 @@ async def async_bind_collector(
 
     cfg_p = Path(config_path).expanduser()
     cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    state_db_p = cfg_p.parent / "collector_state.sqlite3"
+    # Always reset local cursor DB on bind/re-bind so re-installing after a web unbind-purge performs a clean 30-day sync
+    for suffix in ("", "-wal", "-shm"):
+        cand_db = Path(f"{state_db_p}{suffix}")
+        if cand_db.exists():
+            try:
+                cand_db.unlink()
+            except OSError:
+                pass
+
     payload = {
         "cloud_base_url": cloud_base_url.rstrip("/"),
         "collector_token": data["collector_token"],
         "expected_wxid": selected_wxid.strip(),
         "selected_nickname": selected_nickname.strip(),
         "wx_cli_base_url": wx_cli_base_url.rstrip("/"),
+        "wx_cli_bin": str(Path(wx_cli_bin).expanduser()) if wx_cli_bin else "",
         "ca_cert_path": str(ca_cert_path) if ca_cert_path else "",
         "local_blacklist_path": str(local_blacklist_path) if local_blacklist_path else "",
-        "state_db_path": str(cfg_p.parent / "collector_state.sqlite3"),
-        "initial_lookback_days": 30,
+        "state_db_path": str(state_db_p),
+        "initial_lookback_days": DEFAULT_INITIAL_LOOKBACK_DAYS,
+        "wechat_version": wechat_version.strip(),
     }
     cfg_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     cfg_p.chmod(0o600)
@@ -390,18 +443,33 @@ async def async_unbind_collector(
             if resp.status_code == 200:
                 result = resp.json()
 
-    # Unload macOS LaunchAgents if present
     la_dir = Path.home() / "Library/LaunchAgents"
     for plist_name in ("com.temucrm.wechat-collector.plist", "com.temucrm.wx-cli-serve.plist"):
         plist_p = la_dir / plist_name
         if plist_p.is_file():
             subprocess.run(["launchctl", "unload", str(plist_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
-    if cfg.state_db_path and Path(cfg.state_db_path).is_file():
+    col_pid_p = cfg_p.parent / "collector.pid"
+    if col_pid_p.is_file():
         try:
-            Path(cfg.state_db_path).unlink()
+            os.kill(int(col_pid_p.read_text(encoding="utf-8").strip()), signal.SIGTERM)
+        except Exception:
+            pass
+        try:
+            col_pid_p.unlink()
         except OSError:
             pass
+
+    terminate_collector_wx_cli_workers(cfg_p.parent, cfg.wx_cli_bin)
+
+    if cfg.state_db_path:
+        for suffix in ("", "-wal", "-shm"):
+            cand_db = Path(f"{cfg.state_db_path}{suffix}")
+            if cand_db.exists():
+                try:
+                    cand_db.unlink()
+                except OSError:
+                    pass
     try:
         cfg_p.unlink()
     except OSError:
@@ -410,6 +478,28 @@ async def async_unbind_collector(
 
 
 async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int) -> int:
+    lock_dir = Path(cfg.state_db_path).expanduser().parent
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "collector.lock"
+    pid_path = lock_dir / "collector.pid"
+    lock_fp = open(lock_path, "a+", encoding="utf-8")
+    try:
+        import fcntl
+
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # Another wechat-collector daemon instance is already active
+            lock_fp.close()
+            return 0
+    except ImportError:
+        pass
+
+    try:
+        pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -419,16 +509,24 @@ async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int) -> int:
             pass
 
     daemon = CollectorDaemon(cfg)
-    while not stop_event.is_set():
+    try:
+        while not stop_event.is_set():
+            try:
+                res = await daemon.run_sync_cycle()
+                print(json.dumps(res, ensure_ascii=False), flush=True)
+                if res.get("status") == "unbound_token_revoked":
+                    break
+            except Exception as exc:
+                print(json.dumps({"status": "cycle_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=max(10, interval_seconds))
+            except asyncio.TimeoutError:
+                continue
+    finally:
         try:
-            res = await daemon.run_sync_cycle()
-            print(json.dumps(res, ensure_ascii=False), flush=True)
-        except Exception as exc:
-            print(json.dumps({"status": "cycle_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=max(10, interval_seconds))
-        except asyncio.TimeoutError:
-            continue
+            lock_fp.close()
+        except Exception:
+            pass
     return 0
 
 
@@ -438,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=False)
 
     sub.add_parser("run-once", help="立即执行一轮增量采集与推送")
-    p_daemon = sub.add_parser("daemon", help="常驻后台定时增量推送（供 LaunchAgent 调用）")
+    p_daemon = sub.add_parser("daemon", help="常驻后台定时增量推送（供终端后台与 LaunchAgent 调用）")
     p_daemon.add_argument("--interval", type=int, default=45, help="轮询间隔秒数（默认 45 秒）")
 
     p_disc = sub.add_parser("discover-accounts", help="列出本机微信昵称与最近会话预览")
@@ -483,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
                 selected_wxid=chosen["wxid"],
                 selected_nickname=str(chosen.get("nickname") or ""),
                 wx_cli_base_url=wx_url,
+                wx_cli_bin=args.wx_cli_bin,
                 local_blacklist_path=args.blacklist_file,
                 ca_cert_path=args.ca_cert,
                 wechat_version=str(wx_app.get("version") or ""),

@@ -2791,11 +2791,13 @@ def _build_cloud_source_status(
     base_last_sync_at: str | None,
 ) -> dict:
     from ..cloud.auth import resolve_request_cloud_user
+    from ..cloud.ingest import _apply_collector_diag, load_collector_diagnostics_map
 
     cu = resolve_request_cloud_user(request)
     try:
+        diag_map = load_collector_diagnostics_map(conn)
         all_rows = [
-            dict(r)
+            _apply_collector_diag(dict(r), diag_map)
             for r in conn.execute(
                 """
                 SELECT collector_wxid, display_name, owner_user_id, default_region,
@@ -2868,8 +2870,15 @@ def _build_cloud_source_status(
             message = f"云端采集在线 · {len(online_rows)}/{len(scoped_rows)} 个工作微信席位正常推送"
         else:
             warning_level = "offline"
+            wx_err_rows = [r for r in scoped_rows if r.get("status") == "wx_cli_error"]
             locked_rows = [r for r in scoped_rows if r.get("status") == "wechat_locked"]
-            if locked_rows:
+            if wx_err_rows:
+                warning_level = "incompatible"
+                er = wx_err_rows[0]
+                seat_name = str(er.get("display_name") or er.get("collector_wxid") or "").strip()
+                err_txt = str(er.get("last_error") or "本机 wx-cli 未连接").strip()
+                message = f"采集席位「{seat_name}」数据源异常：{err_txt}"
+            elif locked_rows:
                 lk = locked_rows[0]
                 seat_name = str(lk.get("display_name") or lk.get("collector_wxid") or "").strip()
                 message = f"采集席位「{seat_name}」桌面微信处于锁定或未登录状态，解锁后自动恢复推送"

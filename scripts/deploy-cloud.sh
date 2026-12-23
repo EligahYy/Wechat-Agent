@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 腾讯云轻量应用服务器（2核 2GB / 40GB SSD / 3Mbps）公网 IP 一键部署脚本
-# 特性：自动挂载 2GB /swapfile 防 OOM、校验预编译 frontend/dist（严禁在 2核2G 云机执行前端打包）、导出 collector-ca.crt
+# 特性：自动挂载 2GB /swapfile 防 OOM、校验预编译 frontend/dist（严禁在 2核2G 云机执行前端打包）、支持首次启动自动载入 init_seed.sqlite3
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,6 +8,7 @@ COMPOSE_DIR="$ROOT_DIR/deploy/cloud"
 DATA_ROOT="$ROOT_DIR/.cloud-data"
 PUBLIC_IP=""
 ADMIN_USER="admin"
+SEED_DB=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -19,9 +20,13 @@ while [[ $# -gt 0 ]]; do
       ADMIN_USER="$2"
       shift 2
       ;;
+    --seed-db)
+      SEED_DB="$2"
+      shift 2
+      ;;
     *)
       echo "未知参数: $1" >&2
-      echo "用法: bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP> [--admin-user admin]" >&2
+      echo "用法: bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP> [--admin-user admin] [--seed-db ./init_seed.sqlite3]" >&2
       exit 2
       ;;
   esac
@@ -34,7 +39,7 @@ fi
 
 if [[ ! -f "$ROOT_DIR/frontend/dist/index.html" ]]; then
   echo "错误：未检测到预构建的 frontend/dist/index.html！" >&2
-  echo "为保护 2核 2GB 云机内存（严禁在 2核2G 云机执行前端编译），请先在本地 Mac 执行前端 build 后再同步代码至云机。" >&2
+  echo "为保护 2核 2GB 云机内存（严禁在 2核2G 云机执行前端编译），请先在本地 Mac 执行 npm --prefix frontend run build 后再同步至云机。" >&2
   exit 1
 fi
 
@@ -62,6 +67,16 @@ echo "==> [2/4] 初始化云端环境变量与高强度会话密钥..."
 mkdir -p "$DATA_ROOT/crm" "$DATA_ROOT/caddy_data" "$DATA_ROOT/caddy_config" "$DATA_ROOT/backups"
 chmod 700 "$DATA_ROOT/crm"
 
+if [[ ! -f "$DATA_ROOT/crm/init_seed.sqlite3.done" && ! -f "$DATA_ROOT/crm/init_seed.sqlite3" ]]; then
+  for cand_seed in "$SEED_DB" "$ROOT_DIR/init_seed.sqlite3" "$ROOT_DIR/deploy/cloud/init_seed.sqlite3"; do
+    if [[ -n "$cand_seed" && -f "$cand_seed" ]]; then
+      cp "$cand_seed" "$DATA_ROOT/crm/init_seed.sqlite3"
+      echo "已载入本地版初始化种子库 ($cand_seed)，首次启动后将自动导入并永久锁定，不再重复覆盖。"
+      break
+    fi
+  done
+fi
+
 ENV_FILE="$COMPOSE_DIR/.env"
 GENERATED_PASS=""
 if [[ ! -f "$ENV_FILE" ]]; then
@@ -82,7 +97,7 @@ fi
 echo "==> [3/4] 构建并启动 Docker Compose 服务 (crm-api --workers 1 + Caddy tls internal)..."
 docker compose --env-file "$ENV_FILE" -f "$COMPOSE_DIR/docker-compose.yml" up -d --build
 
-echo "==> [4/4] 导出 Caddy 内置根证书供 Mac 采集端 HTTPS 校验..."
+echo "==> [4/4] 导出 Caddy 内置根证书..."
 CA_OUT="$DATA_ROOT/collector-ca.crt"
 for _ in $(seq 1 20); do
   if [[ -f "$DATA_ROOT/caddy_data/caddy/pki/authorities/local/root.crt" ]]; then
@@ -101,7 +116,5 @@ if [[ -n "$GENERATED_PASS" ]]; then
   echo "初始管理员账号: ${ADMIN_USER}"
   echo "初始管理员密码: ${GENERATED_PASS}  (首次登录后请立即在「设置」页修改)"
 fi
-if [[ -f "$CA_OUT" ]]; then
-  echo "采集器 TLS 根证书: ${CA_OUT}  (下发给同事 Mac 执行 install-mac-collector.sh --ca-cert)"
-fi
+echo "同事接入采集器: 登录网页 -> 「设置」-> 一键复制安装命令到 Mac 终端粘贴回车即可"
 echo "=========================================================="

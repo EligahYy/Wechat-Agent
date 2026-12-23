@@ -21,17 +21,30 @@ _EU_FH_ORDER_RE = re.compile(r"(?<![A-Z0-9-])(EU-FH[A-Z0-9-]{4,})\b", re.IGNOREC
 _US_FH_ORDER_RE = re.compile(r"(?<![A-Z0-9-])(FH\d{6,}[A-Z0-9-]*)\b", re.IGNORECASE)
 
 _EU_SIGNAL_RE = re.compile(
-    r"(?:欧区|欧洲|英区|德国|英国|法国|波兰|意大利|西班牙|荷兰|比利时|捷克|"
+    r"(?:欧区|欧洲|英区|欧线|德国|英国|法国|波兰|意大利|西班牙|荷兰|比利时|捷克|"
     r"卡航|中欧班列|中欧卡航|铁派|班列|欧代|递延|"
-    r"\b(?:DTM|HAJ|FRA|BER|LEJ|NUE|STR|MUC|CGN|DUS|WRO|KTW|POZ|SZZ|BHX|LBA|MAN|EMA|LTN|MAD|BCN|CDG|MXP|FCO)\d+\b|"
     r"拉格比|考文垂|多特蒙德|汉堡仓|不莱梅|法兰克福仓)",
     re.IGNORECASE,
 )
 
+# Case-sensitive uppercase 1-2 digit EU / UK FBA & overseas warehouse codes (e.g. DTM2, HAJ1, BHX4, CDG7)
+_EU_WH_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:DTM|HAJ|FRA|BER|LEJ|NUE|STR|MUC|CGN|DUS|WRO|KTW|POZ|SZZ|BHX|LBA|MAN|EMA|LTN|MAD|BCN|CDG|MXP|FCO)\d{1,2}(?![A-Za-z0-9])"
+)
+
+# Strictly US-specific geography & US-transpacific carrier signals.
+# NOTE: Generic freight terms (`海卡`, `快船`, `正班船`, `加班船`, `以星`) are intentionally EXCLUDED
+# because EU head-haul logistics routinely uses them (e.g. 欧线海卡/快船/正班船), which previously caused
+# false-positive `us` (`美区 GLO`) cross-region leads on pure EU chats.
 _US_SIGNAL_RE = re.compile(
-    r"(?:美区|美国|北美|美西|美东|美中|美森|以星|海卡|快船|正班船|加班船|洛杉矶|长滩|纽约|芝加哥|达拉斯|休斯顿|萨凡纳|查尔斯顿|"
-    r"\b(?:ONT|LAX|LGB|SBD|SMF|OAK|FAT|LAS|PHX|GYR|FTW|DFW|HOU|ORD|MDW|IND|CMH|ABE|TEB|EWR|JFK|SAV|CLT|ATL|MIA|TPA)\d+\b)",
+    r"(?:美区|美国|北美|美西|美东|美中|美线|美森|洛杉矶|长滩|纽约|芝加哥|达拉斯|休斯顿|萨凡纳|查尔斯顿|新泽西|亚特兰大|迈阿密|西雅图|奥克兰)",
     re.IGNORECASE,
+)
+
+# Case-sensitive uppercase 1-2 digit US FBA warehouse codes (e.g. ONT8, LAX9, FTW1, ORD2, ABE8).
+# Case-sensitivity + `\d{1,2}` strictly prevents order references like `ord20261208` or `ORD20261208` from matching `ORD`.
+_US_WH_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?:ONT|LAX|LGB|SBD|SMF|OAK|LAS|PHX|GYR|FTW|DFW|HOU|ORD|MDW|IND|CMH|ABE|TEB|EWR|JFK|SAV|CLT|ATL|MIA|TPA)\d{1,2}(?![A-Za-z0-9])"
 )
 
 
@@ -63,14 +76,18 @@ def extract_regional_orders(text: str | None, region: RegionCode = "eu") -> list
 
 
 def detect_cross_region_signals(text: str | None) -> set[RegionCode]:
-    """Detect whether a conversation message contains explicit EU and/or US head-haul logistics signals."""
+    """Detect whether a conversation message contains explicit EU and/or US head-haul logistics signals.
+
+    Bare `FH...` numbers without explicit US geographic/carrier terms are NOT treated as US cross-region
+    signals because EU merchants often abbreviate `EU-FH...` as `FH...` in chat.
+    """
     raw = text or ""
     if not raw.strip():
         return set()
     found: set[RegionCode] = set()
-    if extract_regional_orders(raw, "eu") or _EU_SIGNAL_RE.search(raw):
+    if extract_regional_orders(raw, "eu") or _EU_SIGNAL_RE.search(raw) or _EU_WH_CODE_RE.search(raw):
         found.add("eu")
-    if extract_regional_orders(raw, "us") or _US_SIGNAL_RE.search(raw):
+    if _US_SIGNAL_RE.search(raw) or _US_WH_CODE_RE.search(raw):
         found.add("us")
     return found
 

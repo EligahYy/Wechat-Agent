@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import re
 import sqlite3
 from typing import Any, Literal
 import uuid
@@ -392,6 +393,31 @@ def purge_contact_for_user_collectors(
     clean_cols = [c.strip() for c in collector_wxids if c and c.strip()]
     if not clean_cols:
         raise ValueError("no_bound_collector")
+    col_ph_init = ",".join("?" for _ in clean_cols)
+    saved_label = ""
+    rem_row = conn.execute(
+        f"""
+        SELECT remark, nickname FROM contact_collector_remarks
+        WHERE collector_wxid IN ({col_ph_init}) AND contact_id = ?
+        ORDER BY CASE WHEN TRIM(COALESCE(remark, '')) != '' THEN 0 ELSE 1 END, updated_at DESC
+        LIMIT 1
+        """,
+        [*clean_cols, cid],
+    ).fetchone()
+    if rem_row is not None:
+        saved_label = str(rem_row["remark"] or "").strip() or str(rem_row["nickname"] or "").strip()
+    if not saved_label:
+        ct_row = conn.execute(
+            "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ? LIMIT 1",
+            (CLOUD_SHARED_ACCOUNT_ID, cid),
+        ).fetchone()
+        if ct_row is not None:
+            saved_label = (
+                str(ct_row["custom_remark"] or "").strip()
+                or str(ct_row["remark"] or "").strip()
+                or str(ct_row["nickname"] or "").strip()
+            )
+
     with atomic_transaction(conn):
         for col_wxid in clean_cols:
             existing = conn.execute(
@@ -413,9 +439,9 @@ def purge_contact_for_user_collectors(
                     INSERT INTO sync_blacklist (
                         entry_id, target_type, target_id, match_name, scope_collector_wxid,
                         active, reason, updated_by, created_at, updated_at
-                    ) VALUES (?, 'contact', ?, '', ?, 1, 'self_directory_purge', ?, ?, ?)
+                    ) VALUES (?, 'contact', ?, ?, ?, 1, 'self_directory_purge', ?, ?, ?)
                     """,
-                    (f"bl_{uuid.uuid4().hex[:12]}", cid, col_wxid, actor.strip(), now, now),
+                    (f"bl_{uuid.uuid4().hex[:12]}", cid, saved_label, col_wxid, actor.strip(), now, now),
                 )
             conn.execute(
                 "UPDATE collector_resync_tasks SET status = 'acked', acked_at = ? WHERE collector_wxid = ? AND target_id = ? AND status = 'pending'",
@@ -465,6 +491,20 @@ def purge_contact_for_user_collectors(
     return {"policy_version": ver, "contact_id": cid, "fully_purged": fully_purged}
 
 
+
+def _clean_contact_label(raw_label: str | None, cid: str) -> str:
+    s = (raw_label or "").strip()
+    if not s:
+        return ""
+    c = (cid or "").strip()
+    if c and s.lower() != c.lower():
+        pattern = re.compile(r"\s*[\(（\[]" + re.escape(c) + r"[\)）\]]\s*$", re.IGNORECASE)
+        cleaned = pattern.sub("", s).strip()
+        if cleaned:
+            s = cleaned
+    return s
+
+
 def _user_owned_collector_wxids(conn: sqlite3.Connection, user_id: str) -> list[str]:
     return [
         str(r["collector_wxid"])
@@ -498,18 +538,329 @@ def list_personal_blacklist(conn: sqlite3.Connection, user_id: str) -> dict[str,
     ).fetchall()
     deduped: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str, str]] = set()
+    col_ph = ",".join("?" for _ in my_cols) if my_cols else ""
     for r in rows:
         d = dict(r)
-        key = (
-            str(d.get("target_type") or "contact"),
-            str(d.get("target_id") or "").strip(),
-            str(d.get("match_name") or "").strip().lower(),
-        )
+        ttype = str(d.get("target_type") or "contact")
+        tid = str(d.get("target_id") or "").strip()
+        mname = str(d.get("match_name") or "").strip()
+        key = (ttype, tid, mname.lower())
         if key in seen_keys:
             continue
         seen_keys.add(key)
+        resolved_name = mname
+        if not resolved_name and tid:
+            if ttype == "group" or tid.endswith("@chatroom"):
+                gr = conn.execute(
+                    "SELECT title FROM conversations WHERE account_id = ? AND conversation_id = ? LIMIT 1",
+                    (CLOUD_SHARED_ACCOUNT_ID, tid),
+                ).fetchone()
+                if gr and str(gr["title"] or "").strip():
+                    resolved_name = str(gr["title"]).strip()
+            else:
+                if my_cols:
+                    cr = conn.execute(
+                        f"""
+                        SELECT remark, nickname FROM contact_collector_remarks
+                        WHERE collector_wxid IN ({col_ph}) AND contact_id = ?
+                        ORDER BY CASE WHEN TRIM(COALESCE(remark, '')) != '' THEN 0 ELSE 1 END, updated_at DESC
+                        LIMIT 1
+                        """,
+                        [*my_cols, tid],
+                    ).fetchone()
+                    if cr:
+                        resolved_name = str(cr["remark"] or "").strip() or str(cr["nickname"] or "").strip()
+                if not resolved_name:
+                    ct = conn.execute(
+                        "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ? LIMIT 1",
+                        (CLOUD_SHARED_ACCOUNT_ID, tid),
+                    ).fetchone()
+                    if ct:
+                        resolved_name = (
+                            str(ct["custom_remark"] or "").strip()
+                            or str(ct["remark"] or "").strip()
+                            or str(ct["nickname"] or "").strip()
+                        )
+        d["resolved_name"] = _clean_contact_label(resolved_name, tid)
         deduped.append(d)
     return {"policy_version": policy_version, "items": deduped}
+
+
+_SYSTEM_PSEUDO_CONTACTS = frozenset(
+    {
+        "filehelper",
+        "weixin",
+        "fmessage",
+        "medianote",
+        "floatbottle",
+        "newsapp",
+        "qmessage",
+        "tmessage",
+    }
+)
+
+
+def search_personal_blacklist_candidates(
+    conn: sqlite3.Connection,
+    user_id: str,
+    *,
+    target_type: Literal["contact", "group"] = "contact",
+    q: str = "",
+    limit: int = 25,
+) -> dict[str, Any]:
+    """Search contacts or WeChat groups belonging strictly to `user_id`'s bound collector WeChat account(s)
+    by remark, custom_remark, nickname, group title, or wxid/chatroom ID.
+    """
+    uid = (user_id or "").strip()
+    safe_limit = max(1, min(int(limit or 25), 50))
+    if not uid:
+        return {"items": []}
+    my_cols = _user_owned_collector_wxids(conn, uid)
+    if not my_cols:
+        return {"items": []}
+
+    ttype: Literal["contact", "group"] = "group" if target_type == "group" else "contact"
+    q_norm = (q or "").strip().lower()
+    scopes = [f"user:{uid}", *my_cols]
+    sc_ph = ",".join("?" for _ in scopes)
+    col_ph = ",".join("?" for _ in my_cols)
+
+    active_bl_rows = conn.execute(
+        f"""
+        SELECT target_type, target_id, match_name
+        FROM sync_blacklist
+        WHERE active = 1 AND scope_collector_wxid IN ('*', {sc_ph})
+        """,
+        scopes,
+    ).fetchall()
+    blocked_ids: set[str] = set()
+    blocked_names: set[str] = set()
+    for br in active_bl_rows:
+        if str(br["target_type"] or "contact") != ttype:
+            continue
+        btid = str(br["target_id"] or "").strip()
+        bmname = str(br["match_name"] or "").strip().lower()
+        if btid:
+            blocked_ids.add(btid)
+        elif bmname:
+            blocked_names.add(bmname)
+
+    if ttype == "group":
+        grp_rows = conn.execute(
+            f"""
+            SELECT DISTINCT conv.conversation_id, COALESCE(conv.title, '') AS title
+            FROM conversations conv
+            LEFT JOIN conversation_collectors cc
+              ON cc.account_id = conv.account_id AND cc.conversation_id = conv.conversation_id
+            WHERE conv.account_id = ?
+              AND conv.kind = 'group'
+              AND (cc.collector_wxid IN ({col_ph}) OR conv.collector_wxid IN ({col_ph}))
+            """,
+            [CLOUD_SHARED_ACCOUNT_ID, *my_cols, *my_cols],
+        ).fetchall()
+
+        scored_groups: list[tuple[tuple[int, str], dict[str, Any]]] = []
+        for gr in grp_rows:
+            gid = str(gr["conversation_id"] or "").strip()
+            if not gid or gid in blocked_ids:
+                continue
+            title = str(gr["title"] or "").strip()
+            disp = title or gid
+            if disp.lower() in blocked_names:
+                continue
+            if q_norm and q_norm not in disp.lower() and q_norm not in gid.lower():
+                continue
+            disp_low = disp.lower()
+            rank = 0 if (q_norm and disp_low == q_norm) else (1 if (q_norm and disp_low.startswith(q_norm)) else (0 if title else 2))
+            scored_groups.append(
+                (
+                    (rank, disp_low),
+                    {
+                        "target_type": "group",
+                        "target_id": gid,
+                        "display_name": disp,
+                        "secondary_name": "",
+                        "subtitle": gid,
+                    },
+                )
+            )
+        scored_groups.sort(key=lambda pair: pair[0])
+        return {"items": [it for _, it in scored_groups[:safe_limit]]}
+
+    # Contact search strictly isolated to this user's own bound collector WeChat account(s)
+    seat_wxids = {
+        str(r["collector_wxid"])
+        for r in conn.execute("SELECT collector_wxid FROM collector_accounts").fetchall()
+        if r["collector_wxid"]
+    }
+
+    cand_map: dict[str, dict[str, Any]] = {}
+
+    def _ensure_cand(raw_cid: str) -> dict[str, Any] | None:
+        cid = (raw_cid or "").strip()
+        if (
+            not cid
+            or cid.endswith("@chatroom")
+            or cid in _SYSTEM_PSEUDO_CONTACTS
+            or cid.startswith("gh_")
+            or cid in seat_wxids
+            or cid in blocked_ids
+        ):
+            return None
+        entry = cand_map.get(cid)
+        if entry is None:
+            entry = {
+                "cid": cid,
+                "col_remark": "",
+                "col_nickname": "",
+                "priv_title": "",
+                "has_private": False,
+            }
+            cand_map[cid] = entry
+        return entry
+
+    for cr in conn.execute(
+        f"""
+        SELECT contact_id, COALESCE(remark, '') AS remark, COALESCE(nickname, '') AS nickname
+        FROM contact_collector_remarks
+        WHERE collector_wxid IN ({col_ph})
+        ORDER BY updated_at DESC
+        """,
+        my_cols,
+    ).fetchall():
+        ent = _ensure_cand(str(cr["contact_id"] or ""))
+        if ent is None:
+            continue
+        rem = _clean_contact_label(str(cr["remark"] or ""), ent["cid"])
+        nick = _clean_contact_label(str(cr["nickname"] or ""), ent["cid"])
+        if rem and not ent["col_remark"]:
+            ent["col_remark"] = rem
+        if nick and not ent["col_nickname"]:
+            ent["col_nickname"] = nick
+
+    for pr in conn.execute(
+        f"""
+        SELECT COALESCE(NULLIF(peer_contact_id, ''), conversation_id) AS peer_cid, COALESCE(title, '') AS title
+        FROM conversations
+        WHERE account_id = ? AND kind = 'private' AND collector_wxid IN ({col_ph})
+        """,
+        [CLOUD_SHARED_ACCOUNT_ID, *my_cols],
+    ).fetchall():
+        pcid = str(pr["peer_cid"] or "").strip()
+        if pcid.startswith("priv:"):
+            parts = pcid.split(":", 2)
+            if len(parts) == 3:
+                pcid = parts[2]
+        ent = _ensure_cand(pcid)
+        if ent is None:
+            continue
+        ent["has_private"] = True
+        pt = _clean_contact_label(str(pr["title"] or ""), pcid)
+        if pt and pt != pcid and not ent["priv_title"]:
+            ent["priv_title"] = pt
+
+    for mr in conn.execute(
+        f"""
+        SELECT DISTINCT m.contact_id
+        FROM members m
+        JOIN conversation_collectors cc
+          ON cc.account_id = m.account_id AND cc.conversation_id = m.conversation_id
+        WHERE m.account_id = ? AND cc.collector_wxid IN ({col_ph})
+        """,
+        [CLOUD_SHARED_ACCOUNT_ID, *my_cols],
+    ).fetchall():
+        _ensure_cand(str(mr["contact_id"] or ""))
+
+    if not cand_map:
+        return {"items": []}
+
+    all_cids = list(cand_map.keys())
+    contacts_meta: dict[str, sqlite3.Row] = {}
+    for start in range(0, len(all_cids), 400):
+        chunk = all_cids[start : start + 400]
+        cph = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""
+            SELECT contact_id, COALESCE(custom_remark, '') AS custom_remark,
+                   COALESCE(remark, '') AS remark, COALESCE(nickname, '') AS nickname,
+                   COALESCE(is_self, 0) AS is_self
+            FROM contacts
+            WHERE account_id = ? AND contact_id IN ({cph})
+            """,
+            [CLOUD_SHARED_ACCOUNT_ID, *chunk],
+        ).fetchall():
+            contacts_meta[str(row["contact_id"])] = row
+
+    scored_contacts: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+    for cid, ent in cand_map.items():
+        cm = contacts_meta.get(cid)
+        if cm is not None and int(cm["is_self"] or 0) == 1:
+            continue
+        c_custom = _clean_contact_label(str(cm["custom_remark"] or ""), cid) if cm is not None else ""
+        c_rem = _clean_contact_label(str(cm["remark"] or ""), cid) if cm is not None else ""
+        c_nick = _clean_contact_label(str(cm["nickname"] or ""), cid) if cm is not None else ""
+
+        primary = (
+            ent["col_remark"]
+            or c_custom
+            or ent["priv_title"]
+            or c_rem
+            or ent["col_nickname"]
+            or c_nick
+            or cid
+        )
+        if primary.lower() in blocked_names:
+            continue
+
+        secondary = ""
+        for alt in (ent["col_nickname"], c_nick, c_rem, c_custom, ent["priv_title"]):
+            if alt and alt != primary and alt != cid:
+                secondary = alt
+                break
+
+        searchable_tokens = [
+            primary.lower(),
+            secondary.lower(),
+            ent["col_remark"].lower(),
+            ent["col_nickname"].lower(),
+            ent["priv_title"].lower(),
+            c_custom.lower(),
+            c_rem.lower(),
+            c_nick.lower(),
+            cid.lower(),
+        ]
+        if q_norm and not any(q_norm in tok for tok in searchable_tokens if tok):
+            continue
+
+        p_low = primary.lower()
+        s_low = secondary.lower()
+        if q_norm:
+            if p_low == q_norm or s_low == q_norm or cid.lower() == q_norm:
+                match_tier = 0
+            elif p_low.startswith(q_norm) or s_low.startswith(q_norm):
+                match_tier = 1
+            else:
+                match_tier = 2
+        else:
+            match_tier = 0 if (ent["col_remark"] or c_custom or c_rem) else 1
+        named_tier = 0 if primary.lower() != cid.lower() else 1
+        priv_tier = 0 if ent["has_private"] else 1
+
+        scored_contacts.append(
+            (
+                (match_tier, named_tier, priv_tier, p_low),
+                {
+                    "target_type": "contact",
+                    "target_id": cid,
+                    "display_name": primary,
+                    "secondary_name": secondary,
+                    "subtitle": cid,
+                },
+            )
+        )
+
+    scored_contacts.sort(key=lambda pair: pair[0])
+    return {"items": [it for _, it in scored_contacts[:safe_limit]]}
 
 
 def add_personal_blacklist_entry(
@@ -584,7 +935,7 @@ def add_personal_blacklist_entry(
                 matched_cids: set[str] = set()
                 if tid:
                     matched_cids.add(tid)
-                if mname:
+                elif mname:
                     mlow = mname.lower()
                     for rr in conn.execute(
                         f"SELECT DISTINCT contact_id FROM contact_collector_remarks WHERE collector_wxid IN ({col_ph}) AND (lower(remark) = ? OR lower(nickname) = ?)",
@@ -632,7 +983,7 @@ def add_personal_blacklist_entry(
                 matched_gids: set[str] = set()
                 if tid:
                     matched_gids.add(tid)
-                if mname:
+                elif mname:
                     mlow = mname.lower()
                     for gr in conn.execute(
                         f"""

@@ -17,6 +17,7 @@ import {
   Upload,
   UserCheck,
   UserX,
+  X,
 } from "lucide-react";
 import { messageFor, request } from "../../api/client";
 import type {
@@ -35,6 +36,14 @@ import { formatBeijingShortTime } from "../v2/beijingTime";
 import { ImportDialog } from "./ImportDialog";
 import { ModelConfigDialog } from "./ModelConfigDialog";
 import { ModelConnectionStatus } from "./ModelConnectionStatus";
+
+type PersonalBlacklistCandidate = {
+  target_type: "contact" | "group";
+  target_id: string;
+  display_name: string;
+  secondary_name?: string;
+  subtitle?: string;
+};
 
 const AUTO_INTERVAL_OPTIONS = [
   { value: 5, label: "每 5 分钟（最快上限）" },
@@ -97,14 +106,23 @@ export function SettingsPage({
       target_type: "contact" | "group";
       target_id: string;
       match_name: string;
+      resolved_name?: string;
       reason: string;
     }>
   >([]);
   const [blType, setBlType] = useState<"contact" | "group">("contact");
   const [blMatchName, setBlMatchName] = useState("");
-  const [blTargetId, setBlTargetId] = useState("");
+  const [blSelectedCand, setBlSelectedCand] = useState<PersonalBlacklistCandidate | null>(null);
+  const [blCandidates, setBlCandidates] = useState<PersonalBlacklistCandidate[]>([]);
+  const [blSearchOpen, setBlSearchOpen] = useState(false);
+  const [blSearchLoading, setBlSearchLoading] = useState(false);
+  const [blActiveIdx, setBlActiveIdx] = useState(-1);
   const [blBusy, setBlBusy] = useState(false);
   const [blErr, setBlErr] = useState("");
+  const blSearchWrapRef = useRef<HTMLDivElement | null>(null);
+  const blSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const blSelectedPillRef = useRef<HTMLDivElement | null>(null);
+  const blSearchReqSeqRef = useRef(0);
 
   const [modelOpen, setModelOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -181,12 +199,61 @@ export function SettingsPage({
           target_type: "contact" | "group";
           target_id: string;
           match_name: string;
+          resolved_name?: string;
           reason: string;
         }>;
       }>("/api/cloud/me/blacklist");
       setPersonalBlItems(Array.isArray(res?.items) ? res.items : []);
     } catch {}
   }, [isCloudMode]);
+
+  const fetchBlacklistCandidates = useCallback(
+    async (typeVal: "contact" | "group", queryVal: string) => {
+      if (!isCloudMode) return;
+      const seq = ++blSearchReqSeqRef.current;
+      setBlSearchLoading(true);
+      try {
+        const qs = new URLSearchParams({
+          target_type: typeVal,
+          q: queryVal.trim(),
+          limit: "25",
+        });
+        const res = await request<{ items?: PersonalBlacklistCandidate[] }>(
+          `/api/cloud/me/blacklist/candidates?${qs.toString()}`,
+        );
+        if (seq !== blSearchReqSeqRef.current) return;
+        const nextItems = Array.isArray(res?.items) ? res.items : [];
+        setBlCandidates(nextItems);
+        setBlActiveIdx((prev) => (prev >= 0 && prev < nextItems.length ? prev : -1));
+      } catch {
+        if (seq === blSearchReqSeqRef.current) {
+          setBlCandidates([]);
+        }
+      } finally {
+        if (seq === blSearchReqSeqRef.current) {
+          setBlSearchLoading(false);
+        }
+      }
+    },
+    [isCloudMode],
+  );
+
+  useEffect(() => {
+    if (!isCloudMode || !blSearchOpen) return;
+    void fetchBlacklistCandidates(blType, blMatchName);
+  }, [isCloudMode, blSearchOpen, blType, blMatchName, fetchBlacklistCandidates]);
+
+  useEffect(() => {
+    if (!blSearchOpen) return;
+    const onDocMouseDown = (ev: MouseEvent) => {
+      if (blSearchWrapRef.current && !blSearchWrapRef.current.contains(ev.target as Node)) {
+        setBlSearchOpen(false);
+        setBlActiveIdx(-1);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [blSearchOpen]);
 
   const loadCloudOnboarding = useCallback(async () => {
     if (!isCloudMode) return;
@@ -299,22 +366,59 @@ export function SettingsPage({
     }
   };
 
-  const handleAddPersonalBlacklist = async (ev: FormEvent) => {
-    ev.preventDefault();
-    if ((!blMatchName.trim() && !blTargetId.trim()) || blBusy) return;
+  const selectBlacklistCandidate = (cand: PersonalBlacklistCandidate) => {
+    setBlSelectedCand(cand);
+    setBlMatchName(cand.display_name || cand.target_id);
+    setBlSearchOpen(false);
+    setBlActiveIdx(-1);
+    setTimeout(() => blSelectedPillRef.current?.focus(), 0);
+  };
+
+  const clearSelectedBlacklistCandidate = () => {
+    setBlSelectedCand(null);
+    setBlMatchName("");
+    setBlSearchOpen(false);
+    setBlActiveIdx(-1);
+    setTimeout(() => blSearchInputRef.current?.focus(), 0);
+  };
+
+  const submitPersonalBlacklist = async () => {
+    const raw = blMatchName.trim();
+    if (!blSelectedCand && !raw) return;
+    if (blBusy) return;
+    let payloadType: "contact" | "group" = blType;
+    let payloadName = "";
+    let payloadId = "";
+    if (blSelectedCand) {
+      payloadType = blSelectedCand.target_type;
+      payloadName = (blSelectedCand.display_name || "").trim();
+      payloadId = (blSelectedCand.target_id || "").trim();
+    } else if (/^[a-z0-9_.-]+@chatroom$/i.test(raw)) {
+      payloadType = "group";
+      payloadId = raw;
+    } else if (/^(?:wxid_[a-z0-9_-]+|[a-z0-9_.-]+@openim)$/i.test(raw)) {
+      payloadType = "contact";
+      payloadId = raw;
+    } else {
+      payloadName = raw;
+    }
+
     setBlBusy(true);
     setBlErr("");
     try {
       await request("/api/cloud/me/blacklist", {
         method: "POST",
         body: JSON.stringify({
-          target_type: blType,
-          match_name: blMatchName.trim(),
-          target_id: blTargetId.trim(),
+          target_type: payloadType,
+          match_name: payloadName,
+          target_id: payloadId,
         }),
       });
+      setBlSelectedCand(null);
       setBlMatchName("");
-      setBlTargetId("");
+      setBlCandidates([]);
+      setBlSearchOpen(false);
+      setBlActiveIdx(-1);
       await loadPersonalBlacklist();
       onImported?.();
     } catch (err) {
@@ -342,7 +446,10 @@ export function SettingsPage({
   };
 
   if (isCloudMode) {
-    const collectors = settings.bound_collectors || [];
+    const collectors =
+      onboarding?.collectors && onboarding.collectors.length > 0
+        ? onboarding.collectors
+        : settings.bound_collectors || [];
     return (
       <div className="ag-settings-bento">
         {/* 1. 个人云端账号与登录安全 */}
@@ -567,22 +674,46 @@ export function SettingsPage({
                         ? `在线推送中（今日 ${col.pushed_today_count} 条）`
                         : col.status === "account_mismatch"
                           ? "切号熔断暂停（请切回已绑定的工作微信号）"
-                          : col.last_heartbeat_at
-                            ? `最近心跳 ${formatBeijingShortTime(col.last_heartbeat_at)}`
-                            : "等待首次连接"}
+                          : col.status === "wx_cli_error"
+                            ? "本机数据源未就绪（请重新执行下方采集启动命令）"
+                            : col.status === "wechat_locked"
+                              ? "桌面微信尚未登录或未解锁"
+                              : col.last_heartbeat_at
+                                ? `最近心跳 ${formatBeijingShortTime(col.last_heartbeat_at)}`
+                                : "等待首次连接"}
                     </div>
+                    {col.last_error && (
+                      <div className="ag-purge-error" style={{ marginTop: 4, fontSize: 12 }}>
+                        {col.last_error}
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="button secondary ag-settings-btn"
-                    onClick={() => {
-                      setUnbindErr("");
-                      setUnbindTarget(col);
-                    }}
-                  >
-                    <Trash2 size={13} />
-                    选错微信号？解绑并清除该号上云数据
-                  </button>
+                  <div className="ag-settings-actions" style={{ marginTop: 0 }}>
+                    {onboarding?.install_command && (
+                      <button
+                        type="button"
+                        className="button secondary ag-settings-btn"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(onboarding.install_command);
+                          setCmdCopied(true);
+                        }}
+                      >
+                        <Copy size={13} />
+                        {cmdCopied ? "已复制（粘贴到 Mac 终端回车）" : "复制重装/重启采集命令"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="button secondary ag-settings-btn"
+                      onClick={() => {
+                        setUnbindErr("");
+                        setUnbindTarget(col);
+                      }}
+                    >
+                      <Trash2 size={13} />
+                      选错微信号？解绑并清除该号上云数据
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -600,16 +731,20 @@ export function SettingsPage({
             <span className="ag-status-badge off">{personalBlItems.length} 项</span>
           </header>
 
-          <form
-            className="cloud-personal-bl-form"
-            onSubmit={(ev) => void handleAddPersonalBlacklist(ev)}
-          >
+          <div className="cloud-personal-bl-form">
             <div className="bento-role-segment" role="group" aria-label="黑名单目标类型">
               <button
                 type="button"
                 aria-label="黑名单类型联系人"
                 className={`bento-seg-btn${blType === "contact" ? " is-active" : ""}`}
-                onClick={() => setBlType("contact")}
+                onClick={() => {
+                  setBlType("contact");
+                  setBlSelectedCand(null);
+                  setBlMatchName("");
+                  setBlCandidates([]);
+                  setBlSearchOpen(false);
+                  setBlActiveIdx(-1);
+                }}
               >
                 个人联系人
               </button>
@@ -617,34 +752,179 @@ export function SettingsPage({
                 type="button"
                 aria-label="黑名单类型群聊"
                 className={`bento-seg-btn${blType === "group" ? " is-active" : ""}`}
-                onClick={() => setBlType("group")}
+                onClick={() => {
+                  setBlType("group");
+                  setBlSelectedCand(null);
+                  setBlMatchName("");
+                  setBlCandidates([]);
+                  setBlSearchOpen(false);
+                  setBlActiveIdx(-1);
+                }}
               >
                 微信群聊
               </button>
             </div>
-            <input
-              type="text"
-              value={blMatchName}
-              onChange={(e) => setBlMatchName(e.target.value)}
-              placeholder={blType === "group" ? "群名称（如：家人群）" : "备注名或微信昵称"}
-              aria-label="黑名单备注或群名"
-            />
-            <input
-              type="text"
-              value={blTargetId}
-              onChange={(e) => setBlTargetId(e.target.value)}
-              placeholder={blType === "group" ? "群 ID（选填）" : "wxid（选填）"}
-              aria-label="黑名单微信ID选填"
-            />
+
+            <div className="cloud-personal-bl-search-wrap" ref={blSearchWrapRef}>
+              {blSelectedCand ? (
+                <div
+                  ref={blSelectedPillRef}
+                  tabIndex={0}
+                  className="cloud-bl-selected-pill"
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter") {
+                      ev.preventDefault();
+                      void submitPersonalBlacklist();
+                    } else if (ev.key === "Backspace" || ev.key === "Delete" || ev.key === "Escape") {
+                      ev.preventDefault();
+                      clearSelectedBlacklistCandidate();
+                    }
+                  }}
+                >
+                  <span className="cloud-bl-selected-text">
+                    <strong>{blSelectedCand.display_name}</strong>
+                    {blSelectedCand.secondary_name &&
+                      blSelectedCand.secondary_name !== blSelectedCand.display_name && (
+                        <span className="cloud-bl-suggest-nick">
+                          昵称: {blSelectedCand.secondary_name}
+                        </span>
+                      )}
+                  </span>
+                  <button
+                    type="button"
+                    className="cloud-bl-selected-clear"
+                    aria-label="清除已选黑名单对象"
+                    onClick={clearSelectedBlacklistCandidate}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <label htmlFor="cloud-personal-bl-search-input" className="sr-only">
+                    搜索黑名单联系人或群聊
+                  </label>
+                  <label htmlFor="cloud-personal-bl-search-input" className="sr-only">
+                    黑名单备注或群名
+                  </label>
+                  <input
+                    ref={blSearchInputRef}
+                    id="cloud-personal-bl-search-input"
+                    type="text"
+                    role="combobox"
+                    aria-expanded={blSearchOpen}
+                    aria-autocomplete="list"
+                    aria-controls="cloud-personal-bl-listbox"
+                    autoComplete="off"
+                    value={blMatchName}
+                    onFocus={() => {
+                      if (blMatchName.trim().length > 0) {
+                        setBlSearchOpen(true);
+                      }
+                    }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setBlMatchName(val);
+                      setBlActiveIdx(-1);
+                      if (val.trim().length > 0) {
+                        setBlSearchOpen(true);
+                      } else {
+                        setBlSearchOpen(false);
+                        setBlCandidates([]);
+                      }
+                    }}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "ArrowDown") {
+                        ev.preventDefault();
+                        if (!blSearchOpen) {
+                          setBlSearchOpen(true);
+                          return;
+                        }
+                        setBlActiveIdx((prev) =>
+                          blCandidates.length === 0 ? -1 : (prev + 1) % blCandidates.length,
+                        );
+                      } else if (ev.key === "ArrowUp") {
+                        ev.preventDefault();
+                        if (!blSearchOpen || blCandidates.length === 0) return;
+                        setBlActiveIdx((prev) => (prev <= 0 ? blCandidates.length - 1 : prev - 1));
+                      } else if (ev.key === "Enter") {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        if (blSearchOpen && blActiveIdx >= 0 && blCandidates[blActiveIdx]) {
+                          selectBlacklistCandidate(blCandidates[blActiveIdx]);
+                        } else if (blMatchName.trim().length > 0) {
+                          setBlSearchOpen(true);
+                          if (blCandidates.length > 0) {
+                            setBlActiveIdx(0);
+                          } else {
+                            void fetchBlacklistCandidates(blType, blMatchName);
+                          }
+                        }
+                      } else if (ev.key === "Escape") {
+                        setBlSearchOpen(false);
+                        setBlActiveIdx(-1);
+                      }
+                    }}
+                    placeholder={
+                      blType === "group"
+                        ? "输入群名关键字搜索…"
+                        : "输入备注名、微信昵称或 wxid 搜索…"
+                    }
+                  />
+                </>
+              )}
+              {!blSelectedCand &&
+                blSearchOpen &&
+                (blCandidates.length > 0 || (blMatchName.trim() !== "" && !blSearchLoading)) && (
+                  <div
+                    id="cloud-personal-bl-listbox"
+                    className="cloud-bl-suggest-popover"
+                    role="listbox"
+                  >
+                    {blCandidates.length === 0 ? (
+                      <div className="cloud-bl-suggest-empty">
+                        无已同步匹配项，可直接点右侧「添加黑名单」按此名称拦截
+                      </div>
+                    ) : (
+                      blCandidates.map((cand, idx) => (
+                        <button
+                          key={`${cand.target_type}:${cand.target_id}`}
+                          type="button"
+                          role="option"
+                          aria-selected={idx === blActiveIdx}
+                          className={`cloud-bl-suggest-item${idx === blActiveIdx ? " is-active" : ""}`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onMouseEnter={() => setBlActiveIdx(idx)}
+                          onClick={() => selectBlacklistCandidate(cand)}
+                        >
+                          <span className="cloud-bl-suggest-main">
+                            <strong>{cand.display_name}</strong>
+                            {cand.secondary_name && cand.secondary_name !== cand.display_name && (
+                              <span className="cloud-bl-suggest-nick">
+                                昵称: {cand.secondary_name}
+                              </span>
+                            )}
+                          </span>
+                          {cand.target_id && cand.target_id !== cand.display_name && (
+                            <code className="cloud-bl-suggest-id">{cand.target_id}</code>
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                )}
+            </div>
+
             <button
-              type="submit"
-              className="bento-btn danger sm"
-              disabled={(!blMatchName.trim() && !blTargetId.trim()) || blBusy}
+              type="button"
+              className="bento-btn danger sm cloud-bl-submit-btn"
+              disabled={(!blSelectedCand && !blMatchName.trim()) || blBusy}
+              onClick={() => void submitPersonalBlacklist()}
             >
               <ShieldBan size={13} />
               <span>添加黑名单</span>
             </button>
-          </form>
+          </div>
 
           {blErr && (
             <p className="ag-purge-error" role="alert">
@@ -656,29 +936,33 @@ export function SettingsPage({
             <div className="field-hint">当前未设置同步黑名单。</div>
           ) : (
             <div className="ag-kv-list">
-              {personalBlItems.map((b) => (
-                <div key={b.entry_id} className="ag-kv-row" style={{ gap: 8 }}>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <span className="bento-badge muted">
-                      {b.target_type === "group" ? "群聊" : "联系人"}
-                    </span>
-                    <strong>{b.match_name || b.target_id}</strong>
-                    {b.match_name && b.target_id && (
-                      <code className="crm-muted" style={{ fontSize: 12 }}>{b.target_id}</code>
-                    )}
+              {personalBlItems.map((b) => {
+                const dispName = b.match_name || b.resolved_name || b.target_id;
+                return (
+                  <div key={b.entry_id} className="ag-kv-row cloud-bl-saved-row">
+                    <div className="cloud-bl-saved-meta">
+                      <span className="bento-badge muted">
+                        {b.target_type === "group" ? "群聊" : "联系人"}
+                      </span>
+                      <strong className="cloud-bl-saved-name">{dispName}</strong>
+                      {b.target_id && dispName !== b.target_id && (
+                        <code className="cloud-bl-saved-id">{b.target_id}</code>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="bento-btn ghost xs"
+                      style={{ flexShrink: 0 }}
+                      aria-label={`移出黑名单 ${b.entry_id}`}
+                      disabled={blBusy}
+                      onClick={() => void handleRemovePersonalBlacklist(b.entry_id)}
+                    >
+                      <RotateCcw size={12} />
+                      <span>移出</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    className="bento-btn ghost xs"
-                    aria-label={`移出黑名单 ${b.entry_id}`}
-                    disabled={blBusy}
-                    onClick={() => void handleRemovePersonalBlacklist(b.entry_id)}
-                  >
-                    <RotateCcw size={12} />
-                    <span>移出</span>
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

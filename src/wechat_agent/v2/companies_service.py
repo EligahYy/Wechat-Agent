@@ -4301,3 +4301,163 @@ def repair_ungrounded_company_cargo_and_shipments(conn: sqlite3.Connection) -> d
                 companies_repaired += 1
 
     return {"companies_repaired": companies_repaired, "shipments_deleted": shipments_deleted}
+
+
+def repair_false_positive_cross_region_companies(conn: sqlite3.Connection) -> dict[str, int]:
+    r"""Idempotent startup cleanup for false-positive `lead_source='cross_region'` companies:
+    - Previously, generic freight words (`海卡`, `快船`, `正班船`, `以星`), case-insensitive `ORD\d+` matches,
+      or shorthand `FH...` numbers caused pure EU chats to spawn bogus `region='us'` (`美区 GLO`) cross-region leads.
+    - For any unedited `lead_source='cross_region'` company (0 manual locks, notes, shops, manual shipments/todos, or logs),
+      we re-verify all bound-contact messages and company text fields with the hardened `detect_cross_region_signals`.
+    - If `co.region` has 0 genuine signals:
+      * If the contact has no company in the opposite region AND opposite-region signals exist, migrate it back to `native` in the opposite region.
+      * Otherwise (the contact already has its real `eu` company, or 0 regional signals exist), delete the polluted duplicate cleanly.
+    """
+    from ..cloud.regions import detect_cross_region_signals, normalize_region
+
+    existing_tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "companies" not in existing_tables:
+        return {"purged": 0, "migrated": 0}
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    if "lead_source" not in co_cols or "region" not in co_cols:
+        return {"purged": 0, "migrated": 0}
+
+    has_conv_peer = (
+        "conversations" in existing_tables
+        and "peer_contact_id" in {r[1] for r in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+    )
+    rows = conn.execute("SELECT * FROM companies WHERE lead_source = 'cross_region'").fetchall()
+    if not rows:
+        return {"purged": 0, "migrated": 0}
+
+    purged = 0
+    migrated = 0
+    now = _utc_now()
+
+    with atomic_transaction(conn):
+        for co in rows:
+            acc_id = str(co["account_id"])
+            co_id = str(co["company_id"])
+            reg = normalize_region(str(co["region"] or "eu"))
+            opp_reg = "eu" if reg == "us" else "us"
+
+            is_protected = bool(
+                bool(co["name_confirmed"])
+                or bool(co["stage_locked"])
+                or bool(str(co["manual_note"] or "").strip())
+                or (
+                    "company_shops" in existing_tables
+                    and conn.execute(
+                        "SELECT 1 FROM company_shops WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                )
+                or (
+                    "company_shipments" in existing_tables
+                    and conn.execute(
+                        "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                )
+                or (
+                    "company_todos" in existing_tables
+                    and conn.execute(
+                        "SELECT 1 FROM company_todos WHERE account_id = ? AND company_id = ? AND source = 'manual' LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                )
+                or (
+                    "company_logs" in existing_tables
+                    and conn.execute(
+                        "SELECT 1 FROM company_logs WHERE account_id = ? AND company_id = ? LIMIT 1",
+                        (acc_id, co_id),
+                    ).fetchone()
+                    is not None
+                )
+            )
+            if is_protected:
+                continue
+
+            cids = [
+                str(r["contact_id"])
+                for r in conn.execute(
+                    "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                    (acc_id, co_id),
+                ).fetchall()
+                if r["contact_id"]
+            ]
+            prim_cid = str(co["primary_contact_id"] or "").strip()
+            if prim_cid and prim_cid not in cids:
+                cids.append(prim_cid)
+
+            detected: set[str] = set()
+            for field_name in ("target_markets", "rolling_memory", "latest_quote_summary", "blocker_note"):
+                if field_name in co_cols:
+                    val = str(co[field_name] or "").strip()
+                    if val:
+                        detected.update(detect_cross_region_signals(val))
+
+            if cids and "messages" in existing_tables:
+                cph = ",".join("?" for _ in cids)
+                for mr in conn.execute(
+                    f"SELECT body FROM messages WHERE account_id = ? AND sender_id IN ({cph}) AND kind NOT IN ('system', 'revoke')",
+                    [acc_id, *cids],
+                ).fetchall():
+                    if mr["body"]:
+                        detected.update(detect_cross_region_signals(str(mr["body"])))
+                if has_conv_peer:
+                    for pmr in conn.execute(
+                        f"""
+                        SELECT m.body
+                        FROM messages m
+                        JOIN conversations v ON v.account_id = m.account_id AND v.conversation_id = m.conversation_id
+                        WHERE m.account_id = ? AND v.kind = 'private'
+                          AND (v.conversation_id IN ({cph}) OR v.peer_contact_id IN ({cph}))
+                          AND m.kind NOT IN ('system', 'revoke')
+                        """,
+                        [acc_id, *cids, *cids],
+                    ).fetchall():
+                        if pmr["body"]:
+                            detected.update(detect_cross_region_signals(str(pmr["body"])))
+
+            if reg in detected:
+                continue
+
+            # False-positive cross-region row confirmed (`reg` never mentioned).
+            can_migrate_to_opp = False
+            if cids and opp_reg in detected:
+                cph = ",".join("?" for _ in cids)
+                conflict = conn.execute(
+                    f"SELECT 1 FROM company_contacts WHERE account_id = ? AND region = ? AND contact_id IN ({cph}) LIMIT 1",
+                    [acc_id, opp_reg, *cids],
+                ).fetchone()
+                if conflict is None:
+                    can_migrate_to_opp = True
+
+            if can_migrate_to_opp:
+                conn.execute(
+                    "UPDATE companies SET region = ?, lead_source = 'native', updated_at = ? WHERE account_id = ? AND company_id = ?",
+                    (opp_reg, now, acc_id, co_id),
+                )
+                conn.execute(
+                    "UPDATE company_contacts SET region = ? WHERE account_id = ? AND company_id = ?",
+                    (opp_reg, acc_id, co_id),
+                )
+                migrated += 1
+            else:
+                for child_tbl in ("company_todos", "company_shipments", "company_merge_suggestions", "company_contacts"):
+                    if child_tbl in existing_tables:
+                        conn.execute(
+                            f'DELETE FROM "{child_tbl}" WHERE account_id = ? AND company_id = ?',
+                            (acc_id, co_id),
+                        )
+                conn.execute(
+                    "DELETE FROM companies WHERE account_id = ? AND company_id = ?",
+                    (acc_id, co_id),
+                )
+                purged += 1
+
+    return {"purged": purged, "migrated": migrated}

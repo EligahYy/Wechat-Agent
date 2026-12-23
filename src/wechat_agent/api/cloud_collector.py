@@ -28,6 +28,8 @@ class HeartbeatPayload(BaseModel):
     wechat_version: str = ""
     collector_version: str = ""
     wechat_unlocked: bool = True
+    wx_cli_reachable: bool = True
+    last_error: str = ""
 
 
 def _require_collector(request: Request) -> dict[str, Any]:
@@ -75,6 +77,8 @@ def collector_heartbeat(request: Request, payload: HeartbeatPayload):
                 wechat_version=payload.wechat_version,
                 collector_version=payload.collector_version,
                 wechat_unlocked=payload.wechat_unlocked,
+                wx_cli_reachable=payload.wx_cli_reachable,
+                last_error=payload.last_error,
             )
         except CollectorAccountMismatchError as exc:
             return JSONResponse(
@@ -149,7 +153,6 @@ def collector_ack_resync(request: Request, payload: ResyncAckPayload):
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         acked = ack_collector_resync_tasks(conn, wxid, payload.task_ids)
     return {"ok": True, "acked_count": acked}
-
 
 
 class CollectorSelfBindPayload(BaseModel):
@@ -229,7 +232,7 @@ def _render_self_service_install_script(server_origin: str, bind_token: str, use
     quoted_token = shlex.quote(bind_token)
     quoted_name = shlex.quote(user_display_name)
     return f"""#!/usr/bin/env bash
-# 半托头程CRM Mac 工作微信采集器一键自引导安装脚本（兼容 macOS Bash 3.2 · 免 git clone · 按昵称选号）
+# 半托头程CRM Mac 工作微信采集器一键自引导安装脚本（兼容 macOS Bash 3.2 · 终端直启继承 TCC 权限 · 自动容错回退）
 set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:${{HOME}}/.cargo/bin:${{PATH}}"
@@ -238,6 +241,7 @@ BIND_TOKEN={quoted_token}
 USER_DISPLAY_NAME={quoted_name}
 COLLECTOR_HOME="${{HOME}}/.wechat-agent-collector"
 RUNTIME_DIR="${{COLLECTOR_HOME}}/runtime"
+WX_RUNTIME_DIR="${{COLLECTOR_HOME}}/wx-runtime"
 VENV_DIR="${{COLLECTOR_HOME}}/venv"
 CONFIG_JSON="${{COLLECTOR_HOME}}/config.json"
 WX_CLI_PORT="9100"
@@ -247,7 +251,7 @@ echo "========================================================"
 echo " 半托头程CRM · 工作微信采集器一键安装（当前账号：${{USER_DISPLAY_NAME}}）"
 echo "========================================================"
 
-mkdir -p "${{COLLECTOR_HOME}}/logs" "${{RUNTIME_DIR}}"
+mkdir -p "${{COLLECTOR_HOME}}/logs" "${{RUNTIME_DIR}}" "${{WX_RUNTIME_DIR}}"
 chmod 700 "${{COLLECTOR_HOME}}"
 
 PYTHON_BIN=""
@@ -275,6 +279,7 @@ if [[ -z "${{PYTHON_BIN}}" ]]; then
 fi
 
 echo "==> [1/4] 从云端工作台拉取轻量采集运行包..."
+rm -rf "${{RUNTIME_DIR}}/src/wechat_agent"
 curl -fsSLk "${{CLOUD_SERVER}}/api/collector/v1/bundle.tar.gz?token=${{BIND_TOKEN}}" | tar -xz -C "${{RUNTIME_DIR}}"
 
 echo "==> [2/4] 准备本地只读运行环境与微信数据源组件 wx-cli..."
@@ -286,7 +291,7 @@ if ! "${{VENV_DIR}}/bin/python" -c "import httpx, pydantic" >/dev/null 2>&1; the
     -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn \
     || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "httpx>=0.27,<1" "pydantic>=2,<3"
 fi
-if [[ ! -x "${{VENV_DIR}}/bin/wechat-collector" ]]; then
+if [[ ! -x "${{VENV_DIR}}/bin/wechat-collector" ]] || grep -q "wechat_agent.collector_daemon" "${{VENV_DIR}}/bin/wechat-collector" 2>/dev/null; then
   cat >"${{VENV_DIR}}/bin/wechat-collector" <<'WRAP'
 #!/usr/bin/env bash
 SELF_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -339,13 +344,32 @@ fi
 
 echo "==> [3/4] 扫描本机微信昵称并选择要绑定的【工作微信】..."
 LAUNCH_AGENTS_DIR="${{HOME}}/Library/LaunchAgents"
+mkdir -p "${{LAUNCH_AGENTS_DIR}}"
 COLLECTOR_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wechat-collector.plist"
 WX_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wx-cli-serve.plist"
 launchctl unload "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || true
 launchctl unload "${{WX_PLIST}}" >/dev/null 2>&1 || true
+rm -f "${{WX_PLIST}}" >/dev/null 2>&1 || true
+for pid_file in "${{COLLECTOR_HOME}}/collector.pid" "${{COLLECTOR_HOME}}/wx-cli.pid"; do
+  if [[ -f "${{pid_file}}" ]]; then
+    OLD_PID="$(cat "${{pid_file}}" 2>/dev/null || true)"
+    if [[ -n "${{OLD_PID}}" ]]; then
+      kill "${{OLD_PID}}" >/dev/null 2>&1 || true
+    fi
+    rm -f "${{pid_file}}" >/dev/null 2>&1 || true
+  fi
+done
+if [[ -f "${{WX_RUNTIME_DIR}}/state.json" ]]; then
+  RT_PID="$("${{VENV_DIR}}/bin/python" -c 'import json,sys; print(json.loads(open(sys.argv[1]).read()).get("pid",""))' "${{WX_RUNTIME_DIR}}/state.json" 2>/dev/null || true)"
+  if [[ -n "${{RT_PID}}" ]]; then
+    kill "${{RT_PID}}" >/dev/null 2>&1 || true
+  fi
+  rm -f "${{WX_RUNTIME_DIR}}/state.json" >/dev/null 2>&1 || true
+fi
 if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
   "${{WX_CLI_BIN}}" server stop >/dev/null 2>&1 || true
 fi
+
 "${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" bind \
   --server "${{CLOUD_SERVER}}" \
   --bind-token "${{BIND_TOKEN}}" \
@@ -357,14 +381,8 @@ fi
 BOUND_WXID="$("${{VENV_DIR}}/bin/python" -c 'import json,sys; print(json.loads(open(sys.argv[1]).read()).get("expected_wxid",""))' "${{CONFIG_JSON}}")"
 
 echo "==> [4/4] 启动本地数据源与后台采集守护服务（锁定工作微信号：${{BOUND_WXID}}）..."
-LAUNCH_AGENTS_DIR="${{HOME}}/Library/LaunchAgents"
-mkdir -p "${{LAUNCH_AGENTS_DIR}}"
-COLLECTOR_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wechat-collector.plist"
-launchctl unload "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || true
-
-WX_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wx-cli-serve.plist"
 if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
-  cat >"${{WX_PLIST}}" <<PLIST
+  cat >"${{COLLECTOR_HOME}}/wx-cli-template.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -380,35 +398,79 @@ if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
     <string>127.0.0.1</string>
     <string>--port</string>
     <string>${{WX_CLI_PORT}}</string>
-    <string>--account</string>
-    <string>${{BOUND_WXID}}</string>
   </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${{COLLECTOR_HOME}}/logs/wx-cli.out.log</string>
-  <key>StandardErrorPath</key>
-  <string>${{COLLECTOR_HOME}}/logs/wx-cli.err.log</string>
 </dict>
 </plist>
 PLIST
-  launchctl unload "${{WX_PLIST}}" >/dev/null 2>&1 || true
-  launchctl load -w "${{WX_PLIST}}" || true
-  for _ in $(seq 1 30); do
-    if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${{WX_CLI_PORT}}/api/v1/health" >/dev/null 2>&1; then
-      break
+fi
+WX_READY="0"
+if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
+  LIVE_PORT_WXID="$(curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${{WX_CLI_PORT}}/api/v1/health" 2>/dev/null | "${{VENV_DIR}}/bin/python" -c 'import json,sys; print((json.load(sys.stdin).get("current_account") or {{}}).get("wxid",""))' 2>/dev/null || true)"
+  if [[ -n "${{LIVE_PORT_WXID}}" && "${{LIVE_PORT_WXID}}" == "${{BOUND_WXID}}" ]]; then
+    WX_READY="1"
+  else
+    "${{WX_CLI_BIN}}" server stop >/dev/null 2>&1 || true
+    if [[ -f "${{WX_RUNTIME_DIR}}/state.json" ]]; then
+      RT_PID="$("${{VENV_DIR}}/bin/python" -c 'import json,sys; print(json.loads(open(sys.argv[1]).read()).get("pid",""))' "${{WX_RUNTIME_DIR}}/state.json" 2>/dev/null || true)"
+      if [[ -n "${{RT_PID}}" ]]; then
+        kill "${{RT_PID}}" >/dev/null 2>&1 || true
+      fi
+      rm -f "${{WX_RUNTIME_DIR}}/state.json" >/dev/null 2>&1 || true
     fi
-    sleep 0.5
-  done
+    : >"${{COLLECTOR_HOME}}/logs/wx-cli.err.log"
+    nohup "${{WX_CLI_BIN}}" server _worker --runtime-root "${{WX_RUNTIME_DIR}}" --host 127.0.0.1 --port "${{WX_CLI_PORT}}" --account "${{BOUND_WXID}}" \
+      >"${{COLLECTOR_HOME}}/logs/wx-cli.out.log" 2>"${{COLLECTOR_HOME}}/logs/wx-cli.err.log" </dev/null &
+    WX_BG_PID="$!"
+    RETRIED_NO_ACCOUNT="0"
+    for _ in $(seq 1 90); do
+      if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${{WX_CLI_PORT}}/api/v1/health" >/dev/null 2>&1; then
+        printf '%s\n' "${{WX_BG_PID}}" >"${{COLLECTOR_HOME}}/wx-cli.pid"
+        WX_READY="1"
+        break
+      fi
+      if ! kill -0 "${{WX_BG_PID}}" 2>/dev/null; then
+        if [[ "${{RETRIED_NO_ACCOUNT}}" == "0" ]]; then
+          RETRIED_NO_ACCOUNT="1"
+          rm -f "${{WX_RUNTIME_DIR}}/state.json" >/dev/null 2>&1 || true
+          nohup "${{WX_CLI_BIN}}" server _worker --runtime-root "${{WX_RUNTIME_DIR}}" --host 127.0.0.1 --port "${{WX_CLI_PORT}}" \
+            >>"${{COLLECTOR_HOME}}/logs/wx-cli.out.log" 2>>"${{COLLECTOR_HOME}}/logs/wx-cli.err.log" </dev/null &
+          WX_BG_PID="$!"
+        else
+          break
+        fi
+      fi
+      sleep 0.5
+    done
+    if [[ "${{WX_READY}}" != "1" && -s "${{COLLECTOR_HOME}}/logs/wx-cli.err.log" ]]; then
+      echo "   [wx-cli 启动日志提示] $(tail -n 3 "${{COLLECTOR_HOME}}/logs/wx-cli.err.log" | tr '\n' ' ')" >&2
+    fi
+  fi
 fi
 
-echo "   正在执行首次近 30 天工作微信会话增量同步..."
+echo "   正在执行首次工作微信全量历史会话同步..."
 FIRST_SYNC_OUT="$("${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" run-once 2>&1 || true)"
 if [[ -n "${{FIRST_SYNC_OUT}}" ]]; then
-  echo "   首次同步结果：${{FIRST_SYNC_OUT}}"
+  "${{VENV_DIR}}/bin/python" - "${{FIRST_SYNC_OUT}}" <<'PY'
+import json, sys
+raw = sys.argv[1].strip()
+line = raw.splitlines()[-1] if raw else ""
+try:
+    d = json.loads(line)
+    st = d.get("status")
+    pushed = int(d.get("pushed_messages") or 0)
+    scanned = int(d.get("scanned_conversations") or 0)
+    if st == "ok":
+        print(f"   首次同步完成：已扫描 {{scanned}} 个工作微信会话，成功推送 {{pushed}} 条全量历史消息至云端工作台")
+    else:
+        err_part = (" · " + str(d.get("error"))) if d.get("error") else ""
+        print(f"   首次同步状态：{{st}}（已推送 {{pushed}} 条）{{err_part}}")
+except Exception:
+    print(f"   首次同步结果：{{raw}}")
+PY
 fi
+
+nohup "${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" daemon --interval "${{SYNC_INTERVAL}}" \
+  >>"${{COLLECTOR_HOME}}/logs/collector.out.log" 2>>"${{COLLECTOR_HOME}}/logs/collector.err.log" </dev/null &
 
 cat >"${{COLLECTOR_PLIST}}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -417,6 +479,13 @@ cat >"${{COLLECTOR_PLIST}}" <<PLIST
 <dict>
   <key>Label</key>
   <string>com.temucrm.wechat-collector</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${{HOME}}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:${{HOME}}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
     <string>${{VENV_DIR}}/bin/wechat-collector</string>
@@ -437,14 +506,15 @@ cat >"${{COLLECTOR_PLIST}}" <<PLIST
 </dict>
 </plist>
 PLIST
-launchctl load -w "${{COLLECTOR_PLIST}}" || true
+launchctl load -w "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || true
 
 echo ""
 echo "✅ 工作微信采集器已绑定并启动！（锁定微信号：${{BOUND_WXID}}）"
-echo "   网页工作台将在数秒内自动切换为在线状态。"
+echo "   网页工作台将在数秒内自动更新在线状态与联系人消息。"
 echo "   ⚠️ 如不小心选错成私人微信号，可随时在网页「设置」一键解绑并清除该号全部云端记录，"
 echo "      或在终端执行：${{VENV_DIR}}/bin/wechat-collector --config ${{CONFIG_JSON}} unbind --purge"
 """
+
 
 @router.get("/api/collector/v1/install.sh")
 def collector_download_install_sh(request: Request, token: str):
@@ -482,9 +552,10 @@ def collector_download_runtime_bundle(request: Request, token: str):
     from fastapi.responses import Response as RawResponse
 
     _require_valid_bind_token(request, token)
-    pkg_dir = Path(__file__).resolve().parents[1]  # .../wechat_agent
     repo_candidates = [Path(__file__).resolve().parents[3], Path("/app"), Path.cwd()]
     bundle_root = next((c for c in repo_candidates if (c / "patches/wx-cli/manifest.json").is_file()), repo_candidates[0])
+    repo_pkg_dir = bundle_root / "src/wechat_agent"
+    pkg_dir = repo_pkg_dir if (repo_pkg_dir / "__init__.py").is_file() else Path(__file__).resolve().parents[1]
 
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:

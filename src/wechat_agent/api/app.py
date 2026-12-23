@@ -45,11 +45,20 @@ def create_app(settings: Settings, services: Services | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        from ..v2.companies_service import repair_ungrounded_company_cargo_and_shipments
+        from ..v2.companies_service import (
+            repair_false_positive_cross_region_companies,
+            repair_ungrounded_company_cargo_and_shipments,
+        )
 
         with closing(open_db(database_path)) as conn:
             migrate(conn)
             ensure_cloud_bootstrap(conn, app.state.settings)
+        if app.state.settings.run_mode == "cloud":
+            from ..cloud.seed_from_local import auto_seed_cloud_on_first_boot
+
+            auto_seed_cloud_on_first_boot(database_path, data_dir=app.state.settings.data_dir)
+        with closing(open_db(database_path)) as conn:
+            repair_false_positive_cross_region_companies(conn)
             repair_ungrounded_company_cargo_and_shipments(conn)
         if app.state.services.auto_run:
             if app.state.settings.run_mode != "cloud":
