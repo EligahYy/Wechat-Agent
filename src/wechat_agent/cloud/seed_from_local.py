@@ -213,8 +213,19 @@ def seed_cloud_from_local_sqlite(
             src.backup(dst)
         with closing(open_db(snapshot)) as conn:
             migrate(conn)
-            with atomic_transaction(conn):
-                result = _promote(conn, source_account_id, owner_user_id, region, settings)
+            acc_rows = conn.execute("SELECT account_id FROM accounts").fetchall()
+            if len(acc_rows) == 1 and acc_rows[0][0] != CLOUD_SHARED_ACCOUNT_ID:
+                pre_purged = [r[0] for r in conn.execute("SELECT contact_id FROM purged_contacts WHERE account_id=?", (acc_rows[0][0],))]
+                if pre_purged:
+                    purge_contacts(conn, acc_rows[0][0], pre_purged, confirm_phrase=CONFIRM_PURGE_PHRASE)
+            conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                with atomic_transaction(conn):
+                    result = _promote(conn, source_account_id, owner_user_id, region, settings)
+            finally:
+                conn.execute("PRAGMA foreign_keys=ON")
+            if conn.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("base_foreign_key_check_failed")
             if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise ValueError("base_quick_check_failed")
             if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:

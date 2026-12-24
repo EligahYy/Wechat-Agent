@@ -5009,14 +5009,20 @@ def repair_xml_polluted_contacts_and_messages(conn: sqlite3.Connection) -> dict[
                 if new_kind == orig_kind and final_body == b_val and new_reply_to == r["reply_to"]:
                     continue
                 conn.execute(
-                    """INSERT INTO message_revisions
+                    """INSERT OR IGNORE INTO message_revisions
                        (account_id,message_id,revision,source_revision,sender_id,sent_at,kind,body,reply_to,raw_json)
-                       SELECT account_id,message_id,revision,source_revision,sender_id,sent_at,kind,body,reply_to,raw_json
+                       SELECT account_id,
+                              message_id,
+                              MAX(revision, COALESCE((SELECT MAX(mr.revision) + 1 FROM message_revisions mr WHERE mr.account_id = messages.account_id AND mr.message_id = messages.message_id), revision)),
+                              source_revision,sender_id,sent_at,kind,body,reply_to,raw_json
                        FROM messages WHERE account_id=? AND message_id=?""",
                     (r["account_id"], r["message_id"]),
                 )
                 conn.execute(
-                    "UPDATE messages SET revision=revision+1, kind = ?, body = ?, reply_to = ? WHERE account_id = ? AND message_id = ?",
+                    """UPDATE messages
+                       SET revision = MAX(revision + 1, COALESCE((SELECT MAX(mr.revision) + 1 FROM message_revisions mr WHERE mr.account_id = messages.account_id AND mr.message_id = messages.message_id), revision + 1)),
+                           kind = ?, body = ?, reply_to = ?
+                       WHERE account_id = ? AND message_id = ?""",
                     (new_kind, final_body, new_reply_to, r["account_id"], mid_str),
                 )
                 messages_cleaned += 1

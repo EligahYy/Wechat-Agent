@@ -1581,6 +1581,14 @@ def test_v2117_opencloudos9_deploy_https_port_and_fast_seed_promotion(tmp_path: 
         for m in range(15000)
     ]
     conn.executemany("INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", msg_rows)
+    for extra_i in range(150, 1650):
+        cid_e = f"wxid_m_{extra_i:04d}"
+        conn.execute("INSERT INTO contacts(account_id, contact_id, remark, nickname, is_self, role) VALUES (?, ?, 'r', 'n', 0, 'unknown')", (acc, cid_e))
+        conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES (?, ?, 'private', 't')", (acc, cid_e))
+    conn.executemany(
+        "INSERT OR IGNORE INTO contact_names(account_id, contact_id, origin, conversation_id, value, state, current, observed_at) VALUES (?, ?, 'group_member', ?, '别名', 'known', 1, '2026-10-01T00:00:00Z')",
+        [(acc, f"wxid_m_{i%1650:04d}", f"wxid_m_{(i//1650)*15 + (i%15):04d}") for i in range(35000)],
+    )
     conn.commit()
     conn.close()
 
@@ -1589,4 +1597,45 @@ def test_v2117_opencloudos9_deploy_https_port_and_fast_seed_promotion(tmp_path: 
     settings = Settings(data_dir=tmp_path / "cloud", run_mode="cloud", admin_init_username="admin", admin_init_password="AdminPass123", session_secret="s" * 32)
     seed_cloud_from_local_sqlite(src_db, cloud_db, settings=settings)
     elapsed = time.perf_counter() - t0
-    assert elapsed < 4.0, f"seed_cloud_from_local_sqlite took {elapsed:.2f}s (expected < 4.0s)"
+    assert elapsed < 2.0, f"seed_cloud_from_local_sqlite took {elapsed:.2f}s (expected < 2.0s)"
+
+
+def test_v2117_seed_promotion_handles_existing_message_revisions_on_xml_repair(tmp_path: Path):
+    from wechat_agent.cloud.seed_from_local import seed_cloud_from_local_sqlite
+    from wechat_agent.config import Settings
+
+    src_db = tmp_path / "mac_with_revisions.sqlite3"
+    xml_body = '<msg><appmsg><title>下周一安排提货500KG</title><type>57</type></appmsg></msg>'
+    with closing(open_db(src_db)) as c:
+        migrate(c)
+        c.executescript("""
+            INSERT INTO accounts(account_id, display_name) VALUES('wxid_work', 'Mac');
+            INSERT INTO contacts(account_id, contact_id, remark) VALUES('wxid_work', 'wxid_c1', '客户A');
+            INSERT INTO conversations(account_id, conversation_id, kind) VALUES('wxid_work', 'g@chatroom', 'group');
+        """)
+        c.execute(
+            """INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, revision, source_revision, raw_json)
+               VALUES('wxid_work', 'wx-cli:g%40chatroom:88', 'g@chatroom', 'wxid_c1', '2026-10-01T00:00:00Z', 'text', ?, 1, 'r1', '{}')""",
+            (xml_body,),
+        )
+        # Pre-existing message_revisions row at revision=1 (exact state of real single-machine DB!)
+        c.execute(
+            """INSERT INTO message_revisions(account_id, message_id, revision, source_revision, sender_id, sent_at, kind, body, raw_json)
+               VALUES('wxid_work', 'wx-cli:g%40chatroom:88', 1, 'r0', 'wxid_c1', '2026-10-01T00:00:00Z', 'text', ?, '{}')""",
+            (xml_body,),
+        )
+        c.commit()
+
+    dst_db = tmp_path / "cloud_out.sqlite3"
+    settings = Settings(
+        data_dir=tmp_path,
+        run_mode="cloud",
+        admin_init_username="admin",
+        admin_init_password="AdminPassword123",
+        session_secret="s" * 32,
+    )
+    seed_cloud_from_local_sqlite(src_db, dst_db, settings=settings)
+    with closing(open_db(dst_db)) as c:
+        row = c.execute("SELECT body, revision FROM messages WHERE message_id='wx-cli:g%40chatroom:88'").fetchone()
+        assert row["body"] == "下周一安排提货500KG"
+        assert row["revision"] >= 2
