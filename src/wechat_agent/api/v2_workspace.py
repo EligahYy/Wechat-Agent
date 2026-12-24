@@ -2129,6 +2129,19 @@ def update_v2_contact_roles(request: Request, body: V2RoleUpdateRequest):
                         """,
                         (now, body.account_id, cid),
                     )
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE companies
+                            SET suspected_role = '', suspected_role_reason = '', updated_at = ?
+                            WHERE account_id = ? AND company_id IN (
+                                SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?
+                            )
+                            """,
+                            (now, body.account_id, body.account_id, cid),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
                     conn.execute(
                         """
                         UPDATE business_scope_overrides
@@ -2282,9 +2295,16 @@ def list_v2_contacts_directory(
         aliases_by_cid, groups_by_cid = load_contact_aliases_and_groups(conn, account_id)
         member_to_primary, _ = load_company_link_maps(conn, account_id)
 
-        co_sql = "SELECT cc.contact_id, co.company_id, co.company_name, COALESCE(co.region, 'eu') AS co_region FROM company_contacts cc JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id WHERE cc.account_id = ?"
+        co_cols_dir = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+        susp_sel = (
+            "COALESCE(co.suspected_role, '') AS suspected_role, COALESCE(co.suspected_role_reason, '') AS suspected_role_reason"
+            if "suspected_role" in co_cols_dir
+            else "'' AS suspected_role, '' AS suspected_role_reason"
+        )
+        co_sql = f"SELECT cc.contact_id, co.company_id, co.company_name, COALESCE(co.region, 'eu') AS co_region, {susp_sel} FROM company_contacts cc JOIN companies co ON co.account_id = cc.account_id AND co.company_id = cc.company_id WHERE cc.account_id = ?"
         co_rows = conn.execute(co_sql, (account_id,)).fetchall()
         co_by_cid: dict[str, tuple[str, str]] = {}
+        co_susp_by_cid: dict[str, tuple[str, str]] = {}
         co_regions_by_cid: dict[str, set[str]] = {}
         for cr in co_rows:
             cid_k = str(cr["contact_id"])
@@ -2292,6 +2312,8 @@ def list_v2_contacts_directory(
             co_regions_by_cid.setdefault(cid_k, set()).add(creg)
             if not eff_region or creg == eff_region or cid_k not in co_by_cid:
                 co_by_cid[cid_k] = (str(cr["company_id"]), str(cr["company_name"]))
+                if str(cr["suspected_role"] or "").strip():
+                    co_susp_by_cid[cid_k] = (str(cr["suspected_role"]).strip(), str(cr["suspected_role_reason"] or "").strip())
 
         if is_cloud and eff_region:
             all_companies_opts = [
@@ -2390,15 +2412,16 @@ def list_v2_contacts_directory(
                 if direct_only:
                     continue
 
+            co_susp_role, co_susp_reason = co_susp_by_cid.get(cid, ("", ""))
             eff_suggested = (
                 "merchant"
                 if (locked and role == "merchant")
-                else (r["mc_suggested_role"] or role)
+                else (co_susp_role or r["mc_suggested_role"] or role)
             )
             eff_sug_reason = (
                 ""
                 if (locked and role == "merchant")
-                else (r["mc_role_reason"] or "")
+                else (co_susp_reason or r["mc_role_reason"] or "")
             )
             is_suspected = bool(role == "merchant" and not locked and eff_suggested != "merchant")
 
@@ -2464,6 +2487,7 @@ def list_v2_contacts_directory(
                     "preview_snippet": preview[:120],
                     "alias_hint": alias_hint_str,
                     "search_aliases": search_aliases_str,
+                    "is_on_my_collector": bool(contact_collectors.get(cid, set()) & my_cols) if is_cloud else True,
                     "collector_labels": [
                         str(col_map[wx]["display_name"] or wx)
                         for wx in sorted(contact_collectors.get(cid, set()))
@@ -2483,15 +2507,52 @@ def list_v2_contacts_directory(
             reverse=True,
         )
 
+        from ..contacts.classifier import _count_remaining as _count_pending_ai_cls
+
+        pending_ai_cls = _count_pending_ai_cls(conn, account_id, skip_zero_messages=True)
         return {
             "scope": eff_scope,
             "my_collector_bound": my_collector_bound,
+            "pending_ai_classify_count": pending_ai_cls,
             "counts": counts,
             "hidden_silent_count": hidden_silent_count,
             "companies": all_companies_opts,
             "total": len(items),
             "items": items,
         }
+
+
+
+class V2ClassifyAutoBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=1, max_length=512)
+    limit: int = Field(default=120, ge=1, le=500)
+
+
+@router.post("/contacts/classify-auto")
+async def v2_classify_contacts_auto(request: Request, body: V2ClassifyAutoBody):
+    from ..contacts.classifier import classify_unknown_contacts_short_conn
+    from ..model.contracts import ModelCallError
+    from ..model.credentials import CredentialStore
+
+    db_path = request.app.state.database_path
+    with closing(open_existing_db(db_path, readonly=True)) as conn, conn:
+        conn.execute("BEGIN")
+        authorize_account(conn, request.app.state.settings, request.app.state.services, body.account_id)
+        if bool(getattr(request.app.state.settings, "is_cloud_mode", False)):
+            from ..cloud.auth import require_cloud_user
+            require_cloud_user(request)
+    creds = getattr(request.app.state.services, "credentials", None) or CredentialStore()
+    try:
+        return await classify_unknown_contacts_short_conn(
+            db_path,
+            body.account_id,
+            creds,
+            limit=body.limit,
+            skip_zero_messages=True,
+        )
+    except ModelCallError as exc:
+        return JSONResponse(status_code=502, content={"code": exc.code, "message": str(exc)})
 
 
 @router.patch("/contacts/{contact_id}/remark")
@@ -2688,6 +2749,7 @@ class ContactsPurgeBody(BaseModel):
     account_id: str = Field(min_length=1, max_length=512)
     contact_ids: list[str] = Field(min_length=1, max_length=500)
     confirm_phrase: str = Field(min_length=1, max_length=64)
+    purge_scope: Literal["auto", "personal", "global"] = "auto"
 
 
 @router.post("/contacts/purge")
@@ -2699,12 +2761,66 @@ def purge_v2_contacts(request: Request, body: ContactsPurgeBody):
         try:
             if getattr(request.app.state.settings, "run_mode", "local") == "cloud":
                 from ..cloud.auth import require_cloud_user
-                from ..cloud.blacklist import add_to_cloud_blacklist, purge_contact_for_user_collectors
+                from ..cloud.blacklist import (
+                    add_to_cloud_blacklist,
+                    contact_ids_on_collectors,
+                    purge_contact_for_user_collectors,
+                )
 
                 cloud_u = require_cloud_user(request)
                 if (body.confirm_phrase or "").strip() != CONFIRM_PURGE_PHRASE:
                     raise ValueError("confirm_phrase_mismatch")
-                if cloud_u.role == "admin":
+
+                my_col_ids = [
+                    str(r["collector_wxid"])
+                    for r in conn.execute(
+                        "SELECT collector_wxid FROM collector_accounts WHERE owner_user_id = ?",
+                        (cloud_u.user_id,),
+                    ).fetchall()
+                    if r["collector_wxid"]
+                ]
+                my_contact_ids = (
+                    contact_ids_on_collectors(conn, body.account_id, my_col_ids)
+                    if my_col_ids
+                    else set()
+                )
+                req_scope = body.purge_scope
+
+                if cloud_u.role != "admin":
+                    if req_scope == "global":
+                        raise HTTPException(
+                            status_code=403,
+                            detail="forbidden_global_purge: 普通成员无权执行全局永久移除",
+                        )
+                    if not my_col_ids:
+                        raise ValueError("no_bound_collector")
+                    not_mine = [cid for cid in body.contact_ids if cid not in my_contact_ids]
+                    if not_mine:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="forbidden_not_on_my_collector: 仅可永久移除本人已绑定微信采集到的联系人",
+                        )
+                    effective_scope: Literal["personal", "global"] = "personal"
+                else:
+                    if req_scope == "global":
+                        effective_scope = "global"
+                    elif req_scope == "personal":
+                        if not my_col_ids:
+                            raise ValueError("no_bound_collector")
+                        not_mine = [cid for cid in body.contact_ids if cid not in my_contact_ids]
+                        if not_mine:
+                            raise HTTPException(
+                                status_code=403,
+                                detail="forbidden_not_on_my_collector: 所选联系人不在您本人绑定的微信上，请选择全局永久移除",
+                            )
+                        effective_scope = "personal"
+                    else:
+                        if my_col_ids and all(cid in my_contact_ids for cid in body.contact_ids):
+                            effective_scope = "personal"
+                        else:
+                            effective_scope = "global"
+
+                if effective_scope == "global":
                     for cid_item in body.contact_ids:
                         add_to_cloud_blacklist(
                             conn,
@@ -2714,13 +2830,6 @@ def purge_v2_contacts(request: Request, body: ContactsPurgeBody):
                             actor=cloud_u.display_name,
                         )
                 else:
-                    my_col_ids = [
-                        str(r["collector_wxid"])
-                        for r in conn.execute(
-                            "SELECT collector_wxid FROM collector_accounts WHERE owner_user_id = ?",
-                            (cloud_u.user_id,),
-                        ).fetchall()
-                    ]
                     for cid_item in body.contact_ids:
                         purge_contact_for_user_collectors(
                             conn,
@@ -2732,6 +2841,7 @@ def purge_v2_contacts(request: Request, body: ContactsPurgeBody):
                     "purged_count": len(body.contact_ids),
                     "purged_contact_ids": list(body.contact_ids),
                     "promoted_primary_ids": [],
+                    "applied_scope": effective_scope,
                 }
             else:
                 result = purge_contacts(

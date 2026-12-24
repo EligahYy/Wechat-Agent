@@ -1,6 +1,7 @@
 """Collector HTTP endpoints (`/api/collector/v1/heartbeat`, `/api/collector/v1/push`)."""
 from __future__ import annotations
 
+import asyncio
 from contextlib import closing
 import gzip
 import json
@@ -99,28 +100,41 @@ async def collector_push(request: Request):
     wxid = str(col["collector_wxid"])
     raw_dict = await _read_json_or_gzip(request)
     batch = CollectorPushBatch.model_validate(raw_dict)
+    db_path = request.app.state.database_path
+    auto_run = bool(getattr(getattr(request.app.state, "services", None), "auto_run", True))
 
-    with closing(open_existing_db(request.app.state.database_path)) as conn:
-        try:
-            result = ingest_collector_batch(conn, wxid, batch)
-        except CollectorAccountMismatchError as exc:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "code": "collector_account_mismatch",
-                    "message": f"本机当前登录微信 ({exc.actual_wxid}) 与采集器绑定工作微信 ({exc.expected_wxid}) 不一致，已拒绝入库",
-                    "details": {"expected_wxid": exc.expected_wxid, "actual_wxid": exc.actual_wxid},
-                },
-            )
+    def _ingest_and_seed() -> dict[str, Any]:
+        with closing(open_existing_db(db_path)) as conn:
+            res = ingest_collector_batch(conn, wxid, batch)
+            if (res.get("inserted_messages", 0) > 0 or batch.contacts) and auto_run:
+                try:
+                    from ..v2 import rolling_engine
 
-    if result.get("inserted_messages", 0) > 0 and getattr(getattr(request.app.state, "services", None), "auto_run", True):
-        try:
-            from ..v2.rolling_engine import seed_offline_company_signals
+                    rolling_engine.seed_offline_company_signals(
+                        conn,
+                        CLOUD_SHARED_ACCOUNT_ID,
+                        only_contact_ids=set(res.get("touched_contact_ids") or ()),
+                        only_company_ids=set(res.get("dirty_company_ids") or ()),
+                    )
+                except Exception:
+                    pass
+            return res
 
-            with closing(open_existing_db(request.app.state.database_path)) as conn:
-                seed_offline_company_signals(conn, CLOUD_SHARED_ACCOUNT_ID)
-        except Exception:
-            pass
+    try:
+        result = await asyncio.to_thread(_ingest_and_seed)
+    except CollectorAccountMismatchError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": "collector_account_mismatch",
+                "message": f"本机当前登录微信 ({exc.actual_wxid}) 与采集器绑定工作微信 ({exc.expected_wxid}) 不一致，已拒绝入库",
+                "details": {"expected_wxid": exc.expected_wxid, "actual_wxid": exc.actual_wxid},
+            },
+        )
+    if auto_run and int(result.get("inserted_messages", 0) or 0) > 0:
+        coord = getattr(request.app.state, "auto_pipeline", None)
+        if coord is not None and hasattr(coord, "schedule_debounced_push_wakeup"):
+            coord.schedule_debounced_push_wakeup(CLOUD_SHARED_ACCOUNT_ID, delay_seconds=12.0)
     return {"ok": True, "collector_wxid": wxid, **result}
 
 
@@ -356,18 +370,58 @@ echo "========================================================"
 mkdir -p "${{COLLECTOR_HOME}}/logs" "${{RUNTIME_DIR}}" "${{WX_RUNTIME_DIR}}"
 chmod 700 "${{COLLECTOR_HOME}}"
 
+IS_DARWIN="0"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  IS_DARWIN="1"
+  if [[ ! -d "/Applications/WeChat.app" && ! -d "/Applications/微信.app" && ! -d "${{HOME}}/Applications/WeChat.app" && ! -d "${{HOME}}/Library/Containers/com.tencent.xinWeChat" ]]; then
+    echo "⚠️ 未检测到微信 Mac 版（/Applications/WeChat.app）。" >&2
+    echo "   请先前往 https://mac.weixin.qq.com 下载安装微信官网版并登录工作微信后再执行本命令。" >&2
+    exit 1
+  fi
+fi
+
+HOST_ARCH="$(uname -m)"
+if [[ "${{HOST_ARCH}}" == "arm64" || "${{HOST_ARCH}}" == "aarch64" ]]; then
+  NORM_ARCH="arm64"
+  PBS_ARCH="aarch64"
+else
+  NORM_ARCH="x86_64"
+  PBS_ARCH="x86_64"
+fi
+
+CA_FILE="${{COLLECTOR_HOME}}/collector-ca.crt"
+{ca_materialize_block}FETCH=(curl -fsS)
+if [[ -f "${{CA_FILE}}" ]]; then
+  FETCH+=(--cacert "${{CA_FILE}}")
+  set -- --ca-cert "${{CA_FILE}}" ${{1+"$@"}}
+fi
+
+# 零基础 Mac Python 3.11~3.13 探测（避开无 Xcode 时调用 /usr/bin/python3 触发系统弹窗）
 PYTHON_BIN=""
-for cand in python3.12 /opt/homebrew/bin/python3.12 /usr/local/bin/python3.12 python3.13 /opt/homebrew/bin/python3.13 python3.11 /opt/homebrew/bin/python3.11 python3; do
+HAS_XCODE_CLT="0"
+if xcode-select -p >/dev/null 2>&1; then
+  HAS_XCODE_CLT="1"
+fi
+for cand in \
+  "${{COLLECTOR_HOME}}/python/bin/python3" \
+  /opt/homebrew/bin/python3.12 /usr/local/bin/python3.12 /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 \
+  /opt/homebrew/bin/python3.13 /usr/local/bin/python3.13 /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 \
+  /opt/homebrew/bin/python3.11 /usr/local/bin/python3.11 /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 \
+  python3.12 python3.13 python3.11 python3; do
   if command -v "${{cand}}" >/dev/null 2>&1; then
-    if "${{cand}}" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
-      PYTHON_BIN="$(command -v "${{cand}}")"
+    RESOLVED_PY="$(command -v "${{cand}}")"
+    if [[ "${{IS_DARWIN}}" == "1" && "${{RESOLVED_PY}}" == "/usr/bin/python3" && "${{HAS_XCODE_CLT}}" != "1" ]]; then
+      continue
+    fi
+    if "${{RESOLVED_PY}}" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+      PYTHON_BIN="${{RESOLVED_PY}}"
       break
     fi
   fi
 done
 if [[ -z "${{PYTHON_BIN}}" && -x "$(command -v brew 2>/dev/null || true)" ]]; then
   echo "==> 正在通过 Homebrew 自动安装 Python 3.12..."
-  brew install python@3.12
+  brew install python@3.12 || true
   for cand in /opt/homebrew/bin/python3.12 /usr/local/bin/python3.12 python3.12; do
     if command -v "${{cand}}" >/dev/null 2>&1; then
       PYTHON_BIN="$(command -v "${{cand}}")"
@@ -376,17 +430,34 @@ if [[ -z "${{PYTHON_BIN}}" && -x "$(command -v brew 2>/dev/null || true)" ]]; th
   done
 fi
 if [[ -z "${{PYTHON_BIN}}" ]]; then
-  echo "未检测到 Python 3.11 ~ 3.13，请先在终端执行: brew install python@3.12" >&2
-  exit 1
+  echo "==> 检测到本机无 Python 3.12 环境，正在自动下载免安装独立版 Python 3.12 (${{NORM_ARCH}})..."
+  PBS_TAR="cpython-3.12.8%2B20241219-${{PBS_ARCH}}-apple-darwin-install_only_stripped.tar.gz"
+  PBS_TMP="$(mktemp "${{COLLECTOR_HOME}}/py312.XXXXXXXX.tar.gz")"
+  PBS_OK="0"
+  for pbs_url in \
+    "https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download/20241219/${{PBS_TAR}}" \
+    "https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download/20241219/${{PBS_TAR}}" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/20241219/${{PBS_TAR}}"; do
+    if curl -fL --connect-timeout 6 --max-time 180 "${{pbs_url}}" -o "${{PBS_TMP}}" 2>/dev/null; then
+      rm -rf "${{COLLECTOR_HOME}}/python"
+      if tar -xzf "${{PBS_TMP}}" -C "${{COLLECTOR_HOME}}" 2>/dev/null && [[ -x "${{COLLECTOR_HOME}}/python/bin/python3" ]]; then
+        xattr -dr com.apple.quarantine "${{COLLECTOR_HOME}}/python" >/dev/null 2>&1 || true
+        PYTHON_BIN="${{COLLECTOR_HOME}}/python/bin/python3"
+        PBS_OK="1"
+        break
+      fi
+    fi
+  done
+  rm -f "${{PBS_TMP}}" >/dev/null 2>&1 || true
+  if [[ "${{PBS_OK}}" != "1" ]]; then
+    echo "未检测到 Python 3.12 且自动拉取独立运行包超时。" >&2
+    echo "请直接用浏览器下载安装官方图形安装包（无需 Homebrew）：https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg" >&2
+    echo "双击安装完成后，重新在终端粘贴本安装命令即可。" >&2
+    exit 1
+  fi
 fi
 
 echo "==> [1/4] 从云端工作台拉取轻量采集运行包..."
-CA_FILE="${{COLLECTOR_HOME}}/collector-ca.crt"
-{ca_materialize_block}FETCH=(curl -fsS)
-if [[ -f "${{CA_FILE}}" ]]; then
-  FETCH+=(--cacert "${{CA_FILE}}")
-  set -- --ca-cert "${{CA_FILE}}" ${{1+"$@"}}
-fi
 BUNDLE_DIR="$(mktemp -d "${{COLLECTOR_HOME}}/bundle.XXXXXXXX")"
 trap 'rm -rf "${{BUNDLE_DIR}}"' EXIT
 "${{FETCH[@]}}" "${{CLOUD_SERVER}}/api/collector/v1/bundle.tar.gz?token=${{BIND_TOKEN}}" | tar -xz -C "${{BUNDLE_DIR}}"
@@ -404,17 +475,22 @@ fi
 cp -R "${{BUNDLE_DIR}}/scripts" "${{BUNDLE_DIR}}/patches" "${{BUNDLE_DIR}}/pyproject.toml" "${{RUNTIME_DIR}}/"
 
 echo "==> [2/4] 准备本地只读运行环境与微信数据源组件 wx-cli..."
-if [[ ! -x "${{VENV_DIR}}/bin/python" ]]; then
+if [[ ! -x "${{VENV_DIR}}/bin/python" ]] || ! "${{VENV_DIR}}/bin/python" -c "import sys" >/dev/null 2>&1; then
+  rm -rf "${{VENV_DIR}}"
   "${{PYTHON_BIN}}" -m venv "${{VENV_DIR}}"
 fi
 if ! "${{VENV_DIR}}/bin/python" -c "import httpx, pydantic" >/dev/null 2>&1; then
-  "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "httpx>=0.27,<1" "pydantic>=2,<3" \
+  "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check --timeout 5 --retries 1 -q "httpx>=0.27,<1" "pydantic>=2,<3" \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check --timeout 8 --retries 1 -q "httpx>=0.27,<1" "pydantic>=2,<3" \
+      -i https://mirrors.aliyun.com/pypi/simple/ \
     || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "httpx>=0.27,<1" "pydantic>=2,<3"
 fi
 if ! "${{VENV_DIR}}/bin/python" -c "import rumps" >/dev/null 2>&1; then
-  "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "rumps>=0.4.0,<1" \
+  "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check --timeout 5 --retries 1 -q "rumps>=0.4.0,<1" \
     -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check --timeout 8 --retries 1 -q "rumps>=0.4.0,<1" \
+      -i https://mirrors.aliyun.com/pypi/simple/ \
     || "${{VENV_DIR}}/bin/pip" install --disable-pip-version-check -q "rumps>=0.4.0,<1" \
     || echo "   [提示] 右上角状态栏组件 rumps 未就绪，将仅运行后台静默采集守护。" >&2
 fi
@@ -442,23 +518,61 @@ fi
 
 if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
   echo "   已复用本机现有 wx-cli 组件 (${{WX_CLI_BIN}})"
+  # 若当前账号为管理员且云端尚未缓存该架构预编译包，自动静默同步至云端供团队免编译秒装
+  "${{FETCH[@]}}" --max-time 3 -I "${{CLOUD_SERVER}}/api/collector/v1/wx-cli-bin?token=${{BIND_TOKEN}}&arch=${{NORM_ARCH}}" >/dev/null 2>&1 \
+    || "${{FETCH[@]}}" --max-time 20 -X PUT --data-binary @"${{WX_CLI_BIN}}" "${{CLOUD_SERVER}}/api/collector/v1/wx-cli-bin?token=${{BIND_TOKEN}}&arch=${{NORM_ARCH}}" >/dev/null 2>&1 \
+    || true
 else
+  PREBUILT_DIR="${{RUNTIME_DIR}}/.local/tools/wx-cli/prebuilt/bin"
+  PREBUILT_BIN="${{PREBUILT_DIR}}/wx-cli"
+  mkdir -p "${{PREBUILT_DIR}}"
+  if "${{FETCH[@]}}" --max-time 30 "${{CLOUD_SERVER}}/api/collector/v1/wx-cli-bin?token=${{BIND_TOKEN}}&arch=${{NORM_ARCH}}" -o "${{PREBUILT_BIN}}.tmp" 2>/dev/null; then
+    mv "${{PREBUILT_BIN}}.tmp" "${{PREBUILT_BIN}}"
+    chmod 755 "${{PREBUILT_BIN}}"
+    xattr -dr com.apple.quarantine "${{PREBUILT_BIN}}" >/dev/null 2>&1 || true
+    /usr/bin/codesign --force --sign - "${{PREBUILT_BIN}}" >/dev/null 2>&1 || true
+    if "${{PREBUILT_BIN}}" --help >/dev/null 2>&1; then
+      WX_CLI_BIN="${{PREBUILT_BIN}}"
+      echo "   已从云端工作台拉取预编译 wx-cli 组件 (${{NORM_ARCH}}，免本地编译)"
+    else
+      rm -f "${{PREBUILT_BIN}}"
+    fi
+  else
+    rm -f "${{PREBUILT_BIN}}.tmp" >/dev/null 2>&1 || true
+  fi
+fi
+
+if [[ -z "${{WX_CLI_BIN}}" || ! -x "${{WX_CLI_BIN}}" ]]; then
+  if ! xcode-select -p >/dev/null 2>&1; then
+    echo "   本机首次编译需要 macOS 命令行工具，正在唤起系统安装弹窗..."
+    xcode-select --install >/dev/null 2>&1 || true
+    echo "   请在弹出的系统提示框点击「安装」，安装完成后脚本将自动继续..."
+    until xcode-select -p >/dev/null 2>&1; do
+      sleep 3
+    done
+  fi
   if ! command -v cargo >/dev/null 2>&1; then
     if command -v brew >/dev/null 2>&1; then
       echo "   首次安装正在通过 Homebrew 准备 Rust 编译工具..."
       brew install rust
     else
-      echo "提示：本机尚未安装 Rust 编译工具链，请先执行 brew install rust 后重试。" >&2
-      exit 1
+      echo "   首次安装正在自动配置免 Homebrew 的 Rust 编译工具链 (rustup)..."
+      (export RUSTUP_DIST_SERVER="https://rsproxy.cn" RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup"; \
+        curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 8 https://rsproxy.cn/rustup-init.sh | sh -s -- -y --no-modify-path) \
+        || (curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path)
+      export PATH="${{HOME}}/.cargo/bin:${{PATH}}"
     fi
   fi
   "${{VENV_DIR}}/bin/python" "${{RUNTIME_DIR}}/scripts/install-wx-cli.py" --prepare-only >/dev/null || true
   WX_SRC_DIR="$(ls -1d "${{RUNTIME_DIR}}"/.local/tools/wx-cli/*/source 2>/dev/null | tail -n 1 || true)"
   if [[ -n "${{WX_SRC_DIR}}" ]]; then
-    "${{VENV_DIR}}/bin/python" "${{RUNTIME_DIR}}/scripts/wx_key_macos_42.py" --relax-source "${{WX_SRC_DIR}}" >/dev/null || true
+    "${{VENV_DIR}}/bin/python" "${{RUNTIME_DIR}}/scripts/wx_key_macos_42.py" --relax-source "${{WX_SRC_DIR}}" >/dev/null 2>&1 || true
   fi
   "${{VENV_DIR}}/bin/python" "${{RUNTIME_DIR}}/scripts/install-wx-cli.py"
   WX_CLI_BIN="$(ls -1d "${{RUNTIME_DIR}}"/.local/tools/wx-cli/*/bin/wx-cli 2>/dev/null | tail -n 1 || true)"
+  if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
+    "${{FETCH[@]}}" --max-time 20 -X PUT --data-binary @"${{WX_CLI_BIN}}" "${{CLOUD_SERVER}}/api/collector/v1/wx-cli-bin?token=${{BIND_TOKEN}}&arch=${{NORM_ARCH}}" >/dev/null 2>&1 || true
+  fi
 fi
 
 LOCAL_BLACKLIST_PATH="${{COLLECTOR_HOME}}/local_blacklist.txt"
@@ -469,15 +583,30 @@ if [[ ! -f "${{LOCAL_BLACKLIST_PATH}}" ]]; then
 TXT
 fi
 
+# 预检微信版本与 macOS 完全磁盘访问权限（TCC），避免小白卡在权限拦截
+"${{VENV_DIR}}/bin/python" "${{RUNTIME_DIR}}/scripts/wx_key_macos_42.py" --check-wechat >/dev/null 2>&1 || true
+WECHAT_CONTAINER_DIR="${{HOME}}/Library/Containers/com.tencent.xinWeChat/Data/Documents"
+if [[ -e "${{HOME}}/Library/Containers/com.tencent.xinWeChat" ]] && ! ls "${{WECHAT_CONTAINER_DIR}}" >/dev/null 2>&1; then
+  echo ""
+  echo "⚠️ 检测到 macOS 隐私设置尚未授权「终端 (Terminal)」读取微信本地数据目录："
+  echo "   1) 已为您打开「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」"
+  echo "   2) 请在列表中找到「终端 (Terminal)」并打开右侧开关（若无则点 + 号从 应用程序/实用工具 添加）"
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" >/dev/null 2>&1 || true
+  if [[ -r /dev/tty ]]; then
+    read -r -p "   授权完成后请按【回车键】继续（若系统要求退出终端，重开终端后再粘贴一次本命令即可）..." _ </dev/tty || true
+  fi
+fi
+
 echo "==> [3/4] 扫描本机微信昵称并选择要绑定的【工作微信】..."
 LAUNCH_AGENTS_DIR="${{HOME}}/Library/LaunchAgents"
 mkdir -p "${{LAUNCH_AGENTS_DIR}}"
 COLLECTOR_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wechat-collector.plist"
 MENUBAR_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wechat-collector-menubar.plist"
 WX_PLIST="${{LAUNCH_AGENTS_DIR}}/com.temucrm.wx-cli-serve.plist"
-launchctl unload "${{MENUBAR_PLIST}}" >/dev/null 2>&1 || true
-launchctl unload "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || true
-launchctl unload "${{WX_PLIST}}" >/dev/null 2>&1 || true
+GUI_DOMAIN="gui/$(id -u)"
+launchctl bootout "${{GUI_DOMAIN}}" "${{MENUBAR_PLIST}}" >/dev/null 2>&1 || launchctl unload "${{MENUBAR_PLIST}}" >/dev/null 2>&1 || true
+launchctl bootout "${{GUI_DOMAIN}}" "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || launchctl unload "${{COLLECTOR_PLIST}}" >/dev/null 2>&1 || true
+launchctl bootout "${{GUI_DOMAIN}}" "${{WX_PLIST}}" >/dev/null 2>&1 || launchctl unload "${{WX_PLIST}}" >/dev/null 2>&1 || true
 rm -f "${{WX_PLIST}}" >/dev/null 2>&1 || true
 "${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" stop-managed --wx-cli-bin "${{WX_CLI_BIN}}" --include-menubar
 
@@ -556,9 +685,9 @@ if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
   fi
 fi
 
-echo "   正在执行首次工作微信全量历史会话同步..."
+echo "   正在启动工作微信全量历史会话同步（近期活跃优先，长尾自动转后台）..."
 SYNC_RC=0
-FIRST_SYNC_OUT="$("${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" run-once 2>&1)" || SYNC_RC=$?
+FIRST_SYNC_OUT="$("${{VENV_DIR}}/bin/wechat-collector" --config "${{CONFIG_JSON}}" run-once --max-seconds 25 --progress)" || SYNC_RC=$?
 if ! "${{VENV_DIR}}/bin/python" - "${{FIRST_SYNC_OUT}}" "${{SYNC_RC}}" <<'PY'
 import json, sys
 raw = sys.argv[1].strip()
@@ -568,8 +697,12 @@ try:
     st = d.get("status")
     pushed = int(d.get("pushed_messages") or 0)
     scanned = int(d.get("scanned_conversations") or 0)
+    rem = int(d.get("remaining_conversations") or 0)
     if st == "ok" and sys.argv[2] == "0":
-        print(f"   首次同步完成：已扫描 {{scanned}} 个工作微信会话，成功推送 {{pushed}} 条全量历史消息至云端工作台")
+        if d.get("partial_initial_sync") and rem > 0:
+            print(f"   首次同步已就绪：已先行同步 {{scanned}} 个近期活跃会话（推送 {{pushed}} 条消息），剩余 {{rem}} 个历史会话已转入后台继续同步")
+        else:
+            print(f"   首次同步完成：已扫描 {{scanned}} 个工作微信会话，成功推送 {{pushed}} 条全量历史消息至云端工作台")
     else:
         err_part = (" · " + str(d.get("error"))) if d.get("error") else ""
         print(f"   首次同步状态：{{st}}（已推送 {{pushed}} 条）{{err_part}}")
@@ -754,4 +887,99 @@ def collector_download_runtime_bundle(request: Request, token: str):
             "Content-Disposition": 'attachment; filename="wechat-collector-bundle.tar.gz"',
             "Cache-Control": "no-store",
         },
+    )
+
+
+def _normalize_macos_arch(raw_arch: str) -> str:
+    val = (raw_arch or "arm64").strip().lower()
+    if val in ("arm64", "aarch64"):
+        return "arm64"
+    if val in ("x86_64", "amd64"):
+        return "x86_64"
+    raise HTTPException(status_code=400, detail={"code": "unsupported_arch", "message": f"不支持的 macOS 架构: {raw_arch}"})
+
+
+def _is_valid_macos_macho_for_arch(data: bytes, norm_arch: str) -> bool:
+    import struct
+
+    if len(data) < 32 or len(data) > 45 * 1024 * 1024:
+        return False
+    expected_cpu = 0x0100000C if norm_arch == "arm64" else 0x01000007
+    magic_le, cpu_le = struct.unpack_from("<II", data, 0)
+    if magic_le == 0xFEEDFACF:
+        return cpu_le == expected_cpu
+    magic_be, nfat_be = struct.unpack_from(">II", data, 0)
+    if magic_be == 0xCAFEBABE and 1 <= nfat_be <= 8 and len(data) >= 8 + nfat_be * 20:
+        for idx in range(nfat_be):
+            fat_cpu = struct.unpack_from(">I", data, 8 + idx * 20)[0]
+            if fat_cpu == expected_cpu:
+                return True
+    return False
+
+
+@router.put("/api/collector/v1/wx-cli-bin")
+async def collector_upload_prebuilt_wx_cli_bin(request: Request, token: str, arch: str = "arm64"):
+    from pathlib import Path
+
+    user_info = _require_valid_bind_token(request, token)
+    if str(user_info.get("role") or "") != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "forbidden_admin_only", "message": "仅管理员可上传预编译采集组件"},
+        )
+    norm_arch = _normalize_macos_arch(arch)
+    raw_bytes = await request.body()
+    if not _is_valid_macos_macho_for_arch(raw_bytes, norm_arch):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_macos_macho", "message": f"非有效的 macOS {norm_arch} Mach-O 可执行文件"},
+        )
+    bins_dir = Path(request.app.state.settings.data_dir) / "collector-bins"
+    bins_dir.mkdir(parents=True, exist_ok=True)
+    dest = bins_dir / f"wx-cli-darwin-{norm_arch}"
+    tmp = bins_dir / f".wx-cli-darwin-{norm_arch}.tmp"
+    tmp.write_bytes(raw_bytes)
+    tmp.chmod(0o755)
+    tmp.replace(dest)
+    return {"ok": True, "arch": norm_arch, "size_bytes": len(raw_bytes)}
+
+
+@router.api_route("/api/collector/v1/wx-cli-bin", methods=["GET", "HEAD"])
+def collector_download_prebuilt_wx_cli_bin(request: Request, token: str, arch: str = "arm64"):
+    from pathlib import Path
+    from fastapi.responses import Response as RawResponse
+
+    _require_valid_bind_token(request, token)
+    norm_arch = _normalize_macos_arch(arch)
+    bins_dir = Path(request.app.state.settings.data_dir) / "collector-bins"
+    candidates: list[Path] = [
+        bins_dir / f"wx-cli-darwin-{norm_arch}",
+        bins_dir / "wx-cli",
+    ]
+    for root_cand in (Path(__file__).resolve().parents[3], Path("/app"), Path.cwd()):
+        local_tools = root_cand / ".local/tools/wx-cli"
+        if local_tools.is_dir():
+            candidates.extend(sorted(local_tools.glob("*/bin/wx-cli"), reverse=True))
+
+    for cand in candidates:
+        try:
+            if not cand.is_file():
+                continue
+            blob = cand.read_bytes()
+            if _is_valid_macos_macho_for_arch(blob, norm_arch):
+                body_out = b"" if request.method == "HEAD" else blob
+                return RawResponse(
+                    content=body_out,
+                    media_type="application/octet-stream",
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-Collector-Arch": norm_arch,
+                    },
+                )
+        except OSError:
+            continue
+
+    raise HTTPException(
+        status_code=404,
+        detail={"code": "prebuilt_wx_cli_not_found", "message": f"云端暂未缓存 macOS {norm_arch} 预编译 wx-cli"},
     )

@@ -228,6 +228,7 @@ class CreateShipmentBody(BaseModel):
     event_date: str | None = None
     status: str = "intent"
     order_no: str = ""
+    provider_name: str = ""
     channel: str = ""
     cargo_summary: str = ""
     target_warehouse: str = ""
@@ -242,6 +243,7 @@ class PatchShipmentBody(BaseModel):
     event_date: str | None = None
     status: str | None = None
     order_no: str | None = None
+    provider_name: str | None = None
     channel: str | None = None
     cargo_summary: str | None = None
     target_warehouse: str | None = None
@@ -289,6 +291,8 @@ class BatchAssignCompaniesBody(BaseModel):
 class PatchMemoryDocBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     account_id: str = Field(min_length=1, max_length=512)
+    pickup_locations: list[str] | None = None
+    preferred_providers: list[dict[str, Any]] | None = None
     cargo_traits: list[str] | None = None
     operation_constraints: list[str] | None = None
     contact_roles: list[dict[str, Any]] | None = None
@@ -499,6 +503,8 @@ def patch_company_memory_doc_route(request: Request, company_id: str, body: Patc
                 conn,
                 body.account_id,
                 company_id,
+                pickup_locations=body.pickup_locations,
+                preferred_providers=body.preferred_providers,
                 cargo_traits=body.cargo_traits,
                 operation_constraints=body.operation_constraints,
                 contact_roles=body.contact_roles,
@@ -784,6 +790,7 @@ def post_create_shipment(request: Request, company_id: str, body: CreateShipment
                 event_date=body.event_date,
                 status=body.status,
                 order_no=body.order_no,
+                provider_name=body.provider_name,
                 channel=body.channel,
                 cargo_summary=body.cargo_summary,
                 target_warehouse=body.target_warehouse,
@@ -809,6 +816,7 @@ def patch_shipment_route(request: Request, company_id: str, shipment_id: str, bo
                 event_date=body.event_date,
                 status=body.status,
                 order_no=body.order_no,
+                provider_name=body.provider_name,
                 channel=body.channel,
                 cargo_summary=body.cargo_summary,
                 target_warehouse=body.target_warehouse,

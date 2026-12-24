@@ -427,8 +427,8 @@ async def _run_test_3(tmp_path):
     with closing(open_db(db_path)) as conn:
         await scan_incremental_conversations(conn, CLOUD_SHARED_ACCOUNT_ID, llm_caller=l1_mock_caller)
 
-        # Dead 90d group was never sent to LLM
-        assert not any(p["conversation_id"] == "dead_90d@chatroom" for p in l1_payloads)
+        # v2.1.17 0->1 full-history rule: >30d historical conversations ARE scanned on initial import
+        assert any(p["conversation_id"] == "dead_90d@chatroom" for p in l1_payloads)
         # Colleague B (`wxid_op_us`) was formatted as `"我方(美区小李)"` with `sender_id == "SELF"`, NEVER as external contact!
         busy_calls = [p for p in l1_payloads if p["conversation_id"] == "busy_15d@chatroom"]
         assert len(busy_calls) >= 2  # Forward paginated across 80 messages!

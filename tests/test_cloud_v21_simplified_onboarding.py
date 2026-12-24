@@ -26,7 +26,7 @@ def _login(app, username: str, password: str) -> TestClient:
 
 
 def test_task1_schema44_self_service_bind_bundle_and_wrong_wechat_physical_purge(tmp_path):
-    assert SCHEMA_VERSION == 44
+    assert SCHEMA_VERSION >= 44
 
     # 1. Verify smooth migration from an existing Schema 43 database (backfilling ingested_by_wxid from raw_json)
     db_path = tmp_path / "archive.sqlite3"
@@ -65,7 +65,7 @@ def test_task1_schema44_self_service_bind_bundle_and_wrong_wechat_physical_purge
     with closing(open_db(db_path)) as conn:
         migrate(conn)
         ver_now = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()[0]
-        assert ver_now == 44
+        assert ver_now == SCHEMA_VERSION
         backfilled = conn.execute(
             "SELECT ingested_by_wxid FROM messages WHERE account_id=? AND message_id='m_v43'",
             (CLOUD_SHARED_ACCOUNT_ID,),
@@ -826,6 +826,27 @@ def test_install_script_shell_escaping_and_unbound_rep_purge_guard(tmp_path: Pat
         )
         assert bind_r.status_code == 200
 
+        forbid_colleague = tricky.post(
+            "/api/v2/contacts/purge",
+            json={
+                "account_id": CLOUD_SHARED_ACCOUNT_ID,
+                "contact_ids": ["wxid_peer_member_only"],
+                "confirm_phrase": "确认永久移除",
+            },
+        )
+        assert forbid_colleague.status_code == 403
+
+        tricky_tok = bind_r.json()["collector_token"]
+        anon_client.post(
+            "/api/collector/v1/push",
+            headers={"Authorization": f"Bearer {tricky_tok}"},
+            json={
+                "active_wechat_wxid": "wxid_col_tricky",
+                "contacts": [{"contact_id": "wxid_peer_member_only", "remark": "我侧备注阿凯", "nickname": "阿凯"}],
+                "conversations": [],
+                "messages": [],
+            },
+        )
         scoped_purge = tricky.post(
             "/api/v2/contacts/purge",
             json={

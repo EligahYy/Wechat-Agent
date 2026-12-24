@@ -592,6 +592,88 @@ def _terminate_owned_pid_file(
         pass
 
 
+def _terminate_lingering_collector_processes(cfg_p: Path, *, include_menubar: bool = False, wait_seconds: float = 2.5) -> None:
+    """Find and cleanly stop any same-user collector (`daemon`, `run-once`, optional `menubar`)
+    targeting `cfg_p` — including processes started without an explicit `--config` when `cfg_p`
+    matches `DEFAULT_CONFIG_PATH` or whose PID file was missing/stale.
+    """
+    raw_cfg = str(Path(cfg_p).expanduser())
+    try:
+        res_cfg = str(Path(cfg_p).expanduser().resolve())
+    except OSError:
+        res_cfg = raw_cfg
+    try:
+        def_cfg = str(Path(DEFAULT_CONFIG_PATH).expanduser().resolve())
+        is_default_cfg = res_cfg == def_cfg
+    except OSError:
+        is_default_cfg = raw_cfg == str(Path(DEFAULT_CONFIG_PATH).expanduser())
+
+    target_subcmds = {"daemon", "run-once"}
+    if include_menubar:
+        target_subcmds.add("menubar")
+
+    try:
+        ps_res = subprocess.run(
+            ["ps", "-ww", "-u", str(os.getuid()), "-o", "pid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+
+    my_pid = os.getpid()
+    matched_pids: list[int] = []
+    for line in (ps_res.stdout or "").splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid <= 1 or pid == my_pid:
+            continue
+        cmdline = parts[1]
+        if "collector_daemon" not in cmdline and "wechat-collector" not in cmdline:
+            continue
+        tokens = cmdline.split()
+        if "stop-managed" in tokens or "bind" in tokens or "unbind" in tokens:
+            continue
+        if not any(sc in tokens for sc in target_subcmds):
+            continue
+        has_cfg_path = (raw_cfg in cmdline) or (res_cfg in cmdline)
+        uses_implicit_default = is_default_cfg and ("--config" not in tokens)
+        if not (has_cfg_path or uses_implicit_default):
+            continue
+        matched_pids.append(pid)
+
+    for pid in matched_pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    if matched_pids:
+        deadline = time.monotonic() + max(0.2, wait_seconds)
+        alive = list(matched_pids)
+        while alive and time.monotonic() < deadline:
+            still: list[int] = []
+            for pid in alive:
+                try:
+                    os.kill(pid, 0)
+                    still.append(pid)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if not still:
+                break
+            alive = still
+            time.sleep(0.04)
+        for pid in alive:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def stop_managed(cfg_p: Path, wx_cli_bin: Path | None, *, include_menubar: bool = False) -> None:
     _terminate_owned_pid_file(
         cfg_p.parent / "collector.pid",
@@ -606,6 +688,7 @@ def stop_managed(cfg_p: Path, wx_cli_bin: Path | None, *, include_menubar: bool 
             subcmd_token="menubar",
             cfg_p=cfg_p,
         )
+    _terminate_lingering_collector_processes(cfg_p, include_menubar=include_menubar)
     terminate_collector_wx_cli_workers(cfg_p.parent, wx_cli_bin)
 
 
@@ -667,6 +750,72 @@ async def async_unbind_collector(
         cfg_p.unlink()
     except OSError:
         pass
+    return result
+
+
+async def async_uninstall_collector(
+    *,
+    config_path: Path,
+    purge_cloud: bool = False,
+    keep_files: bool = False,
+    cloud_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    import shutil
+
+    cfg_p = Path(config_path).expanduser()
+    wx_bin: Path | None = None
+    result: dict[str, Any] = {"ok": True, "purged_cloud": False}
+    if cfg_p.is_file():
+        try:
+            cfg = load_collector_config(cfg_p)
+            wx_bin = cfg.wx_cli_bin
+            if purge_cloud and cfg.collector_token:
+                verify = cloud_tls(cfg.cloud_base_url, cfg.ca_cert_path, cloud_transport)
+                async with httpx.AsyncClient(
+                    base_url=cfg.cloud_base_url.rstrip("/"),
+                    headers={"Authorization": f"Bearer {cfg.collector_token}"},
+                    timeout=25.0,
+                    trust_env=False,
+                    verify=verify,
+                    transport=cloud_transport,
+                ) as client:
+                    resp = await client.post("/api/collector/v1/unbind-purge")
+                    if resp.status_code not in (200, 401, 404):
+                        resp.raise_for_status()
+                    if resp.status_code == 200:
+                        result["purged_cloud"] = True
+                        result["cloud_response"] = resp.json()
+        except Exception:
+            if purge_cloud:
+                raise
+
+    la_dir = Path.home() / "Library" / "LaunchAgents"
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    removed_plists: list[str] = []
+    for plist_name in (
+        "com.temucrm.wechat-collector-menubar.plist",
+        "com.temucrm.wechat-collector.plist",
+        "com.temucrm.wx-cli-serve.plist",
+    ):
+        plist_p = la_dir / plist_name
+        if plist_p.is_file():
+            subprocess.run(["launchctl", "bootout", f"gui/{uid}", str(plist_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            subprocess.run(["launchctl", "unload", "-w", str(plist_p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            try:
+                plist_p.unlink()
+                removed_plists.append(plist_name)
+            except OSError:
+                pass
+
+    stop_managed(cfg_p, wx_bin, include_menubar=True)
+
+    col_home = cfg_p.parent
+    removed_home = False
+    if not keep_files and col_home.exists() and col_home.name == ".wechat-agent-collector":
+        shutil.rmtree(col_home, ignore_errors=True)
+        removed_home = not col_home.exists()
+    result["removed_plists"] = removed_plists
+    result["removed_home"] = removed_home
     return result
 
 
@@ -790,10 +939,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH, help="采集器配置文件路径")
     sub = parser.add_subparsers(dest="cmd", required=False)
 
-    sub.add_parser("run-once", help="立即执行一轮增量采集与推送")
+    p_ro = sub.add_parser("run-once", help="立即执行一轮增量采集与推送")
+    p_ro.add_argument("--max-seconds", type=float, default=None, help="前台首次同步时间预算（秒），超出部分交由后台继续同步")
+    p_ro.add_argument("--progress", action="store_true", default=False, help="向 stderr 输出实时同步进度")
     p_daemon = sub.add_parser("daemon", help="常驻后台定时增量推送（供终端后台与 LaunchAgent 调用）")
     p_daemon.add_argument("--interval", type=int, default=180, help="轮询间隔秒数（默认 180 秒 / 3 分钟）")
-    sub.add_parser("menubar", help="启动 macOS 右上角状态栏图形化采集助手（不占 Dock 栏）")
+    p_mb = sub.add_parser("menubar", help="启动 macOS 右上角状态栏图形化采集助手（默认不占 Dock 栏，加 --show-dock 同时在 Dock 显示）")
+    p_mb.add_argument("--show-dock", action="store_true", default=False, help="同时在 macOS 底部 Dock 栏显示采集助手图标")
 
     sub.add_parser("status", help="输出当前采集器与暂停控制状态 JSON")
     sub.add_parser("trigger-sync", help="向后台守护进程发送即时同步唤醒信号")
@@ -819,7 +971,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bind.add_argument("--ca-cert", type=Path, default=None)
 
     p_unbind = sub.add_parser("unbind", help="解绑本机采集器并可选清除该微信号全部云端上传记录")
-    p_unbind.add_argument("--purge", action="store_true", default=True, help="同时从云端物理清除该微信号已上传数据（默认开启）")
+    p_unbind.add_argument("--purge", dest="purge", action="store_true", default=True, help="同时从云端物理清除该微信号已上传数据（默认开启）")
+    p_unbind.add_argument("--no-purge", dest="purge", action="store_false", help="仅解绑本机，保留云端已上传历史数据")
+
+    p_uninst = sub.add_parser("uninstall", help="彻底停止并卸载本机采集器 LaunchAgent 与运行目录")
+    p_uninst.add_argument("--purge-cloud", action="store_true", default=False, help="卸载前同时清除该微信号已上传至云端的数据")
+    p_uninst.add_argument("--keep-files", action="store_true", default=False, help="仅停止并移除开机自启 LaunchAgent，保留 ~/.wechat-agent-collector 目录")
 
     args = parser.parse_args(argv)
     cmd = args.cmd or "run-once"
@@ -832,7 +989,18 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "menubar":
         from .menubar import run_menubar_app
 
-        return run_menubar_app(cfg_path)
+        return run_menubar_app(cfg_path, show_dock=bool(getattr(args, "show_dock", False)))
+
+    if cmd == "uninstall":
+        res_u = asyncio.run(
+            async_uninstall_collector(
+                config_path=cfg_path,
+                purge_cloud=bool(getattr(args, "purge_cloud", False)),
+                keep_files=bool(getattr(args, "keep_files", False)),
+            )
+        )
+        print(json.dumps(res_u, ensure_ascii=False))
+        return 0
 
     if cmd == "status":
         snap = CollectorStatusStore(cfg_path.parent, config_path=cfg_path).read_effective_status()
@@ -908,12 +1076,49 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "daemon":
         return asyncio.run(_daemon_loop(cfg, getattr(args, "interval", 180), config_path=cfg_path))
 
-    store = CollectorStatusStore(cfg_path.parent, config_path=cfg_path)
-    store.mark_syncing()
-    res = asyncio.run(CollectorDaemon(cfg).run_sync_cycle())
-    store.record_cycle_result(res)
-    print(json.dumps(res, ensure_ascii=False))
-    return 0 if res.get("status") == "ok" else 1
+    lock_dir = cfg_path.parent
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_fp = open(lock_dir / "collector.lock", "a+", encoding="utf-8")
+    try:
+        try:
+            import fcntl
+
+            lock_deadline = time.monotonic() + 8.0
+            while True:
+                try:
+                    fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= lock_deadline:
+                        print("另一采集进程正在同步中，请稍后重试", file=sys.stderr)
+                        return 1
+                    time.sleep(0.1)
+        except ImportError:
+            pass
+
+        max_s = getattr(args, "max_seconds", None)
+        show_prog = bool(getattr(args, "progress", False))
+
+        def _stderr_progress(msg: str) -> None:
+            if show_prog:
+                print(f"   [同步进度] {msg}", file=sys.stderr, flush=True)
+
+        store = CollectorStatusStore(lock_dir, config_path=cfg_path)
+        store.mark_syncing()
+        res = asyncio.run(
+            CollectorDaemon(cfg).run_sync_cycle(
+                time_budget_seconds=max_s,
+                progress_cb=_stderr_progress if show_prog else None,
+            )
+        )
+        store.record_cycle_result(res)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("status") == "ok" else 1
+    finally:
+        try:
+            lock_fp.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

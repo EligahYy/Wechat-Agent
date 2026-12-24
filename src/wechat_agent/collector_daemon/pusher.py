@@ -15,7 +15,7 @@ import shutil
 import signal
 import subprocess
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -30,7 +30,7 @@ from ..identities import is_person_identifier
 from ..wechat_xml import is_wechat_xml_payload, parse_wechat_xml_message, sanitize_display_name
 from .state_db import CollectorStateDB
 
-COLLECTOR_VERSION = "2.1.15"
+COLLECTOR_VERSION = "2.1.16"
 DEFAULT_INITIAL_LOOKBACK_DAYS = 0
 _REFER_SVRID_RE = re.compile(r"<svrid>(\d+)</svrid>")
 
@@ -719,7 +719,25 @@ class CollectorDaemon:
             return found_offset, found_data, best_skipped_key
         return best_skipped_offset, None, best_skipped_key
 
-    async def run_sync_cycle(self) -> dict[str, Any]:
+    async def run_sync_cycle(
+        self,
+        *,
+        time_budget_seconds: float | None = None,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        cycle_started = time.monotonic()
+        last_progress_at = 0.0
+
+        def _emit_progress(msg: str, *, force: bool = False) -> None:
+            nonlocal last_progress_at
+            if progress_cb is None:
+                return
+            now_m = time.monotonic()
+            if force or (now_m - last_progress_at) >= 0.8:
+                last_progress_at = now_m
+                progress_cb(msg)
+
+        _emit_progress("正在连接本机微信数据源与云端工作台...", force=True)
         async with self._build_wx_client() as wx_client, self._build_cloud_client() as cloud_client:
             # 1. Probe local wx-cli health (self-healing if wx-cli is not running yet)
             wx_health: dict[str, Any] | None = None
@@ -984,7 +1002,9 @@ class CollectorDaemon:
                             )
                         )
 
-                # 5. Scan new messages per conversation (applying 30-day lookback cutoff on initial scan).
+                # 5. Scan new messages per conversation (coalescing small conversations into <= push_batch_size batches).
+                total_convs = len(conversations_to_scan)
+                _emit_progress(f"已读取 {total_convs} 个工作微信会话，正在增量扫描消息...", force=True)
                 now_ts = int(time.time())
                 raw_lookback = int(self.config.initial_lookback_days)
                 if "*" in targets.values() or raw_lookback <= 0:
@@ -996,7 +1016,81 @@ class CollectorDaemon:
                 last_conv_err = ""
                 sent_contact_ids: set[str] = set()
 
-                for conv in conversations_to_scan:
+                max_batch_msgs = max(1, min(int(self.config.push_batch_size), 500))
+                buf_contacts: list[CollectorContactItem] = []
+                buf_convs: dict[str, CollectorConversationItem] = {}
+                buf_msgs: list[CollectorMessageItem] = []
+                buf_cursors: dict[str, tuple[int, tuple[int, int, int]]] = {}
+                buf_completed_convs: set[str] = set()
+
+                async def _flush_push_buffer() -> bool:
+                    nonlocal total_pushed
+                    if not buf_msgs:
+                        for cid_k, (c_off, c_key) in buf_cursors.items():
+                            self.state_db.save_cursor(
+                                cid_k,
+                                last_offset=c_off,
+                                last_sort_seq=c_key[0],
+                                last_create_time=c_key[1],
+                                last_server_id=c_key[2],
+                            )
+                        completed.update(buf_completed_convs)
+                        buf_cursors.clear()
+                        buf_completed_convs.clear()
+                        return True
+
+                    batch = CollectorPushBatch(
+                        active_wechat_wxid=active_wxid,
+                        wechat_version=self.config.wechat_version,
+                        collector_version=COLLECTOR_VERSION,
+                        wechat_unlocked=True,
+                        contacts=list(buf_contacts),
+                        conversations=list(buf_convs.values()),
+                        messages=list(buf_msgs),
+                    )
+                    try:
+                        p_resp = await self._post_gzip_push(cloud_client, batch)
+                        if p_resp.status_code == 409:
+                            return False
+                        p_resp.raise_for_status()
+                    except Exception:
+                        buf_contacts.clear()
+                        buf_convs.clear()
+                        buf_msgs.clear()
+                        buf_cursors.clear()
+                        buf_completed_convs.clear()
+                        raise
+                    total_pushed += len(buf_msgs)
+                    for cid_k, (c_off, c_key) in buf_cursors.items():
+                        self.state_db.save_cursor(
+                            cid_k,
+                            last_offset=c_off,
+                            last_sort_seq=c_key[0],
+                            last_create_time=c_key[1],
+                            last_server_id=c_key[2],
+                        )
+                    completed.update(buf_completed_convs)
+                    buf_contacts.clear()
+                    buf_convs.clear()
+                    buf_msgs.clear()
+                    buf_cursors.clear()
+                    buf_completed_convs.clear()
+                    return True
+
+                scanned_count = 0
+                stopped_by_budget = False
+
+                for conv_idx, conv in enumerate(conversations_to_scan):
+                    if (
+                        conv_idx > 0
+                        and time_budget_seconds is not None
+                        and time_budget_seconds > 0
+                        and not targets
+                        and (time.monotonic() - cycle_started) >= time_budget_seconds
+                    ):
+                        stopped_by_budget = True
+                        break
+
                     try:
                         cur = self.state_db.get_cursor(conv.conversation_id)
                         offset = cur.last_offset if cur is not None else 0
@@ -1113,9 +1207,17 @@ class CollectorDaemon:
                                             sent_contact_ids.discard(norm_item.sender_id)
                                     out_msgs.append(norm_item)
 
+                            next_offset = offset + len(page_items)
                             if out_msgs:
-                                for start in range(0, len(out_msgs), self.config.push_batch_size):
-                                    chunk = out_msgs[start : start + self.config.push_batch_size]
+                                for start in range(0, len(out_msgs), max_batch_msgs):
+                                    chunk = out_msgs[start : start + max_batch_msgs]
+                                    if buf_msgs and (len(buf_msgs) + len(chunk) > max_batch_msgs or len(buf_convs) >= 50):
+                                        if not await _flush_push_buffer():
+                                            return {
+                                                "status": "paused_account_mismatch",
+                                                "pushed_messages": total_pushed,
+                                                "acked_resync_tasks": 0,
+                                            }
                                     active_cids: set[str] = set()
                                     if conv.kind == "private" and is_person_identifier(conv.conversation_id):
                                         active_cids.add(conv.conversation_id)
@@ -1124,59 +1226,78 @@ class CollectorDaemon:
                                             if not _is_blacklisted(cm.sender_id):
                                                 active_cids.add(cm.sender_id)
 
-                                    chunk_contacts: list[CollectorContactItem] = []
                                     for acid in sorted(active_cids):
                                         if acid not in sent_contact_ids and acid in contact_lookup:
-                                            chunk_contacts.append(contact_lookup[acid])
+                                            buf_contacts.append(contact_lookup[acid])
                                             sent_contact_ids.add(acid)
 
-                                    active_conv = CollectorConversationItem(
-                                        conversation_id=conv.conversation_id,
-                                        kind=conv.kind,
-                                        title=conv.title,
-                                        members=sorted(active_cids) if conv.kind == "group" else [active_wxid, conv.conversation_id],
+                                    existing_cv = buf_convs.get(conv.conversation_id)
+                                    if existing_cv is None:
+                                        buf_convs[conv.conversation_id] = CollectorConversationItem(
+                                            conversation_id=conv.conversation_id,
+                                            kind=conv.kind,
+                                            title=conv.title,
+                                            members=sorted(active_cids) if conv.kind == "group" else [active_wxid, conv.conversation_id],
+                                        )
+                                    elif conv.kind == "group":
+                                        merged_m = sorted(set(existing_cv.members) | active_cids)
+                                        buf_convs[conv.conversation_id] = CollectorConversationItem(
+                                            conversation_id=conv.conversation_id,
+                                            kind=conv.kind,
+                                            title=conv.title,
+                                            members=merged_m,
+                                        )
+                                    buf_msgs.extend(chunk)
+                                    if start + max_batch_msgs >= len(out_msgs):
+                                        buf_cursors[conv.conversation_id] = (next_offset, new_last_key)
+                                    if len(buf_msgs) >= max_batch_msgs:
+                                        if not await _flush_push_buffer():
+                                            return {
+                                                "status": "paused_account_mismatch",
+                                                "pushed_messages": total_pushed,
+                                                "acked_resync_tasks": 0,
+                                            }
+                            else:
+                                if conv.conversation_id in buf_cursors:
+                                    buf_cursors[conv.conversation_id] = (next_offset, new_last_key)
+                                else:
+                                    self.state_db.save_cursor(
+                                        conv.conversation_id,
+                                        last_offset=next_offset,
+                                        last_sort_seq=new_last_key[0],
+                                        last_create_time=new_last_key[1],
+                                        last_server_id=new_last_key[2],
                                     )
-                                    batch = CollectorPushBatch(
-                                        active_wechat_wxid=active_wxid,
-                                        wechat_version=self.config.wechat_version,
-                                        collector_version=COLLECTOR_VERSION,
-                                        wechat_unlocked=True,
-                                        contacts=chunk_contacts,
-                                        conversations=[active_conv],
-                                        messages=chunk,
-                                    )
-                                    p_resp = await self._post_gzip_push(cloud_client, batch)
-                                    if p_resp.status_code == 409:
-                                        return {
-                                            "status": "paused_account_mismatch",
-                                            "pushed_messages": total_pushed,
-                                            "acked_resync_tasks": 0,
-                                        }
-                                    p_resp.raise_for_status()
-                                    total_pushed += len(chunk)
 
-                            offset += len(page_items)
+                            offset = next_offset
                             last_key = new_last_key
-                            self.state_db.save_cursor(
-                                conv.conversation_id,
-                                last_offset=offset,
-                                last_sort_seq=last_key[0],
-                                last_create_time=last_key[1],
-                                last_server_id=last_key[2],
-                            )
                             if not paging.get("has_more"):
                                 break
-                        completed.add(conv.conversation_id)
+
+                        if conv.conversation_id in buf_cursors:
+                            buf_completed_convs.add(conv.conversation_id)
+                        else:
+                            completed.add(conv.conversation_id)
+                        scanned_count += 1
+                        _emit_progress(f"已扫描 {scanned_count}/{total_convs} 个会话（累计推送 {total_pushed + len(buf_msgs)} 条消息）...")
                     except Exception as conv_exc:
                         failed_conversations += 1
                         last_conv_err = type(conv_exc).__name__
+                        scanned_count += 1
                         continue
+
+                if not await _flush_push_buffer():
+                    return {
+                        "status": "paused_account_mismatch",
+                        "pushed_messages": total_pushed,
+                        "acked_resync_tasks": 0,
+                    }
 
                 # 6. Acknowledge completed resync tasks
                 acked_count = 0
                 resync_task_ids = [
                     task_id for task_id, target in targets.items()
-                    if target in completed or (target == "*" and (completed or not conversations_to_scan) and not failed_conversations)
+                    if target in completed or (target == "*" and not stopped_by_budget and (completed or not conversations_to_scan) and not failed_conversations)
                 ]
                 if resync_task_ids:
                     ack_resp = await cloud_client.post(
@@ -1198,15 +1319,20 @@ class CollectorDaemon:
                         last_error=f"失败会话 {failed_conversations}，待补采任务 {pending} {last_conv_err}",
                     )
 
-                return {
+                remaining_convs = max(0, total_convs - scanned_count) if stopped_by_budget else 0
+                out_res: dict[str, Any] = {
                     "status": status,
                     "active_wxid": active_wxid,
-                    "scanned_conversations": len(conversations_to_scan),
+                    "scanned_conversations": scanned_count,
                     "failed_conversations": failed_conversations,
                     "pushed_messages": total_pushed,
                     "acked_resync_tasks": acked_count,
                     "policy_version": cloud_policy_ver,
                 }
+                if stopped_by_budget and remaining_convs > 0:
+                    out_res["partial_initial_sync"] = True
+                    out_res["remaining_conversations"] = remaining_convs
+                return out_res
             except Exception as sync_exc:
                 await self._report_diagnostic_heartbeat(
                     cloud_client,

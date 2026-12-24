@@ -53,7 +53,10 @@ _PLATFORM_ROLE_TAG_RE = re.compile(
 )
 
 _PROVIDER_ROLE_TAG_RE = re.compile(
-    r"(?:国际物流|货运代理|国际货运|跨境物流|报关行|清关行)",
+    r"(?:国际物流|货运代理|国际货运|跨境物流|报关行|清关行"
+    r"|(?:^|[\s\-_—·|｜/（(])货代(?:$|[\s\-_—·|｜/）):：])"
+    r"|云途|九方通逊|递四方|4PX|燕文|纵腾|安骏物流|万邦速达"
+    r"|[一-鿿A-Za-z]{2,10}(?:物流|货运|速运|航运)(?:$|[\s\-_—·|｜/（(:：]))",
     re.IGNORECASE,
 )
 
@@ -111,6 +114,24 @@ def is_platform_staff_name(name: str | None) -> bool:
     return False
 
 
+def extract_canonical_provider_name(raw_name: str | None) -> str:
+    """Normalize a provider contact's display name (e.g. '云途货运-温斯媚' -> '云途货运', '货代-九方小周' -> '九方')."""
+    s = (raw_name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(?:物流服务商|服务商|物流|货代)[\s\-_—:：·|｜/]+", "", s).strip()
+    parts = [p.strip() for p in re.split(r"[\-_—·|｜/（(]+", s) if p.strip()]
+    if not parts:
+        return s[:32]
+    head = parts[0]
+    for known in ("云途货运", "云途物流", "云途", "九方通逊", "九方物流", "九方", "递四方", "燕文物流", "燕文", "纵腾", "安骏物流", "安骏", "万邦速达", "万邦"):
+        if known in s:
+            return known
+    if len(head) >= 2:
+        return head[:32]
+    return s[:32]
+
+
 def is_logistics_provider_name(name: str | None) -> bool:
     cleaned = (name or "").strip()
     if (
@@ -153,6 +174,40 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _excluded_cloud_contact_ids(conn: sqlite3.Connection) -> set[str]:
+    excl: set[str] = set()
+    try:
+        for r in conn.execute("SELECT collector_wxid FROM collector_accounts").fetchall():
+            if r[0]:
+                excl.add(str(r[0]))
+    except sqlite3.OperationalError:
+        pass
+    try:
+        for r in conn.execute(
+            "SELECT target_id FROM sync_blacklist WHERE active = 1 AND target_type = 'contact' AND scope_collector_wxid = '*' AND target_id != ''"
+        ).fetchall():
+            if r[0]:
+                excl.add(str(r[0]))
+    except sqlite3.OperationalError:
+        pass
+    return excl
+
+
+def _load_collector_remarks_map(conn: sqlite3.Connection) -> dict[str, str]:
+    out: dict[str, list[str]] = {}
+    try:
+        for cid, rem, nick in conn.execute(
+            "SELECT contact_id, COALESCE(remark, ''), COALESCE(nickname, '') FROM contact_collector_remarks"
+        ).fetchall():
+            vals = out.setdefault(str(cid), [])
+            for v in (str(rem).strip(), str(nick).strip()):
+                if v and v not in vals:
+                    vals.append(v)
+    except sqlite3.OperationalError:
+        pass
+    return {k: " / ".join(v)[:80] for k, v in out.items() if v}
+
+
 def _count_remaining(
     conn: sqlite3.Connection,
     account_id: str,
@@ -160,69 +215,66 @@ def _count_remaining(
     skip_zero_messages: bool = False,
     require_direct_communication: bool = False,
 ) -> int:
-    if not skip_zero_messages and not require_direct_communication:
-        row = conn.execute(
+    excl_ids = _excluded_cloud_contact_ids(conn)
+    col_rem_map = _load_collector_remarks_map(conn)
+    sender_last: dict[str, str] = dict(
+        conn.execute(
             """
-            SELECT COUNT(*)
-            FROM contacts
+            SELECT sender_id, MAX(sent_at)
+            FROM messages
             WHERE account_id = ?
-              AND is_self = 0
-              AND identity_state = 'active'
-              AND role = 'unknown'
-              AND role_locked = 0
-              AND role_classified_at IS NULL
+              AND sender_id IS NOT NULL
+              AND kind IN ('text', 'quote')
+              AND trim(COALESCE(body, '')) != ''
+            GROUP BY sender_id
             """,
             (account_id,),
-        ).fetchone()
-        return int(row[0]) if row else 0
-
+        ).fetchall()
+    )
     rows = conn.execute(
         """
         SELECT
             c.contact_id,
-            COALESCE(NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name
+            COALESCE(NULLIF(trim(c.custom_remark), ''), NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name,
+            c.role_classified_at
         FROM contacts c
         WHERE c.account_id = ?
           AND c.is_self = 0
           AND c.identity_state = 'active'
           AND c.role = 'unknown'
           AND c.role_locked = 0
-          AND c.role_classified_at IS NULL
         """,
         (account_id,),
     ).fetchall()
     if not rows:
         return 0
 
+    direct_map = None
     if require_direct_communication:
         from ..v2.direct_comm import collect_direct_communications
-
         direct_map = collect_direct_communications(conn, account_id)
-        return sum(
-            1
-            for r in rows
-            if r["contact_id"] in direct_map or classify_by_rules(r["display_name"]) is not None
-        )
 
-    speakers = {
-        r[0]
-        for r in conn.execute(
-            """
-            SELECT DISTINCT sender_id
-            FROM messages
-            WHERE account_id = ?
-              AND sender_id IS NOT NULL
-              AND kind IN ('text', 'quote')
-              AND trim(COALESCE(body, '')) != ''
-            """,
-            (account_id,),
-        )
-    }
-    return sum(
-        1
-        for r in rows
-        if r["contact_id"] in speakers or classify_by_rules(r["display_name"]) is not None
-    )
+    cnt = 0
+    for r in rows:
+        cid = str(r["contact_id"])
+        if cid in excl_ids:
+            continue
+        last_ts = sender_last.get(cid, "")
+        cls_at = str(r["role_classified_at"] or "")
+        if cls_at and (not last_ts or last_ts <= cls_at):
+            continue
+        disp = str(r["display_name"] or "")
+        col_alias = col_rem_map.get(cid, "")
+        eff_disp = f"{disp} ({col_alias})" if (col_alias and col_alias not in disp) else disp
+        if not skip_zero_messages and not require_direct_communication:
+            cnt += 1
+        elif require_direct_communication and direct_map is not None:
+            if cid in direct_map or classify_by_rules(eff_disp) is not None:
+                cnt += 1
+        else:
+            if cid in sender_last or classify_by_rules(eff_disp) is not None:
+                cnt += 1
+    return cnt
 
 
 def _load_candidates(
@@ -235,25 +287,27 @@ def _load_candidates(
     require_direct_communication: bool = False,
 ) -> list[dict]:
     """按最近互动/发言时间倒序挑选最多 limit 位未加锁且未扫描的 unknown 联系人及其紧凑画像。"""
-    classified_clause = "" if rescan else "AND c.role_classified_at IS NULL"
-    rows = conn.execute(
-        f"""
+    excl_ids = _excluded_cloud_contact_ids(conn)
+    col_rem_map = _load_collector_remarks_map(conn)
+    raw_rows = conn.execute(
+        """
         SELECT
             c.contact_id,
-            COALESCE(NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name,
+            COALESCE(NULLIF(trim(c.custom_remark), ''), NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), c.contact_id) AS display_name,
+            c.custom_remark,
             c.remark,
-            c.nickname
+            c.nickname,
+            c.role_classified_at
         FROM contacts c
         WHERE c.account_id = ?
           AND c.is_self = 0
           AND c.identity_state = 'active'
           AND c.role = 'unknown'
           AND c.role_locked = 0
-          {classified_clause}
         """,
         (account_id,),
     ).fetchall()
-    if not rows:
+    if not raw_rows:
         return []
 
     sender_last: dict[str, str] = dict(
@@ -270,6 +324,27 @@ def _load_candidates(
             (account_id,),
         )
     )
+    rows = []
+    for r in raw_rows:
+        cid = str(r["contact_id"])
+        if cid in excl_ids:
+            continue
+        if not rescan and r["role_classified_at"]:
+            last_ts = sender_last.get(cid, "")
+            if not last_ts or last_ts <= str(r["role_classified_at"]):
+                continue
+        d = dict(r)
+        col_alias = col_rem_map.get(cid, "")
+        if col_alias:
+            if not str(d.get("remark") or "").strip():
+                d["remark"] = col_alias
+            if d["display_name"] == cid:
+                d["display_name"] = col_alias
+            elif col_alias not in d["display_name"]:
+                d["display_name"] = f"{d['display_name']} ({col_alias})"[:80]
+        rows.append(d)
+    if not rows:
+        return []
 
     direct_map = None
     if require_direct_communication:
@@ -292,7 +367,7 @@ def _load_candidates(
         if not rows:
             return []
 
-    def _sort_key(r: sqlite3.Row) -> tuple[bool, str, str]:
+    def _sort_key(r) -> tuple[bool, str, str]:
         cid = r["contact_id"]
         if direct_map is not None and cid in direct_map:
             return (True, direct_map[cid].last_activity_at or sender_last.get(cid, ""), cid)
@@ -584,6 +659,51 @@ async def classify_unknown_contacts_short_conn(
                 """,
                 (now, reason, account_id, cid),
             )
+
+        if new_merchant_ids:
+            try:
+                from ..v2.companies_service import ensure_seed_company_for_contact
+                from ..cloud.regions import normalize_region
+
+                for mcid in dict.fromkeys(new_merchant_ids):
+                    reg = "eu"
+                    own = None
+                    try:
+                        col_r = conn.execute(
+                            """
+                            SELECT ca.default_region, ca.owner_user_id
+                            FROM collector_accounts ca
+                            WHERE ca.collector_wxid IN (
+                                SELECT collector_wxid FROM contact_collector_remarks WHERE contact_id = ?
+                                UNION
+                                SELECT collector_wxid FROM conversations WHERE account_id = ? AND peer_contact_id = ? AND collector_wxid != ''
+                                UNION
+                                SELECT ingested_by_wxid FROM messages WHERE account_id = ? AND sender_id = ? AND ingested_by_wxid != ''
+                            )
+                            LIMIT 1
+                            """,
+                            (mcid, account_id, mcid, account_id, mcid),
+                        ).fetchone()
+                        if col_r is not None:
+                            reg = normalize_region(str(col_r[0] or "eu"))
+                            own = str(col_r[1]) if col_r[1] else None
+                    except sqlite3.OperationalError:
+                        pass
+                    seeded_co = ensure_seed_company_for_contact(
+                        conn,
+                        account_id,
+                        mcid,
+                        require_messages=False,
+                        region=reg,
+                        owner_user_id=own,
+                    )
+                    if seeded_co:
+                        conn.execute(
+                            "UPDATE companies SET dirty_since = COALESCE(dirty_since, ?), updated_at = ? WHERE account_id = ? AND company_id = ?",
+                            (now, now, account_id, seeded_co),
+                        )
+            except Exception:
+                logger.debug("seed company for newly classified merchant skipped", exc_info=True)
 
         conn.commit()
         remaining = _count_remaining(

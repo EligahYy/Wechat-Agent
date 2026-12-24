@@ -46,6 +46,7 @@ ssh -t "ubuntu@$IP" "cd /opt/Wechat-Agent && sudo bash scripts/deploy-cloud.sh -
 ## 3. HTTPS 证书校验与 Mac 采集器接入
 
 - **采集器零 SSH 自动强校验**：成员登录网页后在「设置」复制的一键安装命令（底层与 `scripts/install-mac-collector.sh` 同源）会自动将云端公开根证书写入本机 `~/.wechat-agent-collector/collector-ca.crt`（`0600`），全程启用严格 TLS 证书校验，无需向业务同事开放云机 SSH。
+- **纯小白 Mac 零环境免编译接入**：管理员首次在自己已编译过 `wx-cli` 的 Mac 上执行一次安装命令，脚本会自动将预编译二进制同步至云端 `.cloud-data/collector-bins/`；团队同事的全新裸机 Mac 无需预装 Homebrew、Python、Xcode 或 Rust，脚本自动拉取独立 Python 3.12 运行时与预编译 `wx-cli` 并完成本地签名。
 - **浏览器首次访问指纹核对（可选）**：管理员可通过 SSH 查看根证书 SHA-256 指纹供团队核对：
   ```bash
   ssh "ubuntu@$IP" "sudo openssl x509 -in /opt/Wechat-Agent/.cloud-data/collector-ca.crt -noout -fingerprint -sha256"
@@ -59,3 +60,8 @@ ssh -t "ubuntu@$IP" "cd /opt/Wechat-Agent && sudo bash scripts/deploy-cloud.sh -
   ```cron
   30 3 * * * /bin/bash /opt/Wechat-Agent/scripts/backup-cloud-sqlite.sh >> /opt/Wechat-Agent/.cloud-data/backups/backup.log 2>&1
   ```
+
+## 黑名单隐私边界与采集器自启守护
+
+- **黑名单分组脱敏接口**：管理员设置页通过 `GET /api/cloud/admin/blacklist/overview` 查看全局黑名单与各成员分组概况；非本人分组在服务端出网前已完成备注与 `wxid` 脱敏，且 `DELETE` 越权恢复他人个人条目硬性返回 `HTTP 403`。
+- **macOS 采集器重开与崩溃自愈**：`LaunchAgent`（`KeepAlive=true`）在后台守护进程异常退出时 5 秒内自动拉起；若手动退出了顶部菜单栏图标，双击「应用程序 → WeChat CRM 采集助手」即可重新显示。

@@ -129,6 +129,7 @@ class AutoPipelineCoordinator:
         self._loop_task: asyncio.Task | None = None
         self._active_cycle_task: asyncio.Task | None = None
         self._queued_manual_account: str | None = None
+        self._push_wakeup_tasks: dict[str, asyncio.Task] = {}
 
         self._enabled_cache: dict[str, bool] = {}
         self._interval_cache: dict[str, int] = {}
@@ -333,6 +334,9 @@ class AutoPipelineCoordinator:
     async def close(self) -> None:
         self._closed = True
         self._cancel_requested = True
+        for _wt in list(self._push_wakeup_tasks.values()):
+            _wt.cancel()
+        self._push_wakeup_tasks.clear()
         self._queued_manual_account = None
         self._loop_wake.set()
         if self._active_cycle_task is not None and not self._active_cycle_task.done():
@@ -347,6 +351,34 @@ class AutoPipelineCoordinator:
                 await self._loop_task
             except (asyncio.CancelledError, Exception):
                 pass
+
+    def schedule_debounced_push_wakeup(self, account_id: str, *, delay_seconds: float = 12.0) -> None:
+        if self._closed or not self.is_enabled(account_id):
+            return
+        prev_t = self._push_wakeup_tasks.pop(account_id, None)
+        if prev_t is not None and not prev_t.done():
+            prev_t.cancel()
+
+        async def _delayed_wake() -> None:
+            try:
+                await asyncio.sleep(max(0.05, float(delay_seconds)))
+                if self._closed or self._running or not self.is_enabled(account_id):
+                    return
+                with closing(open_existing_db(self.database_path, readonly=True)) as conn:
+                    saved_model, _ = read_saved(conn, account_id)
+                if not saved_model:
+                    return
+                self.trigger_tick(account_id, force=(self._last_completed_mono <= 0.0), manual=False)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.debug("debounced push wakeup skipped", exc_info=True)
+
+        try:
+            loop = asyncio.get_running_loop()
+            self._push_wakeup_tasks[account_id] = loop.create_task(_delayed_wake())
+        except RuntimeError:
+            pass
 
     def trigger_tick(self, account_id: str, *, force: bool = False, manual: bool = False) -> dict:
         if self._closed:
@@ -644,14 +676,29 @@ class AutoPipelineCoordinator:
                 summary["orders_inserted"] += seed_res["orders_captured"]
                 summary["patrol_todos"] += seed_res["todos_seeded"]
 
-                # Step 3: Schema 39 L1+L2 Company Rolling-Memory Engine (replaces legacy contact-level LLM loops)
+                # Step 3: Pre-L1 Batch Contact AI Classification + L1/L2 Company Rolling-Memory Engine
                 if model_ready and self._should_continue(account_id, manual=manual):
-                    self._phase = "refresh_cards"
                     creds = (
                         getattr(self.services, "credentials", None)
                         or getattr(self.services, "credential_store", None)
                         or CredentialStore()
                     )
+                    self._phase = "classify_contacts"
+                    try:
+                        from ..contacts.classifier import classify_unknown_contacts_short_conn
+
+                        cls_res = await classify_unknown_contacts_short_conn(
+                            self.database_path,
+                            account_id,
+                            creds,
+                            limit=200 if manual else 100,
+                            skip_zero_messages=True,
+                        )
+                        summary["roles_updated"] += int(cls_res.get("rule_updated", 0)) + int(cls_res.get("ai_updated", 0))
+                    except Exception:
+                        logger.debug("pre-L1 classify_unknown_contacts skipped", exc_info=True)
+
+                    self._phase = "refresh_cards"
                     def _on_progress(phase: str, remaining: int) -> None:
                         self._phase = phase
                         self._remaining_cards = max(0, int(remaining))

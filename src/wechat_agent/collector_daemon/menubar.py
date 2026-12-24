@@ -170,6 +170,18 @@ def _hide_macos_dock_icon() -> None:
         pass
 
 
+def _show_macos_dock_icon() -> None:
+    """Set macOS `NSApplicationActivationPolicyRegular` (0) when user explicitly requests Dock icon display."""
+    try:
+        from AppKit import NSApplication, NSApplicationActivationPolicyRegular  # type: ignore[import-not-found]
+
+        app_ns = NSApplication.sharedApplication()
+        app_ns.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+        app_ns.activateIgnoringOtherApps_(True)
+    except Exception:
+        pass
+
+
 class CollectorMenuBarController:
     """Platform-independent state & action coordinator for the macOS top-right Menu Bar UI."""
 
@@ -369,7 +381,7 @@ def _set_menu_item_hidden(item: Any, hidden: bool) -> None:
             pass
 
 
-def run_menubar_app(config_path: Path) -> int:
+def run_menubar_app(config_path: Path, *, show_dock: bool = False) -> int:
     """Launch the single-instance macOS top-right Menu Bar assistant (`rumps` / `AppKit`)."""
     cfg_p = Path(config_path).expanduser()
     home_dir = cfg_p.parent
@@ -401,7 +413,11 @@ def run_menubar_app(config_path: Path) -> int:
     except OSError:
         pass
 
-    _hide_macos_dock_icon()
+    env_dock = (os.getenv("WECHAT_COLLECTOR_SHOW_DOCK") or "").strip().lower() in {"1", "true", "yes", "on"}
+    if show_dock or env_dock:
+        _show_macos_dock_icon()
+    else:
+        _hide_macos_dock_icon()
     controller = CollectorMenuBarController(cfg_p)
     vm0 = controller.current_view_model()
 

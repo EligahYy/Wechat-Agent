@@ -10,6 +10,7 @@ import {
   RefreshCw,
   AlertTriangle,
   Search,
+  Sparkles,
   Trash2,
   Users,
 } from "lucide-react";
@@ -137,8 +138,24 @@ export function V2IdentityDirectoryPage({
 
   const [purgeTargets, setPurgeTargets] = useState<V2ContactDirectoryItem[]>([]);
   const [purgeConfirmInput, setPurgeConfirmInput] = useState("");
+  const [purgeScopeChoice, setPurgeScopeChoice] = useState<"personal" | "global">("personal");
   const [purging, setPurging] = useState(false);
   const [purgeError, setPurgeError] = useState("");
+  const [classifyingAi, setClassifyingAi] = useState(false);
+
+  const isCloudAdmin = isCloudMode && settings.cloud_user?.role === "admin";
+  const myCollectorBound = isCloudMode ? (data?.my_collector_bound ?? (settings.bound_collectors?.length ?? 0) > 0) : true;
+
+  const isItemOnMyCollector = (it: V2ContactDirectoryItem): boolean => {
+    if (!isCloudMode) return true;
+    if (typeof it.is_on_my_collector === "boolean") return it.is_on_my_collector;
+    return directoryScope === "mine" && myCollectorBound;
+  };
+
+  const canUserPurgeItem = (it: V2ContactDirectoryItem): boolean => {
+    if (!isCloudMode || isCloudAdmin) return true;
+    return myCollectorBound && isItemOnMyCollector(it);
+  };
 
   useEffect(() => {
     if (!remarkOpen) return;
@@ -436,10 +453,32 @@ export function V2IdentityDirectoryPage({
   }, [purgeTargets.length, purging]);
 
   const openPurgeModal = (targets: V2ContactDirectoryItem[]) => {
-    if (!targets.length || purging) return;
-    setPurgeTargets(targets);
+    const allowedTargets = targets.filter((t) => canUserPurgeItem(t));
+    if (!allowedTargets.length) return;
+    const adminCanChooseScope =
+      isCloudMode && isCloudAdmin && myCollectorBound && allowedTargets.every((t) => isItemOnMyCollector(t));
+    setPurgeScopeChoice(isCloudMode && isCloudAdmin && !adminCanChooseScope ? "global" : "personal");
+    setPurgeTargets(allowedTargets);
     setPurgeConfirmInput("");
     setPurgeError("");
+  };
+
+  const runManualAiClassify = async () => {
+    if (!account || classifyingAi) return;
+    setClassifyingAi(true);
+    try {
+      const res = await request<{ classified?: number; remaining?: number }>("/api/v2/contacts/classify-auto", {
+        method: "POST",
+        body: JSON.stringify({ account_id: account, limit: 120 }),
+      });
+      setReload((v) => v + 1);
+      onRoleChanged();
+      notify(`已完成 AI 身份识别（本次更新 ${res?.classified ?? 0} 位联系人）`);
+    } catch (reason) {
+      notify(messageFor(reason));
+    } finally {
+      setClassifyingAi(false);
+    }
   };
 
   const closePurgeModal = () => {
@@ -462,6 +501,7 @@ export function V2IdentityDirectoryPage({
           account_id: account,
           contact_ids: targetIds,
           confirm_phrase: purgeConfirmInput.trim(),
+          ...(isCloudMode ? { purge_scope: purgeScopeChoice } : {}),
         }),
       });
       const removedSet = new Set(res.purged_contact_ids);
@@ -626,6 +666,20 @@ export function V2IdentityDirectoryPage({
                 </button>
               </div>
             )}
+            <button
+              type="button"
+              className="ag-btn ghost"
+              disabled={classifyingAi || busy}
+              onClick={() => void runManualAiClassify()}
+              title="按20人/批对有发言的未定身份联系人执行 AI 角色识别（商家 / 服务商 / 平台同事）"
+            >
+              <Sparkles size={13} />
+              <span>
+                {classifyingAi
+                  ? "AI 识别中…"
+                  : `AI 识别未定身份${(data?.pending_ai_classify_count ?? 0) > 0 ? ` (${data!.pending_ai_classify_count})` : ""}`}
+              </span>
+            </button>
             <label className="ag-search compact">
               <Search size={14} />
               <input
@@ -660,7 +714,11 @@ export function V2IdentityDirectoryPage({
               <button
                 type="button"
                 className="ag-btn danger-ghost"
-                disabled={Boolean(updatingKey) || purging}
+                disabled={
+                  Boolean(updatingKey) ||
+                  purging ||
+                  (data?.items || []).filter((it) => checkedIds.has(it.contact_id) && canUserPurgeItem(it)).length === 0
+                }
                 onClick={() => {
                   const targets = (data?.items || []).filter((it) => checkedIds.has(it.contact_id));
                   openPurgeModal(targets);
@@ -945,7 +1003,7 @@ export function V2IdentityDirectoryPage({
                   <button
                     type="button"
                     className="ag-btn danger-ghost"
-                    disabled={purging}
+                    disabled={purging || !canUserPurgeItem(selected)}
                     onClick={() => openPurgeModal([selected])}
                   >
                     <Trash2 size={14} />
@@ -1086,9 +1144,45 @@ export function V2IdentityDirectoryPage({
                 </p>
               </div>
             </div>
+            {isCloudMode &&
+            isCloudAdmin &&
+            myCollectorBound &&
+            purgeTargets.every((t) => isItemOnMyCollector(t)) ? (
+              <div
+                className="bento-field"
+                role="radiogroup"
+                aria-label="移除作用范围"
+                style={{ margin: "10px 0", display: "grid", gap: 8 }}
+              >
+                <label className="ag-kv-row" style={{ cursor: "pointer", justifyContent: "flex-start", gap: 8 }}>
+                  <input
+                    type="radio"
+                    name="purge-scope-choice"
+                    checked={purgeScopeChoice === "personal"}
+                    onChange={() => setPurgeScopeChoice("personal")}
+                  />
+                  <span>仅从我本人微信移除（记入我的个人黑名单，不影响其他同事）</span>
+                </label>
+                <label className="ag-kv-row" style={{ cursor: "pointer", justifyContent: "flex-start", gap: 8 }}>
+                  <input
+                    type="radio"
+                    name="purge-scope-choice"
+                    checked={purgeScopeChoice === "global"}
+                    onChange={() => setPurgeScopeChoice("global")}
+                  />
+                  <span>全局永久移除（全团队所有采集微信禁采并物理清除）</span>
+                </label>
+              </div>
+            ) : isCloudMode ? (
+              <p className="field-hint" style={{ margin: "8px 0" }}>
+                {isCloudAdmin
+                  ? "当前将执行「全局永久移除」：加入全团队全局同步黑名单并清理所有席位上的私聊与档案。"
+                  : "当前将执行「个人微信永久移除」：记入您的个人同步黑名单并清理您微信同步的私聊，不影响其他同事。"}
+              </p>
+            ) : null}
             <ul className="ag-purge-consequences">
-              <li>当场物理删除该联系人的全部已同步私聊消息、搜索索引、跟进卡片与待办记录（不可恢复）；</li>
-              <li>加入永久隔离黑名单，本机后续同步直接跳过该联系人，永远不再从 wx-cli 读取其私聊。</li>
+              <li>当场物理删除作用范围内该联系人的已同步私聊消息、跟进卡片与待办记录；</li>
+              <li>加入同步黑名单（误删后可在「设置」页移出恢复）。</li>
             </ul>
             <label className="ag-purge-input-group">
               <span>

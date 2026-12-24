@@ -378,13 +378,21 @@ def _stamp_dirty_companies(conn: sqlite3.Connection, account_id: str, dirty_ids:
         )
 
 
-def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> dict[str, int]:
+def seed_offline_company_signals(
+    conn: sqlite3.Connection,
+    account_id: str,
+    *,
+    only_contact_ids: set[str] | None = None,
+    only_company_ids: set[str] | None = None,
+) -> dict[str, int]:
     """Zero-token deterministic baseline:
     1) Ensure all active role='merchant' contacts belong to a Company;
     2) Extract explicit EU-FH order numbers authored in company conversations into company_shipments;
     3) Ensure unanswered 1:1 private merchant inquiries or 0-todo newly seeded merchants have an open todo.
     """
-    heal_bound_company_group_watermarks(conn, account_id)
+    is_scoped = only_contact_ids is not None or only_company_ids is not None
+    if not is_scoped:
+        heal_bound_company_group_watermarks(conn, account_id)
     purged = load_purged_contact_ids(conn, account_id)
     operator_map = load_operator_wxids(conn)
     seeded_count = 0
@@ -395,14 +403,29 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
 
     from .effective_comm import has_explicit_merchant_remark
 
-    unknown_candidates = conn.execute(
-        """
-        SELECT contact_id, custom_remark, remark, nickname
-        FROM contacts
-        WHERE account_id = ? AND is_self = 0 AND identity_state = 'active' AND role = 'unknown' AND role_locked = 0
-        """,
-        (account_id,),
-    ).fetchall()
+    scoped_cids = sorted(c for c in (only_contact_ids or set()) if c)
+    if is_scoped and not scoped_cids:
+        unknown_candidates = []
+    elif is_scoped:
+        uc_ph = ",".join("?" for _ in scoped_cids)
+        unknown_candidates = conn.execute(
+            f"""
+            SELECT contact_id, custom_remark, remark, nickname
+            FROM contacts
+            WHERE account_id = ? AND contact_id IN ({uc_ph})
+              AND is_self = 0 AND identity_state = 'active' AND role = 'unknown' AND role_locked = 0
+            """,
+            [account_id, *scoped_cids],
+        ).fetchall()
+    else:
+        unknown_candidates = conn.execute(
+            """
+            SELECT contact_id, custom_remark, remark, nickname
+            FROM contacts
+            WHERE account_id = ? AND is_self = 0 AND identity_state = 'active' AND role = 'unknown' AND role_locked = 0
+            """,
+            (account_id,),
+        ).fetchall()
     promoted_ids: list[str] = []
     for ur in unknown_candidates:
         ucid = str(ur["contact_id"])
@@ -426,24 +449,43 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
                     (now, account_id, ucid),
                 )
 
-    merchant_cids = [
-        str(r["contact_id"])
-        for r in conn.execute(
+    if is_scoped and not scoped_cids:
+        merchant_rows = []
+    elif is_scoped:
+        mc_ph = ",".join("?" for _ in scoped_cids)
+        merchant_rows = conn.execute(
+            f"""
+            SELECT contact_id FROM contacts
+            WHERE account_id = ? AND contact_id IN ({mc_ph})
+              AND is_self = 0 AND identity_state = 'active' AND role = 'merchant'
+            """,
+            [account_id, *scoped_cids],
+        ).fetchall()
+    else:
+        merchant_rows = conn.execute(
             """
             SELECT contact_id FROM contacts
             WHERE account_id = ? AND is_self = 0 AND identity_state = 'active' AND role = 'merchant'
             """,
             (account_id,),
         ).fetchall()
+    merchant_cids = [
+        str(r["contact_id"])
+        for r in merchant_rows
         if r["contact_id"] not in purged and str(r["contact_id"]) not in operator_map
     ]
-    pending_merge_cids = {
-        str(r[0])
-        for r in conn.execute(
-            "SELECT candidate_contact_id FROM company_merge_suggestions WHERE account_id = ? AND status IN ('pending', 'dismissed')",
-            (account_id,),
-        ).fetchall()
-    }
+    pending_merge_cids = (
+        {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT candidate_contact_id FROM company_merge_suggestions WHERE account_id = ? AND status IN ('pending', 'dismissed')",
+                (account_id,),
+            ).fetchall()
+        }
+        if merchant_cids
+        else set()
+    )
+    seeded_co_ids: set[str] = set()
     for cid in merchant_cids:
         if cid in pending_merge_cids:
             continue
@@ -452,14 +494,35 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
             (account_id, cid),
         ).fetchone()
         co_id = ensure_seed_company_for_contact(conn, account_id, cid, require_messages=True)
-        if co_id and already is None:
-            seeded_count += 1
+        if co_id:
+            seeded_co_ids.add(str(co_id))
+            if already is None:
+                seeded_count += 1
 
     # Sync last_message_at, EU-FH orders, and unanswered private chat signals per company
-    companies = conn.execute(
-        "SELECT * FROM companies WHERE account_id = ?",
-        (account_id,),
-    ).fetchall()
+    if is_scoped:
+        target_co_ids = set(only_company_ids or set()) | seeded_co_ids
+        if scoped_cids:
+            cc_ph = ",".join("?" for _ in scoped_cids)
+            for cr in conn.execute(
+                f"SELECT DISTINCT company_id FROM company_contacts WHERE account_id = ? AND contact_id IN ({cc_ph})",
+                [account_id, *scoped_cids],
+            ).fetchall():
+                target_co_ids.add(str(cr["company_id"]))
+        if target_co_ids:
+            co_list = sorted(target_co_ids)
+            co_ph = ",".join("?" for _ in co_list)
+            companies = conn.execute(
+                f"SELECT * FROM companies WHERE account_id = ? AND company_id IN ({co_ph})",
+                [account_id, *co_list],
+            ).fetchall()
+        else:
+            companies = []
+    else:
+        companies = conn.execute(
+            "SELECT * FROM companies WHERE account_id = ?",
+            (account_id,),
+        ).fetchall()
     for co in companies:
         co_id = str(co["company_id"])
         cids = [
@@ -521,35 +584,195 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
                     "UPDATE companies SET last_message_at = ? WHERE account_id = ? AND company_id = ?",
                     (latest_ts, account_id, co_id),
                 )
+            if not co["name_confirmed"] and not str(co["ai_suggested_name"] or "").strip():
+                from .business_agent import (
+                    _LOGISTICS_PROVIDER_NAME_RE,
+                    _MERCHANT_SELF_INTRO_CO_RE,
+                    _STANDALONE_LTD_CO_RE,
+                    _clean_company_name_from_group_title,
+                )
 
-            # Deterministic EU-FH / US-FH regional order capture
-            for m in reversed(msgs):
+                seed_cand_name = ""
+                seed_ev_mid: str | None = None
+                co_cur_name = str(co["company_name"] or "").strip()
+                for m_row in reversed(msgs):
+                    if str(m_row["sender_id"] or "") not in cids_set:
+                        continue
+                    b_txt = str(m_row["body"] or "")
+                    for pat in (_MERCHANT_SELF_INTRO_CO_RE, _STANDALONE_LTD_CO_RE):
+                        mm = pat.search(b_txt)
+                        if mm:
+                            cand_s = mm.group(1).strip()
+                            if (
+                                len(cand_s) >= 3
+                                and cand_s != co_cur_name
+                                and "群" not in cand_s
+                                and not _LOGISTICS_PROVIDER_NAME_RE.search(cand_s)
+                            ):
+                                r_dec = classify_by_rules(cand_s)
+                                if r_dec is None or r_dec.role not in ("provider", "platform"):
+                                    seed_cand_name = cand_s[:60]
+                                    seed_ev_mid = str(m_row["message_id"])
+                                    break
+                    if seed_cand_name:
+                        break
+                if not seed_cand_name and ded_group_ids:
+                    dg_ph = ",".join("?" for _ in ded_group_ids)
+                    for gr_row in conn.execute(
+                        f"SELECT title FROM conversations WHERE account_id = ? AND conversation_id IN ({dg_ph}) AND kind = 'group'",
+                        [account_id, *ded_group_ids],
+                    ).fetchall():
+                        cand_g = _clean_company_name_from_group_title(str(gr_row["title"] or ""))
+                        if cand_g and cand_g != co_cur_name:
+                            r_dec_g = classify_by_rules(cand_g)
+                            if r_dec_g is None or r_dec_g.role not in ("provider", "platform"):
+                                seed_cand_name = cand_g[:60]
+                                break
+                if seed_cand_name:
+                    conn.execute(
+                        "UPDATE companies SET ai_suggested_name = ?, name_evidence_msg_id = COALESCE(?, name_evidence_msg_id) WHERE account_id = ? AND company_id = ?",
+                        (seed_cand_name, seed_ev_mid, account_id, co_id),
+                    )
+
+            # Deterministic full-history EU-FH / US-FH regional order capture with +-6 neighbor context window
+            from ..contacts.classifier import extract_canonical_provider_name
+            from .business_agent import _CONCRETE_DEMAND_QTY_OR_CONTAINER_RE, _CONCRETE_WAREHOUSE_OR_PICKUP_RE, _QUOTE_EVIDENCE_RE
+
+            fh_cand_rows = conn.execute(
+                f"""
+                SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body
+                FROM messages m
+                WHERE m.account_id = ?
+                  AND (m.conversation_id IN ({rph}) OR m.sender_id IN ({cph}))
+                  AND m.kind NOT IN ('system', 'revoke')
+                  AND (m.body LIKE '%FH%' OR m.body LIKE '%fh%')
+                ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
+                LIMIT 500
+                """,
+                [account_id, *primary_rooms, *cids],
+            ).fetchall()
+            for m in fh_cand_rows:
                 body_txt = str(m["body"] or "")
                 orders = extract_regional_orders(body_txt, co_region)
                 if not orders:
                     continue
-                ch = normalize_regional_channel(body_txt, co_region)
                 ev_day = beijing_day_str(str(m["sent_at"])) if m["sent_at"] else today_iso
+                m_conv = str(m["conversation_id"] or "")
+                m_ts = str(m["sent_at"] or "")
                 for ord_no in orders:
                     ex = conn.execute(
                         "SELECT 1 FROM company_shipments WHERE account_id = ? AND company_id = ? AND order_no = ?",
                         (account_id, co_id, ord_no),
                     ).fetchone()
-                    if ex is None:
-                        create_or_update_shipment(
-                            conn,
-                            account_id,
-                            co_id,
-                            event_date=ev_day,
-                            status="ordered",
-                            order_no=ord_no,
-                            channel=ch,
-                            cargo_summary=clean_shipment_cargo_summary(body_txt, from_raw_order_msg=True),
-                            evidence_msg_ids=[str(m["message_id"])],
-                            source="ai",
-                            dedupe_key=f"order:{ord_no}",
+                    if ex is not None:
+                        continue
+
+                    before_ctx = conn.execute(
+                        """
+                        SELECT m.message_id, m.sender_id, m.sent_at, m.body,
+                               COALESCE(c.role, 'unknown') AS role,
+                               COALESCE(NULLIF(trim(c.custom_remark), ''), NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), '') AS disp
+                        FROM messages m
+                        LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                        WHERE m.account_id = ? AND m.conversation_id = ?
+                          AND m.kind NOT IN ('system', 'revoke')
+                          AND julianday(m.sent_at) <= julianday(?)
+                        ORDER BY julianday(m.sent_at) DESC, m.message_id DESC
+                        LIMIT 7
+                        """,
+                        (account_id, m_conv, m_ts),
+                    ).fetchall()
+                    after_ctx = conn.execute(
+                        """
+                        SELECT m.message_id, m.sender_id, m.sent_at, m.body,
+                               COALESCE(c.role, 'unknown') AS role,
+                               COALESCE(NULLIF(trim(c.custom_remark), ''), NULLIF(trim(c.remark), ''), NULLIF(trim(c.nickname), ''), '') AS disp
+                        FROM messages m
+                        LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+                        WHERE m.account_id = ? AND m.conversation_id = ?
+                          AND m.kind NOT IN ('system', 'revoke')
+                          AND julianday(m.sent_at) > julianday(?)
+                          AND m.message_id != ?
+                        ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
+                        LIMIT 6
+                        """,
+                        (account_id, m_conv, m_ts, str(m["message_id"])),
+                    ).fetchall()
+                    ctx_win = [*reversed(before_ctx), *after_ctx]
+                    ctx_blob = " \n ".join(str(r["body"] or "") for r in ctx_win)
+
+                    ch = normalize_regional_channel(body_txt, co_region) or normalize_regional_channel(ctx_blob, co_region)
+                    prov_name = ""
+                    # 1) Check explicit mention in order message or window ("走云途", "九方")
+                    window_providers: list[str] = []
+                    for cr_w in ctx_win:
+                        if str(cr_w["role"]) == "provider" and str(cr_w["disp"]):
+                            cp = extract_canonical_provider_name(str(cr_w["disp"]))
+                            if cp and cp not in window_providers:
+                                window_providers.append(cp)
+                    for cand_p in (*window_providers, "云途货运", "云途", "九方通逊", "九方", "递四方", "燕文", "纵腾", "安骏物流", "安骏", "万邦速达", "万邦"):
+                        short_k = cand_p[:2]
+                        if short_k and short_k in body_txt:
+                            prov_name = next((wp for wp in window_providers if short_k in wp), cand_p)
+                            break
+                    if not prov_name and len(window_providers) == 1:
+                        prov_name = window_providers[0]
+                    elif not prov_name and window_providers:
+                        # Pick closest preceding provider speaker
+                        for cr_prev in before_ctx:
+                            if str(cr_prev["role"]) == "provider" and str(cr_prev["disp"]):
+                                prov_name = extract_canonical_provider_name(str(cr_prev["disp"]))
+                                if prov_name:
+                                    break
+
+                    wh_val = ""
+                    for cr_w in (m, *before_ctx, *after_ctx):
+                        wb = str(cr_w["body"] or "")
+                        wm = re.search(
+                            r"((?:德国|波兰|法国|西班牙|意大利|英国|美西|美东)?\s*(?:DTM|HAJ|FRA|BER|LEJ|WRO|KTW|POZ|BHX|MAD|CDG|MXP|ONT|LAX|LGB|SAV|NYC)\d+|德国仓|波兰仓|法国仓|英国仓|西班牙仓|意大利仓)",
+                            wb,
+                            re.I,
                         )
-                        orders_captured += 1
+                        if wm:
+                            wh_val = re.sub(r"\s+", "", wm.group(1))[:32]
+                            break
+
+                    q_val = ""
+                    for cr_w in (*before_ctx, *after_ctx):
+                        wb = str(cr_w["body"] or "")
+                        qm = re.search(r"(\d+(?:\.\d+)?\s*(?:元|rmb|usd)?\s*/\s*(?:kg|KG|cbm|CBM|方|公斤)(?:\s*(?:包税|含税|自税))?)", wb)
+                        if qm:
+                            q_val = re.sub(r"\s+", "", qm.group(1))[:48]
+                            break
+
+                    cs_val = clean_shipment_cargo_summary(body_txt, from_raw_order_msg=True)
+                    if not cs_val:
+                        for cr_w in before_ctx:
+                            if str(cr_w["sender_id"] or "") in cids_set:
+                                wb = str(cr_w["body"] or "")
+                                if _CONCRETE_DEMAND_QTY_OR_CONTAINER_RE.search(wb) and not extract_regional_orders(wb, co_region):
+                                    cand_cs = clean_shipment_cargo_summary(wb, from_raw_order_msg=False)
+                                    if cand_cs:
+                                        cs_val = cand_cs[:80]
+                                        break
+
+                    create_or_update_shipment(
+                        conn,
+                        account_id,
+                        co_id,
+                        event_date=ev_day,
+                        status="ordered",
+                        order_no=ord_no,
+                        provider_name=prov_name,
+                        channel=ch,
+                        cargo_summary=cs_val,
+                        target_warehouse=wh_val,
+                        quote_note=q_val,
+                        evidence_msg_ids=[str(m["message_id"])],
+                        source="ai",
+                        dedupe_key=f"order:{ord_no}",
+                    )
+                    orders_captured += 1
 
             # If paused ('暂缓' locked), skip automatic todo seeding
             if co["stage"] == "暂缓" and co["stage_locked"]:
@@ -605,7 +828,12 @@ def seed_offline_company_signals(conn: sqlite3.Connection, account_id: str) -> d
             )
             # Check latest unanswered 1:1 private OR dedicated docking group inquiry from bound merchant
             seeded_here = False
-            if priv_msgs:
+            last_priv_dt = _parse_iso_dt(str(priv_msgs[0]["sent_at"] or "")) if priv_msgs else None
+            is_recent_within_30d = (
+                last_priv_dt is None
+                or (datetime.now(timezone.utc) - last_priv_dt) <= timedelta(days=30)
+            )
+            if priv_msgs and is_recent_within_30d:
                 last_priv = priv_msgs[0]
                 last_body = str(last_priv["body"] or "").strip()
                 if (
@@ -953,8 +1181,8 @@ async def scan_incremental_conversations(
                     """,
                     (account_id, conv_id, anchor_ts, anchor_ts, last_msg_id),
                 ).fetchall()
-            elif cutoff_30d_iso is not None:
-                # Forward chronological 30-day initial L1 scan (`ORDER BY sent_at ASC LIMIT 45`)
+            else:
+                # v2.1.17 0->1 full-history initial L1 scan (no 30-day skip cutoff!)
                 new_msgs = conn.execute(
                     """
                     SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
@@ -963,14 +1191,12 @@ async def scan_incremental_conversations(
                     LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
                     WHERE m.account_id = ? AND m.conversation_id = ?
                       AND m.kind NOT IN ('system', 'revoke')
-                      AND julianday(m.sent_at) >= julianday(?)
                     ORDER BY julianday(m.sent_at) ASC, m.message_id ASC
                     LIMIT 45
                     """,
-                    (account_id, conv_id, cutoff_30d_iso),
+                    (account_id, conv_id),
                 ).fetchall()
                 if not new_msgs:
-                    # Dead >30d conversation: fast-forward watermark in 0 tokens so we never rescan it
                     lat_dead = conn.execute(
                         """
                         SELECT message_id FROM messages
@@ -994,21 +1220,7 @@ async def scan_incremental_conversations(
                             )
                         made_watermark_progress = True
                     continue
-            else:
-                recent = conn.execute(
-                    """
-                    SELECT m.message_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
-                           c.is_self, c.role, c.role_locked, c.custom_remark, c.remark, c.nickname
-                    FROM messages m
-                    LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
-                    WHERE m.account_id = ? AND m.conversation_id = ?
-                      AND m.kind NOT IN ('system', 'revoke')
-                    ORDER BY m.sent_at DESC, m.message_id DESC
-                    LIMIT 45
-                    """,
-                    (account_id, conv_id),
-                ).fetchall()
-                new_msgs = list(reversed(recent))
+
 
             if not new_msgs:
                 continue
@@ -1643,6 +1855,45 @@ def select_prioritized_agent_queue(
             queue.append((cid, "silence_review"))
             if len(queue) >= max_companies:
                 return queue[:max_companies]
+
+    # Tier 4: v2.1.17 0->1 Full-History Backfill for uninitialized companies (throttled to <= 15 per cycle)
+    if "history_initialized" in co_cols and len(queue) < max_companies:
+        backfill_budget = min(15, max_companies - len(queue))
+        bf_rows = conn.execute(
+            """
+            SELECT c.company_id
+            FROM companies c
+            WHERE c.account_id = ?
+              AND COALESCE(c.history_initialized, 0) = 0
+              AND NOT (c.stage = '暂缓' AND c.stage_locked = 1)
+              AND (
+                  c.last_analyzed_at IS NULL
+                  OR COALESCE(c.history_min_msg_ts, '') != ''
+                  OR (
+                      SELECT COUNT(*) FROM messages m
+                      JOIN company_contacts cc ON cc.account_id = m.account_id AND cc.company_id = c.company_id
+                      WHERE m.account_id = c.account_id AND (m.sender_id = cc.contact_id OR m.conversation_id = cc.contact_id)
+                  ) > 55
+              )
+            ORDER BY
+              EXISTS (
+                  SELECT 1 FROM company_shipments sh
+                  WHERE sh.account_id = c.account_id AND sh.company_id = c.company_id AND sh.status = 'ordered'
+              ) DESC,
+              COALESCE(c.last_message_at, c.updated_at, '') DESC
+            LIMIT ?
+            """,
+            (account_id, backfill_budget * 2),
+        ).fetchall()
+        added_bf = 0
+        for r in bf_rows:
+            cid = str(r["company_id"])
+            if _can_enqueue(cid):
+                seen.add(cid)
+                queue.append((cid, "history_backfill"))
+                added_bf += 1
+                if added_bf >= backfill_budget or len(queue) >= max_companies:
+                    break
 
     return queue[:max_companies]
 

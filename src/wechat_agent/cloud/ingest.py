@@ -572,6 +572,8 @@ def ingest_collector_batch(
     dropped_blacklisted = 0
     touched_contacts: set[str] = set()
     touched_groups: set[str] = set()
+    upserted_contacts: set[str] = set()
+    dirty_coids: set[str] = set()
 
     with atomic_transaction(conn):
         col_row = conn.execute(
@@ -592,6 +594,7 @@ def ingest_collector_batch(
             if cid in bl_contacts or (rem and rem.lower() in bl_names) or (nick and nick.lower() in bl_names):
                 blacklisted_by_name_cids.add(cid)
                 continue
+            upserted_contacts.add(cid)
 
             conn.execute(
                 """
@@ -605,15 +608,39 @@ def ingest_collector_batch(
                 (collector_wxid, cid, rem, nick, now),
             )
             is_op = cid in all_operator_wxids
+            rule_dec = None
+            if not is_op and (rem or nick):
+                from ..contacts.classifier import RuleDecision, classify_by_rules
+                from ..v2.effective_comm import has_explicit_merchant_remark
+
+                rule_dec = classify_by_rules(rem or nick) or (classify_by_rules(nick) if (rem and nick) else None)
+                if rule_dec is None and has_explicit_merchant_remark(rem, nick):
+                    rule_dec = RuleDecision(role="merchant", reason="规则识别：显式商家备注标识", exclude_scope=False)
+            init_role = "platform" if is_op else (rule_dec.role if rule_dec else "unknown")
+            init_source = "collector_seat" if is_op else ("rule" if rule_dec else "unknown")
+            init_reason = "" if is_op else (rule_dec.reason if rule_dec else "")
             conn.execute(
                 """
                 INSERT INTO contacts (
-                    account_id, contact_id, remark, nickname, is_self, role, role_locked, role_source, identity_state
-                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'active')
+                    account_id, contact_id, remark, nickname, is_self, role, role_locked, role_source, role_reason, identity_state
+                ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'active')
                 ON CONFLICT(account_id, contact_id) DO UPDATE SET
                     remark = CASE WHEN excluded.remark != '' THEN excluded.remark ELSE contacts.remark END,
                     nickname = CASE WHEN excluded.nickname != '' THEN excluded.nickname ELSE contacts.nickname END,
-                    role = CASE WHEN ? = 1 THEN 'platform' ELSE contacts.role END,
+                    role = CASE
+                        WHEN ? = 1 THEN 'platform'
+                        WHEN contacts.role_locked = 0 AND contacts.role = 'unknown' AND ? != 'unknown' THEN ?
+                        ELSE contacts.role
+                    END,
+                    role_source = CASE
+                        WHEN ? = 1 THEN 'collector_seat'
+                        WHEN contacts.role_locked = 0 AND contacts.role = 'unknown' AND ? != 'unknown' THEN 'rule'
+                        ELSE contacts.role_source
+                    END,
+                    role_reason = CASE
+                        WHEN contacts.role_locked = 0 AND contacts.role = 'unknown' AND ? != 'unknown' THEN ?
+                        ELSE contacts.role_reason
+                    END,
                     role_locked = CASE WHEN ? = 1 THEN 1 ELSE contacts.role_locked END
                 """,
                 (
@@ -621,13 +648,39 @@ def ingest_collector_batch(
                     cid,
                     rem,
                     nick,
-                    "platform" if is_op else "unknown",
+                    init_role,
                     1 if is_op else 0,
-                    "collector_seat" if is_op else "unknown",
+                    init_source,
+                    init_reason,
                     1 if is_op else 0,
+                    init_role,
+                    init_role,
+                    1 if is_op else 0,
+                    init_role,
+                    init_role,
+                    init_reason,
                     1 if is_op else 0,
                 ),
             )
+            if not is_op and rule_dec and rule_dec.role in ("provider", "platform"):
+                ct_state = conn.execute(
+                    "SELECT role, role_locked FROM contacts WHERE account_id = ? AND contact_id = ?",
+                    (CLOUD_SHARED_ACCOUNT_ID, cid),
+                ).fetchone()
+                if ct_state is not None and str(ct_state["role"]) == "merchant" and int(ct_state["role_locked"] or 0) == 0:
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE companies
+                            SET suspected_role = ?, suspected_role_reason = ?, updated_at = ?
+                            WHERE account_id = ? AND company_id IN (
+                                SELECT company_id FROM company_contacts WHERE account_id = ? AND contact_id = ?
+                            )
+                            """,
+                            (rule_dec.role, rule_dec.reason, now, CLOUD_SHARED_ACCOUNT_ID, CLOUD_SHARED_ACCOUNT_ID, cid),
+                        )
+                    except sqlite3.OperationalError:
+                        pass
 
         effective_bl_contacts = bl_contacts | blacklisted_by_name_cids
 
@@ -721,6 +774,8 @@ def ingest_collector_batch(
                     )
 
         # 3. Ingest messages idempotently
+        min_ts_by_cid: dict[str, str] = {}
+        min_ts_by_grp: dict[str, str] = {}
         for msg in payload.messages:
             raw_cid = (msg.conversation_id or "").strip()
             srv_id = (msg.server_id or "").strip()
@@ -820,18 +875,24 @@ def ingest_collector_batch(
             )
             if cur.rowcount and cur.rowcount > 0:
                 inserted_messages += 1
+                m_ts = str(msg.sent_at or "").strip()
                 if ckind == "private" and peer_cid:
                     touched_contacts.add(peer_cid)
+                    if m_ts and (peer_cid not in min_ts_by_cid or m_ts < min_ts_by_cid[peer_cid]):
+                        min_ts_by_cid[peer_cid] = m_ts
                 elif ckind == "group":
                     touched_groups.add(norm_cid)
+                    if m_ts and (norm_cid not in min_ts_by_grp or m_ts < min_ts_by_grp[norm_cid]):
+                        min_ts_by_grp[norm_cid] = m_ts
                     if sid:
                         touched_contacts.add(sid)
+                        if m_ts and (sid not in min_ts_by_cid or m_ts < min_ts_by_cid[sid]):
+                            min_ts_by_cid[sid] = m_ts
             else:
                 deduplicated_messages += 1
 
         # 4. Stamp dirty_since on bound companies (works for BOTH real-time AND delayed older-timestamp backfills!)
         if touched_contacts or touched_groups:
-            dirty_coids: set[str] = set()
             if touched_contacts:
                 cph = ",".join("?" for _ in touched_contacts)
                 for r in conn.execute(
@@ -862,6 +923,41 @@ def ingest_collector_batch(
                     """,
                     [now, now, CLOUD_SHARED_ACCOUNT_ID, *dirty_coids],
                 )
+                if min_ts_by_cid or min_ts_by_grp:
+                    try:
+                        co_min_rows = conn.execute(
+                            f"""
+                            SELECT company_id, COALESCE(history_initialized, 0) AS hi, COALESCE(history_min_msg_ts, '') AS hmin
+                            FROM companies
+                            WHERE account_id = ? AND company_id IN ({dph}) AND COALESCE(history_initialized, 0) = 1 AND COALESCE(history_min_msg_ts, '') != ''
+                            """,
+                            [CLOUD_SHARED_ACCOUNT_ID, *dirty_coids],
+                        ).fetchall()
+                        for cmr in co_min_rows:
+                            coid_chk = str(cmr["company_id"])
+                            hmin_ts = str(cmr["hmin"])
+                            cand_ts_list: list[str] = []
+                            for cc_r in conn.execute(
+                                "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+                                (CLOUD_SHARED_ACCOUNT_ID, coid_chk),
+                            ).fetchall():
+                                ccid_k = str(cc_r[0])
+                                if ccid_k in min_ts_by_cid:
+                                    cand_ts_list.append(min_ts_by_cid[ccid_k])
+                                for mg_r in conn.execute(
+                                    "SELECT conversation_id FROM members WHERE account_id = ? AND contact_id = ?",
+                                    (CLOUD_SHARED_ACCOUNT_ID, ccid_k),
+                                ).fetchall():
+                                    mg_k = str(mg_r[0])
+                                    if mg_k in min_ts_by_grp:
+                                        cand_ts_list.append(min_ts_by_grp[mg_k])
+                            if cand_ts_list and min(cand_ts_list) < hmin_ts:
+                                conn.execute(
+                                    "UPDATE companies SET history_initialized = 0 WHERE account_id = ? AND company_id = ?",
+                                    (CLOUD_SHARED_ACCOUNT_ID, coid_chk),
+                                )
+                    except sqlite3.OperationalError:
+                        pass
 
         # 5. Update collector push stats
         prev_cnt = int(col_row["pushed_today_count"] or 0) if (col_row and col_row["pushed_today_date"] == today_iso) else 0
@@ -881,6 +977,8 @@ def ingest_collector_batch(
         "inserted_messages": inserted_messages,
         "deduplicated_messages": deduplicated_messages,
         "dropped_blacklisted": dropped_blacklisted,
+        "touched_contact_ids": sorted(touched_contacts | upserted_contacts),
+        "dirty_company_ids": sorted(dirty_coids),
         **policy_snap,
     }
 

@@ -290,6 +290,8 @@ export function CompanyBentoRoom({
   const [shopFilter, setShopFilter] = useState<string>("all");
   const [shipmentModalOpen, setShipmentModalOpen] = useState(false);
   const [shCargo, setShCargo] = useState("");
+  const [shProvider, setShProvider] = useState("");
+  const [editProvider, setEditProvider] = useState("");
   const [shStatus, setShStatus] = useState<V2ShipmentStatus>("intent");
   const [shChannel, setShChannel] = useState<V2ShipmentChannel>("卡航");
   const [shShopId, setShShopId] = useState("");
@@ -738,6 +740,7 @@ export function CompanyBentoRoom({
     setShOrderNo("");
     setShWarehouse("");
     setShQuote("");
+    setShProvider("");
     setShStatus("intent");
     setShChannel(detail?.company?.region === "us" ? "美森" : "卡航");
     setShShopId("");
@@ -756,6 +759,7 @@ export function CompanyBentoRoom({
             shop_id: shShopId,
             status: effectiveStatus,
             order_no: shOrderNo.trim(),
+            provider_name: shProvider.trim(),
             channel: shChannel,
             cargo_summary: shCargo.trim(),
             target_warehouse: shWarehouse.trim(),
@@ -766,6 +770,7 @@ export function CompanyBentoRoom({
         setShOrderNo("");
         setShWarehouse("");
         setShQuote("");
+        setShProvider("");
         setShStatus("intent");
         setShShopId("");
         setShipmentModalOpen(false);
@@ -794,6 +799,7 @@ export function CompanyBentoRoom({
               account_id: account,
               status: effectiveStatus,
               order_no: trimmedOrderNo,
+              provider_name: editProvider.trim(),
               quote_note: editQuote.trim(),
             }),
           },
@@ -1351,41 +1357,67 @@ export function CompanyBentoRoom({
 
               <div className="crm-digest-memory-row">
                 <div className="crm-digest-memory-stack">
-                  {co.cargo_profile &&
-                    (co.cargo_profile.target_markets ||
-                      co.cargo_profile.preferred_channels ||
-                      co.cargo_profile.cargo_category ||
-                      co.cargo_profile.typical_volume ||
-                      co.cargo_profile.latest_quote_summary) && (
-                      <div className="crm-cargo-row-main">
-                        {co.cargo_profile.target_markets && (
-                          <span className="crm-cargo-tag is-market">
-                            {co.cargo_profile.target_markets}
-                          </span>
+                  {(() => {
+                    const cp = co.cargo_profile;
+                    const lp = co.latest_cargo_profile;
+                    const hasHabitual = Boolean(
+                      cp &&
+                        (cp.target_markets ||
+                          cp.preferred_channels ||
+                          cp.cargo_category ||
+                          cp.typical_volume),
+                    );
+                    const hasLatest = Boolean(
+                      lp &&
+                        (lp.target_market || lp.channel || lp.cargo_summary || lp.quote_summary) &&
+                        (lp.is_distinct_from_habitual || !hasHabitual),
+                    );
+                    if (!hasHabitual && !hasLatest && !(cp && cp.latest_quote_summary)) {
+                      return null;
+                    }
+                    return (
+                      <div className="crm-cargo-dual-stack">
+                        {hasHabitual && cp && (
+                          <div className="crm-cargo-row-main">
+                            <span className="crm-cargo-kind-badge is-habitual">常用</span>
+                            {cp.target_markets && (
+                              <span className="crm-cargo-tag is-market">{cp.target_markets}</span>
+                            )}
+                            {cp.preferred_channels && (
+                              <span className="crm-cargo-tag is-channel">{cp.preferred_channels}</span>
+                            )}
+                            {(cp.cargo_category || cp.typical_volume) && (
+                              <span className="crm-cargo-goods">
+                                {[cp.cargo_category, cp.typical_volume].filter(Boolean).join(" · ")}
+                              </span>
+                            )}
+                            {!hasLatest && cp.latest_quote_summary && (
+                              <span className="crm-cargo-quote">报价：{cp.latest_quote_summary}</span>
+                            )}
+                          </div>
                         )}
-                        {co.cargo_profile.preferred_channels && (
-                          <span className="crm-cargo-tag is-channel">
-                            {co.cargo_profile.preferred_channels}
-                          </span>
-                        )}
-                        {(co.cargo_profile.cargo_category ||
-                          co.cargo_profile.typical_volume) && (
-                          <span className="crm-cargo-goods">
-                            {[
-                              co.cargo_profile.cargo_category,
-                              co.cargo_profile.typical_volume,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
-                          </span>
-                        )}
-                        {co.cargo_profile.latest_quote_summary && (
-                          <span className="crm-cargo-quote">
-                            报价：{co.cargo_profile.latest_quote_summary}
-                          </span>
+                        {hasLatest && lp && (
+                          <div className="crm-cargo-row-main is-latest-row">
+                            <span className="crm-cargo-kind-badge is-latest">最新</span>
+                            {lp.target_market && (
+                              <span className="crm-cargo-tag is-market">{lp.target_market}</span>
+                            )}
+                            {lp.channel && (
+                              <span className="crm-cargo-tag is-channel">{lp.channel}</span>
+                            )}
+                            {lp.cargo_summary && (
+                              <span className="crm-cargo-goods">{lp.cargo_summary}</span>
+                            )}
+                            {(lp.quote_summary || cp?.latest_quote_summary) && (
+                              <span className="crm-cargo-quote">
+                                报价：{lp.quote_summary || cp?.latest_quote_summary}
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
-                    )}
+                    );
+                  })()}
                   {(co.blocker_label || co.blocker_note || co.followup_mode === "price_card_pool" || co.next_review_at) && (
                     <div className="crm-digest-blocker-row">
                       {(co.blocker_label || co.blocker_note) && (
@@ -1914,6 +1946,7 @@ export function CompanyBentoRoom({
                           <tr>
                             <th>日期</th>
                             <th>状态</th>
+                            <th>服务商</th>
                             <th>店铺</th>
                             <th>货量与品名</th>
                             <th>渠道 / 目的仓</th>
@@ -1940,6 +1973,7 @@ export function CompanyBentoRoom({
                                     {SHIPMENT_STATUS_LABELS[sh.status] || sh.status}
                                   </span>
                                 </td>
+                                <td>{sh.provider_name || "—"}</td>
                                 <td>{sh.shop_id || "—"}</td>
                                 <td>{sh.cargo_summary || "—"}</td>
                                 <td>
@@ -1962,6 +1996,12 @@ export function CompanyBentoRoom({
                                           ),
                                         )}
                                       </div>
+                                      <input
+                                        type="text"
+                                        value={editProvider}
+                                        onChange={(e) => setEditProvider(e.target.value)}
+                                        placeholder="服务商"
+                                      />
                                       <input
                                         type="text"
                                         value={editOrderNo}
@@ -2014,6 +2054,7 @@ export function CompanyBentoRoom({
                                       className="bento-btn ghost xs"
                                       onClick={() => {
                                         setEditingShId(isEditing ? null : sh.shipment_id);
+                                        setEditProvider(sh.provider_name || "");
                                         setEditOrderNo(sh.order_no);
                                         setEditStatus(sh.status);
                                         setEditQuote(sh.quote_note);
@@ -2559,6 +2600,15 @@ export function CompanyBentoRoom({
                   onChange={(e) => setShCargo(e.target.value)}
                   placeholder="货量与品名摘要 (如 20箱灯具 420KG)"
                   autoFocus
+                />
+              </label>
+              <label className="bento-field">
+                <span>服务商（选填）</span>
+                <input
+                  type="text"
+                  value={shProvider}
+                  onChange={(e) => setShProvider(e.target.value)}
+                  placeholder="服务商 (如 云途货运 / 九方通逊)"
                 />
               </label>
               <div className="bento-field" role="group" aria-label="头程渠道">

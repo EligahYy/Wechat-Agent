@@ -8488,3 +8488,64 @@ html[data-theme="dark"] .bento-badge.cloud-cross-badge {
 .cloud-auto-org-interval-group.is-paused {
   opacity: 0.72;
 }
+
+/* v2.1.16 Dual Habitual ('常用') + Latest ('最新') Cargo Tags & Pickup Ledger Rows */
+.crm-cargo-dual-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.crm-cargo-kind-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.crm-cargo-kind-badge.is-habitual {
+  background: color-mix(in srgb, var(--ag-ink) 8%, transparent);
+  color: var(--ag-muted);
+  border: 1px solid color-mix(in srgb, var(--ag-ink) 12%, transparent);
+}
+
+.crm-cargo-kind-badge.is-latest {
+  background: color-mix(in srgb, #ea580c 12%, transparent);
+  color: #c2410c;
+  border: 1px solid color-mix(in srgb, #ea580c 24%, transparent);
+}
+
+:root[data-theme="dark"] .crm-cargo-kind-badge.is-latest {
+  color: #fdba74;
+}
+
+.cloud-ledger-section.is-pickup-highlight {
+  border-color: color-mix(in srgb, #0d9488 28%, var(--ag-border));
+  background: color-mix(in srgb, #0d9488 3%, var(--ag-panel-solid));
+}
+
+.cloud-ledger-chip-item.is-pickup-row {
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.cloud-ledger-pickup-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.cloud-ledger-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}

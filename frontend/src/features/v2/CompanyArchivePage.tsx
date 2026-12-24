@@ -562,30 +562,55 @@ export function CompanyArchivePage({
                     <td className="col-cargo">
                       {hasStructuredCargo && cp ? (
                         <div className="crm-cargo-structured">
-                          <div className="crm-cargo-row-main">
-                            {cp.target_markets && (
-                              <span className="crm-cargo-tag is-market">{cp.target_markets}</span>
-                            )}
-                            {cp.preferred_channels && (
-                              <span className="crm-cargo-tag is-channel">
-                                {cp.preferred_channels}
-                              </span>
-                            )}
-                            {(cp.cargo_category || cp.typical_volume) && (
-                              <span className="crm-cargo-goods">
-                                {[cp.cargo_category, cp.typical_volume]
+                          {(cp.target_markets || cp.preferred_channels || cp.cargo_category || cp.typical_volume) && (
+                            <div className="crm-cargo-row-main">
+                              {co.latest_cargo_profile?.is_distinct_from_habitual && (
+                                <span className="crm-cargo-kind-badge is-habitual">常用</span>
+                              )}
+                              {cp.target_markets && (
+                                <span className="crm-cargo-tag is-market">{cp.target_markets}</span>
+                              )}
+                              {cp.preferred_channels && (
+                                <span className="crm-cargo-tag is-channel">
+                                  {cp.preferred_channels}
+                                </span>
+                              )}
+                              {(cp.cargo_category || cp.typical_volume) && (
+                                <span className="crm-cargo-goods">
+                                  {[cp.cargo_category, cp.typical_volume]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {co.latest_cargo_profile?.is_distinct_from_habitual &&
+                          (co.latest_cargo_profile.target_market ||
+                            co.latest_cargo_profile.channel ||
+                            co.latest_cargo_profile.cargo_summary ||
+                            co.latest_cargo_profile.quote_summary) ? (
+                            <div className="crm-cargo-row-sub is-latest-sub">
+                              <span className="crm-cargo-kind-badge is-latest">最新</span>
+                              <span className="crm-cargo-quote">
+                                {[
+                                  co.latest_cargo_profile.target_market,
+                                  co.latest_cargo_profile.channel,
+                                  co.latest_cargo_profile.cargo_summary,
+                                  co.latest_cargo_profile.quote_summary
+                                    ? `报价 ${co.latest_cargo_profile.quote_summary}`
+                                    : "",
+                                ]
                                   .filter(Boolean)
                                   .join(" · ")}
                               </span>
-                            )}
-                          </div>
-                          {cp.latest_quote_summary && (
+                            </div>
+                          ) : cp.latest_quote_summary ? (
                             <div className="crm-cargo-row-sub">
                               <span className="crm-cargo-quote">
                                 报价：{cp.latest_quote_summary}
                               </span>
                             </div>
-                          )}
+                          ) : null}
                         </div>
                       ) : fallbackCargo ? (
                         <span className="crm-cargo-summary" title={fallbackCargo}>

@@ -75,7 +75,7 @@ def choose_account_via_macos_dialog(
     candidates: list[dict[str, Any]],
     *,
     current_bound_wxid: str = "",
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Pop a native macOS `choose from list` dialog.
 
@@ -100,7 +100,8 @@ def choose_account_via_macos_dialog(
     prompt = "请选择要接入半托头程CRM的【工作微信】（请核对昵称与最近会话预览，切勿选择私人微信）："
     cmd = ["osascript", "-e", _CHOOSE_ACCOUNT_SCRIPT, prompt, labels[default_idx], *labels]
     try:
-        proc = runner(cmd, capture_output=True, text=True, timeout=180, check=False)
+        eff_runner = subprocess.run if runner is None else runner
+        proc = eff_runner(cmd, capture_output=True, text=True, timeout=180, check=False)
     except (OSError, subprocess.SubprocessError):
         return None, "unavailable"
 
@@ -125,7 +126,7 @@ def ask_rebind_purge_mode_macos_dialog(
     old_label: str,
     new_label: str,
     *,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> str:
     """When switching from an existing bound WeChat account to a different one, ask whether to keep or purge old chats.
 
@@ -138,7 +139,8 @@ def ask_rebind_purge_mode_macos_dialog(
     )
     cmd = ["osascript", "-e", _ASK_REBIND_MODE_SCRIPT, prompt]
     try:
-        proc = runner(cmd, capture_output=True, text=True, timeout=120, check=False)
+        eff_runner = subprocess.run if runner is None else runner
+        proc = eff_runner(cmd, capture_output=True, text=True, timeout=120, check=False)
     except (OSError, subprocess.SubprocessError):
         return "cancel"
     if proc.returncode != 0:
@@ -155,11 +157,12 @@ def show_macos_alert(
     title: str,
     message: str,
     *,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> bool:
     cmd = ["osascript", "-e", _ALERT_SCRIPT, _clean_single_line(title), str(message or "").strip()]
     try:
-        proc = runner(cmd, capture_output=True, text=True, timeout=60, check=False)
+        eff_runner = subprocess.run if runner is None else runner
+        proc = eff_runner(cmd, capture_output=True, text=True, timeout=60, check=False)
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
@@ -170,7 +173,7 @@ def send_macos_notification(
     subtitle: str,
     message: str,
     *,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> bool:
     cmd = [
         "osascript",
@@ -181,7 +184,8 @@ def send_macos_notification(
         _clean_single_line(message),
     ]
     try:
-        proc = runner(cmd, capture_output=True, text=True, timeout=10, check=False)
+        eff_runner = subprocess.run if runner is None else runner
+        proc = eff_runner(cmd, capture_output=True, text=True, timeout=10, check=False)
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

@@ -224,10 +224,17 @@ def test_macos_dialog_account_picker_escapes_special_nicknames_via_argv_and_fall
     chosen_cancel, st_cancel = choose_account_via_macos_dialog(candidates, runner=fake_runner_cancel)
     assert chosen_cancel is None and st_cancel == "cancelled"
 
-    # When osascript fails (e.g. headless SSH session), select_wechat_account_candidate falls back to TTY input_fn!
+    # When osascript fails (e.g. headless SSH session), select_wechat_account_candidate falls back to TTY input_fn
+    # without ever spawning real osascript on macOS!
+    patched_osascript_calls: list[list[str]] = []
+
+    def _fake_failing_osascript(cmd, **kw):
+        patched_osascript_calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no window server")
+
     monkeypatch.setattr(
         "wechat_agent.collector_daemon.macos_dialogs.subprocess.run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no window server"),
+        _fake_failing_osascript,
     )
     tty_prompts: list[str] = []
     picked_fallback = select_wechat_account_candidate(
@@ -236,6 +243,7 @@ def test_macos_dialog_account_picker_escapes_special_nicknames_via_argv_and_fall
         input_fn=lambda prompt: (tty_prompts.append(prompt) or "2"),
         output_fn=lambda _line: None,
     )
+    assert len(patched_osascript_calls) == 1
     assert picked_fallback["wxid"] == "wxid_work_02"
     assert len(tty_prompts) == 1
 
@@ -822,3 +830,382 @@ def test_review_fix_stop_managed_waits_for_menubar_exit_to_release_lock(tmp_path
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=3)
+
+
+def test_reinstall_without_closing_old_collector_stops_implicit_config_daemon(tmp_path: Path, monkeypatch):
+    import fcntl
+    import subprocess
+    import sys
+    from wechat_agent.collector_daemon import cli
+
+    home = tmp_path / ".wechat-agent-collector"
+    cfg_path = _write_sample_config(home / "config.json")
+    monkeypatch.setattr(cli, "DEFAULT_CONFIG_PATH", cfg_path)
+    lock_path = home / "collector.lock"
+
+    # Simulate an old collector daemon started WITHOUT `--config` (and even with missing collector.pid!)
+    child_code = (
+        "import fcntl, signal, sys, time\n"
+        f"fp = open({str(lock_path)!r}, 'a+')\n"
+        "fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+        "sys.stdout.write('ready\\n'); sys.stdout.flush()\n"
+        "while True:\n"
+        "    time.sleep(0.05)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code, "wechat_agent.collector_daemon.cli", "daemon", "--interval", "180"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        # Note: even without collector.pid or explicit --config flag, stop_managed must terminate it!
+        cli.stop_managed(cfg_path, None, include_menubar=True)
+
+        check_fp = open(lock_path, "a+", encoding="utf-8")
+        try:
+            fcntl.flock(check_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            check_fp.close()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=3)
+
+
+def test_multi_conversation_push_batching_and_scoped_seed_offline_signals_prevent_on2_hang(
+    tmp_path: Path, monkeypatch
+):
+    from contextlib import closing
+    import time
+    from fastapi.testclient import TestClient
+    import httpx
+
+    from wechat_agent.api.app import Services, create_app
+    from wechat_agent.cloud.ingest import register_or_update_collector
+    from wechat_agent.cloud.regions import CLOUD_SHARED_ACCOUNT_ID
+    from wechat_agent.collector_daemon.pusher import CollectorConfig, CollectorDaemon
+    from wechat_agent.config import Settings
+    from wechat_agent.storage.db import open_existing_db
+    from wechat_agent.v2 import rolling_engine
+    from wechat_agent.v2.companies_service import create_company
+
+    cloud_dir = tmp_path / "cloud_data"
+    app = create_app(Settings(data_dir=cloud_dir, run_mode="cloud"), Services(auto_run=True))
+    with TestClient(app):
+        pass
+
+    with closing(open_existing_db(app.state.database_path)) as conn:
+        # Pre-seed 30 unrelated companies to verify /push does NOT full-scan all 30 companies on every push!
+        for i in range(30):
+            cid = f"wxid_old_merchant_{i}"
+            conn.execute(
+                "INSERT INTO contacts(account_id, contact_id, remark, nickname, is_self, role, role_locked, identity_state) VALUES (?, ?, ?, ?, 0, 'merchant', 1, 'active')",
+                (CLOUD_SHARED_ACCOUNT_ID, cid, f"存量客户{i}", f"Old{i}"),
+            )
+            create_company(conn, CLOUD_SHARED_ACCOUNT_ID, f"存量公司{i}", primary_contact_id=cid, region="eu")
+        _, raw_token = register_or_update_collector(
+            conn,
+            collector_wxid="wxid_work_danil",
+            display_name="Danil77",
+            default_region="eu",
+            rotate_token=True,
+        )
+        conn.commit()
+    assert raw_token is not None
+
+    # Spy on seed_offline_company_signals to verify scoped parameters are passed
+    seed_calls: list[dict] = []
+    orig_seed = rolling_engine.seed_offline_company_signals
+
+    def spy_seed(conn, account_id, **kwargs):
+        seed_calls.append(dict(kwargs))
+        return orig_seed(conn, account_id, **kwargs)
+
+    monkeypatch.setattr(rolling_engine, "seed_offline_company_signals", spy_seed)
+
+    now_ts = int(time.time())
+    contacts = []
+    sessions = []
+    messages_by_chat = {}
+    for idx in range(25):
+        peer = f"wxid_small_peer_{idx}"
+        rem = "商家-德国新客李总" if idx == 0 else f"普通联系人{idx}"
+        contacts.append({"user_name": peer, "remark": rem, "nick_name": rem})
+        sessions.append({"username": peer, "display_name": rem})
+        messages_by_chat[peer] = [
+            {
+                "sort_seq": 1,
+                "server_id": 80000 + idx * 10 + 1,
+                "msg_type": 1,
+                "sub_type": 0,
+                "sender": peer,
+                "talker": peer,
+                "create_time": now_ts - 120,
+                "content": {"Text": "德国DTM2卡航50箱询价 EU-FH261223000188" if idx == 0 else f"短消息 {idx}"},
+                "status": 0,
+            },
+            {
+                "sort_seq": 2,
+                "server_id": 80000 + idx * 10 + 2,
+                "msg_type": 1,
+                "sub_type": 0,
+                "sender": peer,
+                "talker": peer,
+                "create_time": now_ts - 60,
+                "content": {"Text": f"补充消息 {idx}"},
+                "status": 0,
+            },
+        ]
+
+    push_http_calls = 0
+    asgi_transport = httpx.ASGITransport(app=app)
+
+    class CountingCloudTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal push_http_calls
+            if request.url.path == "/api/collector/v1/push":
+                push_http_calls += 1
+            return await asgi_transport.handle_async_request(request)
+
+    def wx_handler(request: httpx.Request) -> httpx.Response:
+        p = request.url.path
+        if p == "/api/v1/health":
+            return httpx.Response(200, json={"ready": True, "current_account": {"wxid": "wxid_work_danil", "name": "Danil77"}})
+        if p in ("/api/v1/contacts", "/api/v1/identity/contacts"):
+            return httpx.Response(200, json={"items": contacts, "paging": {"has_more": False}, "stats": {}})
+        if p == "/api/v1/sessions":
+            return httpx.Response(200, json={"items": sessions, "paging": {"has_more": False}, "stats": {}})
+        if p == "/api/v1/messages":
+            c = request.url.params.get("contact", "")
+            off = int(request.url.params.get("offset", "0"))
+            all_m = messages_by_chat.get(c, [])
+            sl = all_m[off : off + 200]
+            return httpx.Response(
+                200,
+                json={"items": sl, "paging": {"has_more": off + len(sl) < len(all_m), "total": len(all_m)}, "stats": {}},
+            )
+        return httpx.Response(200, json={"items": [], "paging": {"has_more": False}, "stats": {}})
+
+    cfg = CollectorConfig(
+        cloud_base_url="https://cloud.example.invalid",
+        collector_token=raw_token,
+        expected_wxid="wxid_work_danil",
+        state_db_path=tmp_path / "collector_state.sqlite3",
+        push_batch_size=200,
+    )
+    daemon = CollectorDaemon(
+        cfg,
+        cloud_transport=CountingCloudTransport(),
+        wx_transport=httpx.MockTransport(wx_handler),
+    )
+    res = asyncio.run(daemon.run_sync_cycle())
+    assert res["status"] == "ok"
+    assert res["pushed_messages"] == 50
+    # 25 small conversations (50 messages <= 200) MUST coalesce into 1 single push HTTP request (not 25)!
+    assert push_http_calls == 1
+    assert len(seed_calls) == 1
+    assert seed_calls[0].get("only_contact_ids") is not None
+
+    # And the explicit merchant remark contact + EU-FH order were still seeded immediately!
+    with closing(open_existing_db(app.state.database_path, readonly=True)) as conn:
+        order_cnt = conn.execute(
+            "SELECT COUNT(*) FROM company_shipments WHERE order_no = 'EU-FH261223000188'"
+        ).fetchone()[0]
+        assert order_cnt == 1
+
+
+def test_run_once_time_budget_streams_stderr_progress_and_install_sh_avoids_silent_capture(
+    tmp_path: Path, capsys
+):
+    import time
+    from fastapi.testclient import TestClient
+    import httpx
+
+    from wechat_agent.api.app import Services, create_app
+    from wechat_agent.cloud.ingest import register_or_update_collector
+    from wechat_agent.collector_daemon.pusher import CollectorConfig, CollectorDaemon
+    from wechat_agent.config import Settings
+    from wechat_agent.storage.db import open_existing_db
+    from contextlib import closing
+
+    app = create_app(
+        Settings(
+            data_dir=tmp_path / "cloud_data",
+            run_mode="cloud",
+            admin_init_username="admin",
+            admin_init_password="admin_password_123",
+            session_secret="budget-progress-secret-32-chars-ok",
+        ),
+        Services(auto_run=False),
+    )
+    with TestClient(app) as client:
+        assert client.post("/api/cloud/auth/login", json={"username": "admin", "password": "admin_password_123"}).status_code == 200
+        tok = client.get("/api/cloud/me/collector-onboarding").json()["bind_token"]
+        install_sh = client.get(f"/api/collector/v1/install.sh?token={tok}").text
+        # install.sh must NOT swallow stderr via `run-once 2>&1`, must bound initial foreground sync, and fast-timeout mirror!
+        assert 'run-once 2>&1' not in install_sh
+        assert "--max-seconds" in install_sh and "--progress" in install_sh
+        assert "--timeout 5 --retries 1" in install_sh
+
+    with closing(open_existing_db(app.state.database_path)) as conn:
+        _, raw_token = register_or_update_collector(
+            conn,
+            collector_wxid="wxid_work_danil",
+            display_name="Danil77",
+            default_region="eu",
+            rotate_token=True,
+        )
+        conn.commit()
+    assert raw_token is not None
+
+    now_ts = int(time.time())
+    sessions = [{"username": f"wxid_slow_{i}", "display_name": f"慢会话{i}"} for i in range(20)]
+
+    class SlowWxTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            p = request.url.path
+            if p == "/api/v1/health":
+                return httpx.Response(200, json={"ready": True, "current_account": {"wxid": "wxid_work_danil", "name": "Danil77"}})
+            if p == "/api/v1/sessions":
+                return httpx.Response(200, json={"items": sessions, "paging": {"has_more": False}, "stats": {}})
+            if p == "/api/v1/messages":
+                await asyncio.sleep(0.02)
+                c = request.url.params.get("contact", "")
+                off = int(request.url.params.get("offset", "0"))
+                if off > 0:
+                    return httpx.Response(200, json={"items": [], "paging": {"has_more": False, "total": 1}, "stats": {}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "items": [
+                            {
+                                "sort_seq": 1,
+                                "server_id": 99000 + abs(hash(c)) % 900,
+                                "msg_type": 1,
+                                "sub_type": 0,
+                                "sender": c,
+                                "talker": c,
+                                "create_time": now_ts - 30,
+                                "content": {"Text": "测试首扫限时分批"},
+                                "status": 0,
+                            }
+                        ],
+                        "paging": {"has_more": False, "total": 1},
+                        "stats": {},
+                    },
+                )
+            return httpx.Response(200, json={"items": [], "paging": {"has_more": False}, "stats": {}})
+
+    progress_lines: list[str] = []
+    cfg = CollectorConfig(
+        cloud_base_url="https://cloud.example.invalid",
+        collector_token=raw_token,
+        expected_wxid="wxid_work_danil",
+        state_db_path=tmp_path / "budget_state.sqlite3",
+    )
+    daemon = CollectorDaemon(cfg, cloud_transport=httpx.ASGITransport(app=app), wx_transport=SlowWxTransport())
+    res = asyncio.run(daemon.run_sync_cycle(time_budget_seconds=0.06, progress_cb=progress_lines.append))
+    assert res["status"] == "ok"
+    assert res.get("partial_initial_sync") is True
+    assert 1 <= res["scanned_conversations"] < 20
+    assert res["remaining_conversations"] == 20 - res["scanned_conversations"]
+    assert res["pushed_messages"] == res["scanned_conversations"]
+    assert len(progress_lines) >= 1
+
+
+def test_collector_cli_uninstall_and_menubar_show_dock_and_sop_docs(tmp_path: Path, monkeypatch):
+    import types
+    from wechat_agent.collector_daemon import cli, menubar
+
+    fake_home = tmp_path / "user_home"
+    col_home = fake_home / ".wechat-agent-collector"
+    la_dir = fake_home / "Library" / "LaunchAgents"
+    la_dir.mkdir(parents=True)
+    cfg_path = _write_sample_config(col_home / "config.json")
+
+    # 1. menubar --show-dock calls _show_macos_dock_icon instead of _hide_macos_dock_icon
+    dock_shown: list[int] = []
+    dock_hidden: list[int] = []
+
+    class FakeMenuItem:
+        def __init__(self, title: str, callback=None):
+            self.title = title
+            self.callback = callback
+
+        def set_callback(self, cb):
+            self.callback = cb
+
+    class FakeTimer:
+        def __init__(self, callback, interval):
+            pass
+
+        def start(self):
+            pass
+
+    class FakeApp:
+        def __init__(self, name: str, title: str = "", quit_button=None):
+            self.menu: list = []
+
+        def run(self):
+            for item in self.menu:
+                if isinstance(item, FakeMenuItem) and item.title == "退出状态栏图标":
+                    item.callback(item)
+                    break
+
+    fake_rumps = types.SimpleNamespace(
+        App=FakeApp,
+        MenuItem=FakeMenuItem,
+        Timer=FakeTimer,
+        separator="---",
+        quit_application=lambda: None,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "rumps", fake_rumps)
+    monkeypatch.setattr(menubar, "_show_macos_dock_icon", lambda: dock_shown.append(1), raising=False)
+    monkeypatch.setattr(menubar, "_hide_macos_dock_icon", lambda: dock_hidden.append(1))
+
+    rc_dock = cli.main(["--config", str(cfg_path), "menubar", "--show-dock"])
+    assert rc_dock == 0
+    assert dock_shown == [1]
+    assert dock_hidden == []
+
+    # 2. uninstall unloads & deletes LaunchAgent plists, stops managed processes, and removes .wechat-agent-collector without touching cloud
+    plist_names = (
+        "com.temucrm.wechat-collector-menubar.plist",
+        "com.temucrm.wechat-collector.plist",
+        "com.temucrm.wx-cli-serve.plist",
+    )
+    for pn in plist_names:
+        (la_dir / pn).write_text("<plist/>", encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    stopped_calls: list[tuple[Path, bool]] = []
+    launchctl_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        cli,
+        "stop_managed",
+        lambda cp, wx_bin=None, *, include_menubar=False: stopped_calls.append((Path(cp), include_menubar)),
+    )
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda cmd, **kw: launchctl_calls.append(list(cmd)),
+    )
+
+    rc_uninst = cli.main(["--config", str(cfg_path), "uninstall"])
+    assert rc_uninst == 0
+    assert stopped_calls == [(cfg_path, True)]
+    for pn in plist_names:
+        assert not (la_dir / pn).exists(), f"{pn} should be removed by uninstall"
+    assert not col_home.exists(), ".wechat-agent-collector directory should be removed by uninstall"
+
+    # 3. USER_GUIDE.md documents install, uninstall, enable, disable, and menu bar / Dock commands
+    repo_root = Path(__file__).resolve().parents[1]
+    ug = (repo_root / "docs/USER_GUIDE.md").read_text(encoding="utf-8")
+    for required_token in ("com.temucrm.wechat-collector.plist", "uninstall", "--show-dock", "launchctl"):
+        assert required_token in ug, f"docs/USER_GUIDE.md missing collector SOP token: {required_token}"
+    assert "输入备注名、昵称或群名下拉点选添加" not in ug

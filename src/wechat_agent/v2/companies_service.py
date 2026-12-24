@@ -22,6 +22,43 @@ from .privacy_purge import load_purged_contact_ids
 
 VALID_SHIPMENT_STATUSES = {"intent", "ordered", "external", "cancelled"}
 VALID_CHANNELS = {"", "海运", "班列", "卡航", "空派", "美森", "以星", "普船", "海卡"}
+
+_CHANNEL_SYNONYM_MAP = {
+    "铁运": "班列",
+    "铁路": "班列",
+    "中欧班列": "班列",
+    "铁派": "班列",
+    "空运": "空派",
+    "空卡": "空派",
+    "海派": "海运",
+    "快船": "美森",
+    "卡派": "卡航",
+    "中欧卡航": "卡航",
+}
+
+
+def normalize_shipment_channel(raw_ch: str | None) -> str:
+    s = (raw_ch or "").strip()
+    if not s:
+        return ""
+    if s in VALID_CHANNELS:
+        return s
+    if s in _CHANNEL_SYNONYM_MAP:
+        return _CHANNEL_SYNONYM_MAP[s]
+    for kw, target in (
+        ("美森", "美森"),
+        ("以星", "以星"),
+        ("海卡", "海卡"),
+        ("普船", "普船"),
+        ("卡航", "卡航"),
+        ("班列", "班列"),
+        ("铁", "班列"),
+        ("空", "空派"),
+        ("海", "海运"),
+    ):
+        if kw in s:
+            return target
+    return ""
 VALID_TODO_KINDS = {
     "icebreak",
     "reply_inquiry",
@@ -1313,6 +1350,7 @@ def create_or_update_shipment(
     event_date: str | None = None,
     status: str | None = None,
     order_no: str | None = None,
+    provider_name: str | None = None,
     channel: str | None = None,
     cargo_summary: str | None = None,
     target_warehouse: str | None = None,
@@ -1321,6 +1359,8 @@ def create_or_update_shipment(
     source: str = "manual",
     dedupe_key: str | None = None,
 ) -> dict[str, Any]:
+    if source != "manual" and channel is not None:
+        channel = normalize_shipment_channel(channel)
     if source != "manual" and cargo_summary is not None:
         cargo_summary = clean_shipment_cargo_summary(
             cargo_summary,
@@ -1367,11 +1407,13 @@ def create_or_update_shipment(
 
         if existing is not None:
             locks: dict[str, bool] = json.loads(existing["field_locks_json"] or "{}")
+            ex_keys = set(existing.keys())
             fields: dict[str, Any] = {
                 "shop_id": existing["shop_id"],
                 "event_date": existing["event_date"],
                 "status": existing["status"],
                 "order_no": existing["order_no"],
+                "provider_name": existing["provider_name"] if "provider_name" in ex_keys else "",
                 "channel": existing["channel"],
                 "cargo_summary": existing["cargo_summary"],
                 "target_warehouse": existing["target_warehouse"],
@@ -1382,6 +1424,7 @@ def create_or_update_shipment(
                 "event_date": event_date,
                 "status": status,
                 "order_no": order_no,
+                "provider_name": provider_name,
                 "channel": channel,
                 "cargo_summary": cargo_summary,
                 "target_warehouse": target_warehouse,
@@ -1396,7 +1439,8 @@ def create_or_update_shipment(
                 if k == "channel" and cleaned_v not in VALID_CHANNELS:
                     raise ValueError("invalid_channel")
                 if source == "manual":
-                    if cleaned_v != existing[k]:
+                    prev_k_val = existing[k] if k in ex_keys else ""
+                    if cleaned_v != prev_k_val:
                         locks[k] = True
                     fields[k] = cleaned_v
                 elif not locks.get(k):
@@ -1408,7 +1452,7 @@ def create_or_update_shipment(
             conn.execute(
                 """
                 UPDATE company_shipments SET
-                    shop_id = ?, event_date = ?, status = ?, order_no = ?, channel = ?,
+                    shop_id = ?, event_date = ?, status = ?, order_no = ?, provider_name = ?, channel = ?,
                     cargo_summary = ?, target_warehouse = ?, quote_note = ?,
                     evidence_msg_ids = ?, field_locks_json = ?, updated_at = ?
                 WHERE shipment_id = ?
@@ -1418,6 +1462,7 @@ def create_or_update_shipment(
                     fields["event_date"],
                     fields["status"],
                     fields["order_no"],
+                    fields["provider_name"],
                     fields["channel"],
                     fields["cargo_summary"],
                     fields["target_warehouse"],
@@ -1443,12 +1488,14 @@ def create_or_update_shipment(
                 final_status = "ordered"
             final_date = (event_date or "").strip() or beijing_today().isoformat()
             final_dk = (dedupe_key or "").strip() or (f"order:{final_order}" if final_order else f"manual:{final_id}")
+            final_provider = (provider_name or "").strip()[:48]
             locks = (
                 {k: True for k, v in {
                     "shop_id": shop_id,
                     "event_date": event_date,
                     "status": final_status,
                     "order_no": final_order,
+                    "provider_name": final_provider,
                     "channel": final_channel,
                     "cargo_summary": cargo_summary,
                     "target_warehouse": target_warehouse,
@@ -1461,10 +1508,10 @@ def create_or_update_shipment(
                 """
                 INSERT INTO company_shipments (
                     shipment_id, account_id, company_id, shop_id, event_date,
-                    status, order_no, channel, cargo_summary, target_warehouse,
+                    status, order_no, provider_name, channel, cargo_summary, target_warehouse,
                     quote_note, evidence_msg_ids, source, dedupe_key, field_locks_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     final_id,
@@ -1474,6 +1521,7 @@ def create_or_update_shipment(
                     final_date,
                     final_status,
                     final_order,
+                    final_provider,
                     final_channel,
                     (cargo_summary or "").strip(),
                     (target_warehouse or "").strip(),
@@ -1499,17 +1547,23 @@ def create_or_update_shipment(
                 (now, account_id, company_id),
             )
 
+        from .memory_ledger import sync_shipments_into_memory_ledger
+        sync_shipments_into_memory_ledger(conn, account_id, company_id, persist=True)
+
     row = conn.execute("SELECT * FROM company_shipments WHERE shipment_id = ?", (final_id,)).fetchone()
     return _serialize_shipment(conn, account_id, row)
 
 
 def delete_company_shipment(conn: sqlite3.Connection, account_id: str, company_id: str, shipment_id: str) -> None:
+    from .memory_ledger import sync_shipments_into_memory_ledger
+
     with atomic_transaction(conn):
         _ensure_company_exists(conn, account_id, company_id)
         conn.execute(
             "DELETE FROM company_shipments WHERE account_id = ? AND company_id = ? AND shipment_id = ?",
             (account_id, company_id, shipment_id),
         )
+        sync_shipments_into_memory_ledger(conn, account_id, company_id, persist=True)
 
 
 def create_company_todo(
@@ -2112,12 +2166,13 @@ def merge_companies(
                 conn.execute(
                     """UPDATE company_shipments SET
                         status = ?, order_no = ?, shop_id = COALESCE(NULLIF(shop_id, ''), ?),
+                        provider_name = COALESCE(NULLIF(provider_name, ''), ?),
                         channel = COALESCE(NULLIF(channel, ''), ?),
                         target_warehouse = COALESCE(NULLIF(target_warehouse, ''), ?),
                         quote_note = COALESCE(NULLIF(quote_note, ''), ?),
                         evidence_msg_ids = ?, updated_at = ?
                        WHERE shipment_id = ?""",
-                    (merged_st, merged_ord, sh["shop_id"], sh["channel"], sh["target_warehouse"], sh["quote_note"], json.dumps(merged_ev, ensure_ascii=False), now, tgt_sh["shipment_id"]),
+                    (merged_st, merged_ord, sh["shop_id"], sh["provider_name"] if "provider_name" in sh.keys() else "", sh["channel"], sh["target_warehouse"], sh["quote_note"], json.dumps(merged_ev, ensure_ascii=False), now, tgt_sh["shipment_id"]),
                 )
                 conn.execute("DELETE FROM company_shipments WHERE shipment_id = ?", (sh["shipment_id"],))
             else:
@@ -2418,6 +2473,7 @@ def _serialize_shipment(conn: sqlite3.Connection, account_id: str, row: sqlite3.
         "event_date": row["event_date"],
         "status": row["status"],
         "order_no": row["order_no"],
+        "provider_name": (row["provider_name"] if "provider_name" in row.keys() else "") or "",
         "channel": row["channel"],
         "cargo_summary": row["cargo_summary"],
         "target_warehouse": row["target_warehouse"],
@@ -2554,6 +2610,8 @@ def update_company_memory_doc(
     account_id: str,
     company_id: str,
     *,
+    pickup_locations: list[str] | None = None,
+    preferred_providers: list[dict[str, Any]] | None = None,
     cargo_traits: list[str] | None = None,
     operation_constraints: list[str] | None = None,
     contact_roles: list[dict[str, Any]] | None = None,
@@ -2565,6 +2623,7 @@ def update_company_memory_doc(
 ) -> dict[str, Any]:
     from .memory_ledger import (
         ContactRoleEntry,
+        ProviderPreferenceEntry,
         QuoteMatrixEntry,
         RecentOutcomeEntry,
         compact_memory_doc,
@@ -2583,6 +2642,10 @@ def update_company_memory_doc(
             ).fetchall()
         }
         doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True)
+        if pickup_locations is not None:
+            doc.profile.pickup_locations = [str(x).strip()[:120] for x in pickup_locations if str(x).strip()]
+        if preferred_providers is not None:
+            doc.profile.preferred_providers = [ProviderPreferenceEntry.model_validate(x) for x in preferred_providers]
         if cargo_traits is not None:
             doc.profile.cargo_traits = [str(x).strip()[:48] for x in cargo_traits if str(x).strip()]
         if operation_constraints is not None:
@@ -2716,6 +2779,39 @@ def list_companies(
             }
         )
 
+    def _strip_qty_prefix_for_habitual_cat(raw_cargo: str) -> str:
+        s = clean_cargo_value(raw_cargo, 60)
+        if not s:
+            return ""
+        s = re.sub(
+            r"^(?:\d+(?:\.\d+)?\s*(?:箱|件|托|方|CBM|cbm|KG|kg|吨|票|柜|GP|HQ)[\s/·,+]*)+",
+            "",
+            s,
+        ).strip(" ·,/+-")
+        s = re.sub(
+            r"(?:\s+\d+(?:\.\d+)?\s*(?:箱|件|托|方|CBM|cbm|KG|kg|吨))+$",
+            "",
+            s,
+        ).strip(" ·,/+-")
+        return s[:32]
+
+    def _merge_ranked_tokens(freq_map: dict[str, int], base_str: str, *, max_items: int = 3) -> str:
+        ranked = [k for k, _ in sorted(freq_map.items(), key=lambda kv: (-kv[1], kv[0])) if k]
+        existing = [
+            seg.strip()
+            for seg in re.split(r"\s*[/｜|、,，]\s*", (base_str or "").strip())
+            if seg.strip()
+        ]
+        merged: list[str] = []
+        for cand in [*ranked, *existing]:
+            if not cand:
+                continue
+            if not any(cand in m or m in cand for m in merged):
+                merged.append(cand)
+            if len(merged) >= max_items:
+                break
+        return " / ".join(merged)[:80]
+
     ship_stats_by_co: dict[str, dict[str, Any]] = {}
     for r in conn.execute(
         """
@@ -2728,21 +2824,52 @@ def list_companies(
     ).fetchall():
         st = ship_stats_by_co.setdefault(
             r["company_id"],
-            {"ordered": 0, "intent": 0, "total": 0, "latest_summary": "", "latest_detail": "", "latest_warehouse": "", "latest_channel": "", "latest_cargo": "", "latest_quote": "", "order_nos": []},
+            {
+                "ordered": 0,
+                "intent": 0,
+                "total": 0,
+                "latest_summary": "",
+                "latest_detail": "",
+                "latest_warehouse": "",
+                "latest_channel": "",
+                "latest_cargo": "",
+                "latest_quote": "",
+                "latest_event_date": "",
+                "latest_status": "",
+                "market_freq": {},
+                "channel_freq": {},
+                "category_freq": {},
+                "order_nos": [],
+            },
         )
         st["total"] += 1
+        weight = 2 if r["status"] == "ordered" else 1
         if r["status"] == "ordered":
             st["ordered"] += 1
         elif r["status"] == "intent":
             st["intent"] += 1
-        if r["status"] != "cancelled" and not st["latest_summary"] and (r["cargo_summary"] or r["channel"] or r["target_warehouse"] or r["quote_note"]):
-            parts = [p for p in (r["channel"], r["target_warehouse"], r["cargo_summary"], r["quote_note"]) if p]
-            st["latest_summary"] = f"{r['channel'] + ' · ' if r['channel'] else ''}{r['cargo_summary'] or r['target_warehouse']}"
-            st["latest_detail"] = " · ".join(parts)
-            st["latest_warehouse"] = str(r["target_warehouse"] or "")
-            st["latest_channel"] = str(r["channel"] or "")
-            st["latest_cargo"] = str(r["cargo_summary"] or "")
-            st["latest_quote"] = str(r["quote_note"] or "")
+        if r["status"] != "cancelled":
+            wh_raw = str(r["target_warehouse"] or "").strip()
+            if wh_raw:
+                inferred_mkt = extract_structured_cargo_from_text("", ship_warehouse=wh_raw).get("target_markets") or wh_raw
+                for mk_tok in [x.strip() for x in re.split(r"\s*[/、,，]\s*", inferred_mkt) if x.strip()]:
+                    st["market_freq"][mk_tok] = st["market_freq"].get(mk_tok, 0) + weight
+            ch_raw = str(r["channel"] or "").strip()
+            if ch_raw:
+                st["channel_freq"][ch_raw] = st["channel_freq"].get(ch_raw, 0) + weight
+            cat_tok = _strip_qty_prefix_for_habitual_cat(str(r["cargo_summary"] or ""))
+            if cat_tok:
+                st["category_freq"][cat_tok] = st["category_freq"].get(cat_tok, 0) + weight
+            if not st["latest_summary"] and (r["cargo_summary"] or r["channel"] or r["target_warehouse"] or r["quote_note"]):
+                parts = [p for p in (r["channel"], r["target_warehouse"], r["cargo_summary"], r["quote_note"]) if p]
+                st["latest_summary"] = f"{r['channel'] + ' · ' if r['channel'] else ''}{r['cargo_summary'] or r['target_warehouse']}"
+                st["latest_detail"] = " · ".join(parts)
+                st["latest_warehouse"] = wh_raw
+                st["latest_channel"] = ch_raw
+                st["latest_cargo"] = str(r["cargo_summary"] or "")
+                st["latest_quote"] = str(r["quote_note"] or "")
+                st["latest_event_date"] = str(r["event_date"] or "")
+                st["latest_status"] = str(r["status"] or "")
         if r["order_no"]:
             st["order_nos"].append(r["order_no"])
 
@@ -2773,7 +2900,7 @@ def list_companies(
 
         c_list = contacts_by_co.get(cid, [])
         s_list = shops_by_co.get(cid, [])
-        sh_stat = ship_stats_by_co.get(cid, {"ordered": 0, "intent": 0, "total": 0, "latest_summary": "", "latest_detail": "", "latest_warehouse": "", "latest_channel": "", "latest_cargo": "", "latest_quote": "", "order_nos": []})
+        sh_stat = ship_stats_by_co.get(cid, {"ordered": 0, "intent": 0, "total": 0, "latest_summary": "", "latest_detail": "", "latest_warehouse": "", "latest_channel": "", "latest_cargo": "", "latest_quote": "", "latest_event_date": "", "latest_status": "", "market_freq": {}, "channel_freq": {}, "category_freq": {}, "order_nos": []})
         t_list = todos_by_co.get(cid, [])
 
         primary_cid = co["primary_contact_id"]
@@ -2801,6 +2928,49 @@ def list_companies(
         cargo_profile = {
             k: stored_profile[k] if cargo_locks.get(k) else (stored_profile[k] or inferred_profile[k])
             for k in CARGO_PROFILE_KEYS
+        }
+        # Aggregate habitual ('常用') markets, channels, and categories from historical shipments so a single new inquiry never hides long-term core routes/goods
+        if not cargo_locks.get("target_markets") and sh_stat.get("market_freq"):
+            cargo_profile["target_markets"] = _merge_ranked_tokens(
+                sh_stat["market_freq"], cargo_profile["target_markets"], max_items=3
+            )
+        if not cargo_locks.get("preferred_channels") and sh_stat.get("channel_freq"):
+            cargo_profile["preferred_channels"] = _merge_ranked_tokens(
+                sh_stat["channel_freq"], cargo_profile["preferred_channels"], max_items=3
+            )
+        is_hist_init = bool(co["history_initialized"]) if "history_initialized" in co_col_keys else False
+        if not cargo_locks.get("cargo_category") and (not is_hist_init or not stored_profile["cargo_category"]) and sh_stat.get("category_freq") and (sh_stat["ordered"] > 0 or sh_stat["total"] >= 2):
+            cargo_profile["cargo_category"] = _merge_ranked_tokens(
+                sh_stat["category_freq"], cargo_profile["cargo_category"], max_items=2
+            )
+
+        latest_mkt_val = clean_cargo_value(sh_stat.get("latest_warehouse", ""), 48)
+        latest_ch_val = clean_cargo_value(sh_stat.get("latest_channel", ""), 32)
+        latest_cg_val = clean_cargo_value(sh_stat.get("latest_cargo", ""), 64)
+        latest_qt_val = clean_cargo_value(
+            sh_stat.get("latest_quote", "") or cargo_profile["latest_quote_summary"], 80
+        )
+        hab_goods_str = " · ".join(
+            x for x in (cargo_profile["cargo_category"], cargo_profile["typical_volume"]) if x
+        )
+        has_any_latest = bool(latest_mkt_val or latest_ch_val or latest_cg_val or latest_qt_val)
+        is_latest_distinct = bool(
+            has_any_latest
+            and (
+                (latest_mkt_val and latest_mkt_val != cargo_profile["target_markets"])
+                or (latest_ch_val and latest_ch_val != cargo_profile["preferred_channels"])
+                or (latest_cg_val and latest_cg_val != hab_goods_str and latest_cg_val != cargo_profile["cargo_category"])
+                or bool(latest_qt_val)
+            )
+        )
+        latest_cargo_profile = {
+            "event_date": str(sh_stat.get("latest_event_date") or ""),
+            "status": str(sh_stat.get("latest_status") or ""),
+            "target_market": latest_mkt_val,
+            "channel": latest_ch_val,
+            "cargo_summary": latest_cg_val,
+            "quote_summary": latest_qt_val,
+            "is_distinct_from_habitual": is_latest_distinct,
         }
 
         cargo_segments: list[str] = [
@@ -2876,6 +3046,7 @@ def list_companies(
                 "stage_locked": bool(co["stage_locked"]),
                 "rolling_memory": mem_txt,
                 "cargo_profile": cargo_profile,
+                "latest_cargo_profile": latest_cargo_profile,
                 "blocker_type": blocker_type_val,
                 "blocker_label": blocker_label_val,
                 "blocker_note": blocker_note_val,

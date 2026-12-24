@@ -491,6 +491,14 @@ def admin_get_blacklist(request: Request, _admin: CloudUser = Depends(require_cl
         return list_cloud_blacklist(conn)
 
 
+@router.get("/api/cloud/admin/blacklist/overview")
+def admin_get_blacklist_overview(request: Request, admin: CloudUser = Depends(require_cloud_admin)):
+    from ..cloud.blacklist import list_admin_blacklist_overview
+
+    with closing(open_existing_db(request.app.state.database_path, readonly=True)) as conn:
+        return list_admin_blacklist_overview(conn, admin.user_id)
+
+
 @router.post("/api/cloud/admin/blacklist", status_code=201)
 def admin_add_blacklist(
     request: Request,
@@ -525,9 +533,23 @@ def admin_remove_blacklist(
 
     with closing(open_existing_db(request.app.state.database_path)) as conn:
         try:
-            res = remove_from_cloud_blacklist(conn, entry_id, actor=admin.display_name)
+            res = remove_from_cloud_blacklist(
+                conn,
+                entry_id,
+                actor=admin.display_name,
+                actor_user_id=admin.user_id,
+            )
         except KeyError:
             return JSONResponse(status_code=404, content={"code": "blacklist_entry_not_found", "message": "黑名单条目不存在", "details": {}})
+        except PermissionError:
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "code": "forbidden_other_member_blacklist",
+                    "message": "成员个人同步黑名单受隐私保护，管理员不可恢复他人条目",
+                    "details": {},
+                },
+            )
     return res
 
 

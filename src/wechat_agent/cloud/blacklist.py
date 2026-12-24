@@ -174,23 +174,63 @@ def add_to_cloud_blacklist(
 
     now = _utc_now()
     with atomic_transaction(conn):
-        existing = conn.execute(
-            """
-            SELECT * FROM sync_blacklist
-            WHERE target_type = ? AND target_id = ? AND match_name = ? AND scope_collector_wxid = ?
-            LIMIT 1
-            """,
-            (ttype, tid, mname, scope),
-        ).fetchone()
+        if tid and not mname:
+            if ttype == "group":
+                gr = conn.execute(
+                    "SELECT title FROM conversations WHERE account_id = ? AND conversation_id = ? LIMIT 1",
+                    (CLOUD_SHARED_ACCOUNT_ID, tid),
+                ).fetchone()
+                if gr and str(gr["title"] or "").strip():
+                    mname = str(gr["title"]).strip()
+            else:
+                ct = conn.execute(
+                    "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ? LIMIT 1",
+                    (CLOUD_SHARED_ACCOUNT_ID, tid),
+                ).fetchone()
+                if ct:
+                    mname = (
+                        str(ct["custom_remark"] or "").strip()
+                        or str(ct["remark"] or "").strip()
+                        or str(ct["nickname"] or "").strip()
+                    )
+                if not mname:
+                    cr = conn.execute(
+                        "SELECT remark, nickname FROM contact_collector_remarks WHERE contact_id = ? ORDER BY CASE WHEN TRIM(COALESCE(remark, '')) != '' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+                        (tid,),
+                    ).fetchone()
+                    if cr:
+                        mname = str(cr["remark"] or "").strip() or str(cr["nickname"] or "").strip()
+        if tid:
+            existing = conn.execute(
+                """
+                SELECT * FROM sync_blacklist
+                WHERE target_type = ? AND target_id = ? AND scope_collector_wxid = ?
+                LIMIT 1
+                """,
+                (ttype, tid, scope),
+            ).fetchone()
+        else:
+            existing = conn.execute(
+                """
+                SELECT * FROM sync_blacklist
+                WHERE target_type = ? AND target_id = '' AND match_name = ? AND scope_collector_wxid = ?
+                LIMIT 1
+                """,
+                (ttype, mname, scope),
+            ).fetchone()
         if existing is not None:
             entry_id = str(existing["entry_id"])
             conn.execute(
                 """
                 UPDATE sync_blacklist
-                SET active = 1, reason = COALESCE(NULLIF(?, ''), reason), updated_by = ?, updated_at = ?
+                SET active = 1,
+                    match_name = COALESCE(NULLIF(?, ''), match_name),
+                    reason = COALESCE(NULLIF(?, ''), reason),
+                    updated_by = ?,
+                    updated_at = ?
                 WHERE entry_id = ?
                 """,
-                (reason.strip(), actor.strip(), now, entry_id),
+                (mname, reason.strip(), actor.strip(), now, entry_id),
             )
         else:
             entry_id = f"bl_{uuid.uuid4().hex[:12]}"
@@ -273,25 +313,51 @@ def remove_from_cloud_blacklist(
     entry_id: str,
     *,
     actor: str = "",
+    actor_user_id: str | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
     with atomic_transaction(conn):
         row = conn.execute("SELECT * FROM sync_blacklist WHERE entry_id = ?", (entry_id,)).fetchone()
         if row is None:
             raise KeyError("blacklist_entry_not_found")
-        conn.execute(
-            "UPDATE sync_blacklist SET active = 0, updated_by = ?, updated_at = ? WHERE entry_id = ?",
-            (actor.strip(), now, entry_id),
-        )
         tid = str(row["target_id"] or "").strip()
         ttype = str(row["target_type"])
+        mname = str(row["match_name"] or "").strip()
         scope = str(row["scope_collector_wxid"] or "*")
+        if actor_user_id is not None and scope != "*":
+            uid_clean = actor_user_id.strip()
+            own_cols = _user_owned_collector_wxids(conn, uid_clean) if uid_clean else []
+            allowed_personal = {f"user:{uid_clean}", *own_cols} if uid_clean else set()
+            if scope not in allowed_personal:
+                raise PermissionError("forbidden_other_member_blacklist")
+            sc_list = sorted(allowed_personal)
+            sc_ph = ",".join("?" for _ in sc_list)
+            if tid:
+                conn.execute(
+                    f"UPDATE sync_blacklist SET active = 0, updated_by = ?, updated_at = ? WHERE target_type = ? AND target_id = ? AND scope_collector_wxid IN ({sc_ph})",
+                    [actor.strip(), now, ttype, tid, *sc_list],
+                )
+            else:
+                conn.execute(
+                    f"UPDATE sync_blacklist SET active = 0, updated_by = ?, updated_at = ? WHERE target_type = ? AND target_id = '' AND match_name = ? AND scope_collector_wxid IN ({sc_ph})",
+                    [actor.strip(), now, ttype, mname, *sc_list],
+                )
+        else:
+            conn.execute(
+                "UPDATE sync_blacklist SET active = 0, updated_by = ?, updated_at = ? WHERE entry_id = ?",
+                (actor.strip(), now, entry_id),
+            )
 
         if tid and ttype == "contact":
-            conn.execute(
-                "DELETE FROM purged_contacts WHERE account_id = ? AND contact_id = ?",
-                (CLOUD_SHARED_ACCOUNT_ID, tid),
-            )
+            has_active_global = conn.execute(
+                "SELECT 1 FROM sync_blacklist WHERE target_type = 'contact' AND target_id = ? AND scope_collector_wxid = '*' AND active = 1 LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if has_active_global is None:
+                conn.execute(
+                    "DELETE FROM purged_contacts WHERE account_id = ? AND contact_id = ?",
+                    (CLOUD_SHARED_ACCOUNT_ID, tid),
+                )
 
         resync_created = 0
         if tid:
@@ -299,6 +365,16 @@ def remove_from_cloud_blacklist(
                 col_wxids = [
                     str(r["collector_wxid"])
                     for r in conn.execute("SELECT collector_wxid FROM collector_accounts WHERE enabled = 1").fetchall()
+                ]
+            elif actor_user_id is not None:
+                uid_clean = actor_user_id.strip()
+                col_wxids = [
+                    cwx
+                    for cwx in _user_owned_collector_wxids(conn, uid_clean)
+                    if conn.execute(
+                        "SELECT 1 FROM collector_accounts WHERE collector_wxid = ? AND enabled = 1",
+                        (cwx,),
+                    ).fetchone()
                 ]
             elif scope.startswith("user:"):
                 uid_part = scope[len("user:") :].strip()
@@ -1077,19 +1153,34 @@ def remove_personal_blacklist_entry(
         mname = str(row["match_name"] or "").strip()
         sc_list = sorted(allowed_scopes)
         sc_ph = ",".join("?" for _ in sc_list)
-        conn.execute(
-            f"""
-            UPDATE sync_blacklist
-            SET active = 0, updated_by = ?, updated_at = ?
-            WHERE target_type = ? AND target_id = ? AND match_name = ? AND scope_collector_wxid IN ({sc_ph})
-            """,
-            [f"user:{uid}", now, ttype, tid, mname, *sc_list],
-        )
-        if tid and ttype == "contact":
+        if tid:
             conn.execute(
-                "DELETE FROM purged_contacts WHERE account_id = ? AND contact_id = ?",
-                (CLOUD_SHARED_ACCOUNT_ID, tid),
+                f"""
+                UPDATE sync_blacklist
+                SET active = 0, updated_by = ?, updated_at = ?
+                WHERE target_type = ? AND target_id = ? AND scope_collector_wxid IN ({sc_ph})
+                """,
+                [f"user:{uid}", now, ttype, tid, *sc_list],
             )
+        else:
+            conn.execute(
+                f"""
+                UPDATE sync_blacklist
+                SET active = 0, updated_by = ?, updated_at = ?
+                WHERE target_type = ? AND target_id = '' AND match_name = ? AND scope_collector_wxid IN ({sc_ph})
+                """,
+                [f"user:{uid}", now, ttype, mname, *sc_list],
+            )
+        if tid and ttype == "contact":
+            has_active_global = conn.execute(
+                "SELECT 1 FROM sync_blacklist WHERE target_type = 'contact' AND target_id = ? AND scope_collector_wxid = '*' AND active = 1 LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if has_active_global is None:
+                conn.execute(
+                    "DELETE FROM purged_contacts WHERE account_id = ? AND contact_id = ?",
+                    (CLOUD_SHARED_ACCOUNT_ID, tid),
+                )
         resync_created = 0
         if tid and my_cols:
             for cwx in my_cols:
@@ -1115,3 +1206,308 @@ def remove_personal_blacklist_entry(
         ver = _bump_policy_version(conn, now)
     return {"ok": True, "policy_version": ver, "resync_tasks_created": resync_created}
 
+
+
+def mask_private_wxid(target_id: str) -> str:
+    tid = (target_id or "").strip()
+    if not tid:
+        return ""
+    if tid.endswith("@chatroom"):
+        prefix = tid[: -len("@chatroom")]
+        if len(prefix) <= 4:
+            return "***@chatroom"
+        return f"{prefix[:2]}***{prefix[-2:]}@chatroom"
+    if tid.lower().startswith("wxid_"):
+        rest = tid[5:]
+        if len(rest) <= 4:
+            return "wxid_***"
+        return f"{tid[:5]}{rest[:2]}***{rest[-2:]}"
+    if len(tid) <= 4:
+        return f"{tid[0]}***" if tid else "***"
+    return f"{tid[:2]}***{tid[-2:]}"
+
+
+def mask_private_label(text: str) -> str:
+    s = (text or "").strip()
+    if not s:
+        return "已脱敏联系人"
+    if s.lower().startswith("wxid_") or s.endswith("@chatroom"):
+        return mask_private_wxid(s)
+    if re.fullmatch(r"[A-Za-z0-9_.-]{8,}", s):
+        return mask_private_wxid(s)
+    if len(s) == 1:
+        return "*"
+    if len(s) == 2:
+        return f"{s[0]}*"
+    return f"{s[0]}**"
+
+
+def contact_ids_on_collectors(
+    conn: sqlite3.Connection,
+    account_id: str,
+    collector_wxids: set[str] | list[str],
+) -> set[str]:
+    cols = [c.strip() for c in collector_wxids if c and c.strip()]
+    if not cols:
+        return set()
+    ph = ",".join("?" for _ in cols)
+    owned: set[str] = set()
+    for r in conn.execute(
+        f"SELECT DISTINCT contact_id FROM contact_collector_remarks WHERE collector_wxid IN ({ph})",
+        cols,
+    ).fetchall():
+        if r[0]:
+            owned.add(str(r[0]))
+    for r in conn.execute(
+        f"SELECT DISTINCT peer_contact_id FROM conversations WHERE account_id = ? AND kind = 'private' AND peer_contact_id IS NOT NULL AND collector_wxid IN ({ph})",
+        [account_id, *cols],
+    ).fetchall():
+        if r[0]:
+            owned.add(str(r[0]))
+    for r in conn.execute(
+        f"""
+        SELECT DISTINCT m.contact_id
+        FROM conversation_collectors cc
+        JOIN members m ON m.account_id = cc.account_id AND m.conversation_id = cc.conversation_id
+        WHERE cc.account_id = ? AND cc.collector_wxid IN ({ph})
+        """,
+        [account_id, *cols],
+    ).fetchall():
+        if r[0]:
+            owned.add(str(r[0]))
+    try:
+        for r in conn.execute(
+            f"SELECT DISTINCT sender_id FROM messages WHERE account_id = ? AND sender_id IS NOT NULL AND ingested_by_wxid IN ({ph})",
+            [account_id, *cols],
+        ).fetchall():
+            if r[0]:
+                owned.add(str(r[0]))
+    except sqlite3.OperationalError:
+        pass
+    return owned
+
+
+def _resolve_blacklist_display_name(
+    conn: sqlite3.Connection,
+    *,
+    target_type: str,
+    target_id: str,
+    match_name: str,
+    collector_wxids: list[str] | None = None,
+) -> str:
+    resolved_name = (match_name or "").strip()
+    tid = (target_id or "").strip()
+    if not resolved_name and tid:
+        if target_type == "group" or tid.endswith("@chatroom"):
+            gr = conn.execute(
+                "SELECT title FROM conversations WHERE account_id = ? AND conversation_id = ? LIMIT 1",
+                (CLOUD_SHARED_ACCOUNT_ID, tid),
+            ).fetchone()
+            if gr and str(gr["title"] or "").strip():
+                resolved_name = str(gr["title"]).strip()
+        else:
+            cols = [c for c in (collector_wxids or []) if c]
+            if cols:
+                cph = ",".join("?" for _ in cols)
+                cr = conn.execute(
+                    f"""
+                    SELECT remark, nickname FROM contact_collector_remarks
+                    WHERE collector_wxid IN ({cph}) AND contact_id = ?
+                    ORDER BY CASE WHEN TRIM(COALESCE(remark, '')) != '' THEN 0 ELSE 1 END, updated_at DESC
+                    LIMIT 1
+                    """,
+                    [*cols, tid],
+                ).fetchone()
+                if cr:
+                    resolved_name = str(cr["remark"] or "").strip() or str(cr["nickname"] or "").strip()
+            if not resolved_name:
+                ct = conn.execute(
+                    "SELECT custom_remark, remark, nickname FROM contacts WHERE account_id = ? AND contact_id = ? LIMIT 1",
+                    (CLOUD_SHARED_ACCOUNT_ID, tid),
+                ).fetchone()
+                if ct:
+                    resolved_name = (
+                        str(ct["custom_remark"] or "").strip()
+                        or str(ct["remark"] or "").strip()
+                        or str(ct["nickname"] or "").strip()
+                    )
+    return _clean_contact_label(resolved_name, tid)
+
+
+def list_admin_blacklist_overview(
+    conn: sqlite3.Connection,
+    admin_user_id: str,
+) -> dict[str, Any]:
+    adm_uid = (admin_user_id or "").strip()
+    ver_row = conn.execute(
+        "SELECT int_value FROM cloud_meta WHERE meta_key = 'blacklist_policy_version'"
+    ).fetchone()
+    policy_version = int(ver_row["int_value"]) if ver_row else 1
+
+    users_by_id: dict[str, dict[str, Any]] = {}
+    for ur in conn.execute(
+        "SELECT user_id, username, display_name, role, active FROM cloud_users"
+    ).fetchall():
+        users_by_id[str(ur["user_id"])] = dict(ur)
+
+    cols_by_wxid: dict[str, dict[str, Any]] = {}
+    cols_by_uid: dict[str, list[str]] = {}
+    for cr in conn.execute(
+        "SELECT collector_wxid, display_name, owner_user_id, enabled FROM collector_accounts ORDER BY created_at ASC"
+    ).fetchall():
+        cwx = str(cr["collector_wxid"])
+        cols_by_wxid[cwx] = dict(cr)
+        ouid = str(cr["owner_user_id"] or "").strip()
+        if ouid:
+            cols_by_uid.setdefault(ouid, []).append(cwx)
+
+    rows = conn.execute(
+        """
+        SELECT b.*,
+               (
+                   SELECT COUNT(*) FROM collector_resync_tasks r
+                   WHERE r.target_id = b.target_id AND b.target_id != '' AND r.status = 'pending'
+               ) AS pending_resync_count
+        FROM sync_blacklist b
+        WHERE b.active = 1
+        ORDER BY b.updated_at DESC, b.created_at DESC
+        """
+    ).fetchall()
+
+    global_items: list[dict[str, Any]] = []
+    grouped_raw: dict[str, dict[str, Any]] = {}
+
+    for r in rows:
+        d = dict(r)
+        scope = str(d.get("scope_collector_wxid") or "*").strip() or "*"
+        ttype = str(d.get("target_type") or "contact")
+        tid = str(d.get("target_id") or "").strip()
+        mname = str(d.get("match_name") or "").strip()
+
+        if scope == "*":
+            res_name = _resolve_blacklist_display_name(
+                conn,
+                target_type=ttype,
+                target_id=tid,
+                match_name=mname,
+            )
+            global_items.append(
+                {
+                    "entry_id": str(d["entry_id"]),
+                    "target_type": ttype,
+                    "target_id": tid,
+                    "match_name": mname,
+                    "resolved_name": res_name or tid or mname,
+                    "reason": str(d.get("reason") or ""),
+                    "updated_by": str(d.get("updated_by") or ""),
+                    "updated_at": str(d.get("updated_at") or ""),
+                    "pending_resync_count": int(d.get("pending_resync_count") or 0),
+                    "masked": False,
+                    "can_remove": True,
+                }
+            )
+            continue
+
+        owner_uid = ""
+        if scope.startswith("user:"):
+            cand_uid = scope[len("user:") :].strip()
+            if cand_uid in users_by_id:
+                owner_uid = cand_uid
+        elif scope in cols_by_wxid:
+            cand_uid = str(cols_by_wxid[scope].get("owner_user_id") or "").strip()
+            if cand_uid in users_by_id:
+                owner_uid = cand_uid
+
+        if owner_uid:
+            uinfo = users_by_id[owner_uid]
+            acc_key = f"user:{owner_uid}"
+            acc_name = str(uinfo.get("display_name") or uinfo.get("username") or owner_uid).strip()
+            acc_username = str(uinfo.get("username") or "").strip()
+            is_self = bool(adm_uid and owner_uid == adm_uid)
+            seat_labels = [
+                str(cols_by_wxid[cwx].get("display_name") or cwx)
+                for cwx in cols_by_uid.get(owner_uid, [])
+                if cwx in cols_by_wxid
+            ]
+            member_cols = cols_by_uid.get(owner_uid, [])
+        else:
+            acc_key = "former_or_unbound"
+            acc_name = "历史/已解绑账号"
+            acc_username = ""
+            is_self = False
+            seat_labels = []
+            member_cols = []
+
+        grp = grouped_raw.setdefault(
+            acc_key,
+            {
+                "account_key": acc_key,
+                "account_name": acc_name,
+                "username": acc_username,
+                "collector_labels": seat_labels,
+                "is_self": is_self,
+                "can_remove": is_self,
+                "_seen_keys": set(),
+                "items": [],
+            },
+        )
+        dedup_key = (ttype, tid) if tid else (ttype, "", mname.lower())
+        if dedup_key in grp["_seen_keys"]:
+            continue
+        grp["_seen_keys"].add(dedup_key)
+
+        raw_res_name = _resolve_blacklist_display_name(
+            conn,
+            target_type=ttype,
+            target_id=tid,
+            match_name=mname,
+            collector_wxids=member_cols,
+        )
+        if is_self:
+            grp["items"].append(
+                {
+                    "entry_id": str(d["entry_id"]),
+                    "target_type": ttype,
+                    "target_id": tid,
+                    "match_name": mname,
+                    "resolved_name": raw_res_name or tid or mname,
+                    "reason": str(d.get("reason") or ""),
+                    "updated_at": str(d.get("updated_at") or ""),
+                    "masked": False,
+                    "can_remove": True,
+                }
+            )
+        else:
+            masked_lbl = mask_private_label(raw_res_name or mname or tid)
+            masked_tid = mask_private_wxid(tid)
+            grp["items"].append(
+                {
+                    "entry_id": str(d["entry_id"]),
+                    "target_type": ttype,
+                    "target_id": masked_tid,
+                    "match_name": masked_lbl,
+                    "resolved_name": masked_lbl,
+                    "reason": "personal_privacy",
+                    "updated_at": str(d.get("updated_at") or ""),
+                    "masked": True,
+                    "can_remove": False,
+                }
+            )
+
+    account_groups: list[dict[str, Any]] = []
+    for grp in grouped_raw.values():
+        grp.pop("_seen_keys", None)
+        grp["item_count"] = len(grp["items"])
+        account_groups.append(grp)
+
+    account_groups.sort(
+        key=lambda g: (
+            0 if g["is_self"] else (2 if g["account_key"] == "former_or_unbound" else 1),
+            g["account_name"],
+        )
+    )
+    return {
+        "policy_version": policy_version,
+        "global_items": global_items,
+        "account_groups": account_groups,
+    }

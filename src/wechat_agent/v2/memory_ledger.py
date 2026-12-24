@@ -23,6 +23,8 @@ from pydantic import BaseModel, Field, model_validator
 from ..time_utils import beijing_today
 
 MAX_CONTACT_ROLES = 15
+MAX_PICKUP_LOCATIONS = 8
+MAX_PREFERRED_PROVIDERS = 8
 MAX_TRAITS = 8
 MAX_CONSTRAINTS = 8
 MAX_QUOTE_MATRIX = 12
@@ -85,7 +87,36 @@ class ContactRoleEntry(BaseModel):
         }
 
 
+class ProviderPreferenceEntry(BaseModel):
+    provider_name: str = ""
+    channels: str = ""
+    price_note: str = ""
+    batch_count: int = 0
+    status_note: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _clean(cls, data: Any) -> Any:
+        if isinstance(data, ProviderPreferenceEntry):
+            return data
+        if not isinstance(data, dict):
+            return {}
+        try:
+            bc = max(0, int(data.get("batch_count") or 0))
+        except (TypeError, ValueError):
+            bc = 0
+        return {
+            "provider_name": _coerce_str(data.get("provider_name") or data.get("provider") or data.get("name"), 48),
+            "channels": _coerce_str(data.get("channels") or data.get("channel"), 64),
+            "price_note": _coerce_str(data.get("price_note") or data.get("quote_note") or data.get("price"), 80),
+            "batch_count": bc,
+            "status_note": _coerce_str(data.get("status_note") or data.get("status"), 48),
+        }
+
+
 class MemoryProfileSection(BaseModel):
+    pickup_locations: list[str] = Field(default_factory=list)
+    preferred_providers: list[ProviderPreferenceEntry] = Field(default_factory=list)
     contact_roles: list[ContactRoleEntry] = Field(default_factory=list)
     cargo_traits: list[str] = Field(default_factory=list)
     operation_constraints: list[str] = Field(default_factory=list)
@@ -101,6 +132,16 @@ class MemoryProfileSection(BaseModel):
             return data
         if not isinstance(data, dict):
             return {}
+        pickups = [
+            _coerce_str(x, 120)
+            for x in (
+                data.get("pickup_locations")
+                or data.get("pickup_addresses")
+                or data.get("pickup_info")
+                or []
+            )
+            if _coerce_str(x, 120)
+        ]
         traits = [
             _coerce_str(x, 60)
             for x in (data.get("cargo_traits") or [])
@@ -111,7 +152,10 @@ class MemoryProfileSection(BaseModel):
             for x in (data.get("operation_constraints") or data.get("operation_notes") or [])
             if _coerce_str(x, 60)
         ]
+        raw_provs = data.get("preferred_providers") or data.get("providers") or []
         return {
+            "pickup_locations": list(dict.fromkeys(pickups))[:MAX_PICKUP_LOCATIONS],
+            "preferred_providers": raw_provs,
             "contact_roles": data.get("contact_roles") or data.get("contacts_roles") or [],
             "cargo_traits": list(dict.fromkeys(traits))[:MAX_TRAITS],
             "operation_constraints": list(dict.fromkeys(constraints))[:MAX_CONSTRAINTS],
@@ -124,6 +168,8 @@ class MemoryProfileSection(BaseModel):
 
 class QuoteMatrixEntry(BaseModel):
     route_key: str = ""
+    provider_name: str = ""
+    volume_hint: str = ""
     quote_text: str = ""
     quoted_at: str = ""
     status: str = "valid"
@@ -140,6 +186,8 @@ class QuoteMatrixEntry(BaseModel):
         qt = _coerce_str(data.get("quote_text") or data.get("quote") or data.get("price"), 80)
         return {
             "route_key": rk or "默认航线",
+            "provider_name": _coerce_str(data.get("provider_name") or data.get("provider"), 48),
+            "volume_hint": _coerce_str(data.get("volume_hint") or data.get("volume"), 48),
             "quote_text": qt,
             "quoted_at": _coerce_str(data.get("quoted_at") or data.get("date"), 20),
             "status": _coerce_str(data.get("status"), 16) or "valid",
@@ -258,7 +306,7 @@ class RecentOutcomeEntry(BaseModel):
 
 
 class CompanyMemoryDoc(BaseModel):
-    schema_version: int = 1
+    schema_version: int = 3
     profile: MemoryProfileSection = Field(default_factory=MemoryProfileSection)
     quote_matrix: list[QuoteMatrixEntry] = Field(default_factory=list)
     active_threads: list[ActiveThreadEntry] = Field(default_factory=list)
@@ -271,6 +319,8 @@ class MemoryPatchPayload(BaseModel):
     recommended_stage: str = ""
     detected_company_name: str = ""
     name_evidence_msg_id: str | None = None
+    suspected_non_merchant_role: str = ""
+    suspected_role_reason: str = ""
     profile_patch: MemoryProfileSection | None = None
     quote_upserts: list[QuoteMatrixEntry] = Field(default_factory=list)
     upsert_threads: list[ActiveThreadEntry] = Field(default_factory=list)
@@ -294,18 +344,54 @@ def compact_memory_doc(
         key = r.contact_id or r.name
         if key:
             dedup_roles[key] = r
+    doc.profile.pickup_locations = list(
+        dict.fromkeys(x for x in doc.profile.pickup_locations if x)
+    )[:MAX_PICKUP_LOCATIONS]
     doc.profile.contact_roles = list(dedup_roles.values())[:MAX_CONTACT_ROLES]
     doc.profile.cargo_traits = list(dict.fromkeys(x for x in doc.profile.cargo_traits if x))[:MAX_TRAITS]
     doc.profile.operation_constraints = list(
         dict.fromkeys(x for x in doc.profile.operation_constraints if x)
     )[:MAX_CONSTRAINTS]
 
+    dedup_providers: dict[str, ProviderPreferenceEntry] = {}
+    for p in doc.profile.preferred_providers:
+        pname = (p.provider_name or "").strip()
+        if not pname:
+            continue
+        pkey = pname.lower()
+        prev_p = dedup_providers.get(pkey)
+        if prev_p is None:
+            dedup_providers[pkey] = p
+        else:
+            ch_parts = list(
+                dict.fromkeys(
+                    x.strip()
+                    for src in (prev_p.channels, p.channels)
+                    for x in re.split(r"[/、,，]+", src or "")
+                    if x.strip()
+                )
+            )
+            dedup_providers[pkey] = ProviderPreferenceEntry(
+                provider_name=p.provider_name or prev_p.provider_name,
+                channels=" / ".join(ch_parts)[:64],
+                price_note=p.price_note or prev_p.price_note,
+                batch_count=max(prev_p.batch_count, p.batch_count),
+                status_note=p.status_note or prev_p.status_note,
+            )
+    doc.profile.preferred_providers = list(dedup_providers.values())[:MAX_PREFERRED_PROVIDERS]
+
     quotes_by_route: dict[str, QuoteMatrixEntry] = {}
     for q in doc.quote_matrix:
         if not q.quote_text:
             continue
         rk = q.route_key.strip().lower() or "default"
-        quotes_by_route[rk] = q
+        p_key = q.provider_name.strip().lower()
+        dedup_qk = f"{rk}|{p_key}" if p_key else rk
+        if not p_key and any(existing_k.startswith(f"{rk}|") for existing_k in quotes_by_route):
+            continue
+        if p_key and rk in quotes_by_route and not quotes_by_route[rk].provider_name:
+            quotes_by_route.pop(rk, None)
+        quotes_by_route[dedup_qk] = q
     doc.quote_matrix = list(quotes_by_route.values())[-MAX_QUOTE_MATRIX:]
 
     terminal_statuses = {"ordered", "external", "cancelled", "closed", "done", "polite_hold"}
@@ -348,6 +434,342 @@ def compact_memory_doc(
     return doc
 
 
+_FORWARDER_RECEIVING_WH_RE = re.compile(
+    r"(收货入仓|收货仓|入仓地址|送仓地址|进仓地址|寄样地址|海外仓地址|收件地址|进仓请贴|入仓号|进仓号)",
+    re.I,
+)
+_OVERSEAS_DEST_RE = re.compile(
+    r"(HiPark|Rzepin|05-825|DTM\d|FRA\d|WRO\d|ONT\d|LAX\d|Germany|Poland|France|Spain|Italy)",
+    re.I,
+)
+_EXPLICIT_PICKUP_LABEL_RE = re.compile(
+    r"(?:提货|取货|装货|装柜|工厂)(?:地址|地点|信息|仓库|位置)[：:\s]*([^\n]{6,130})"
+)
+_MERCHANT_STREET_ADDR_RE = re.compile(
+    r"((?:[\u4e00-\u9fff]{2,6}(?:省|自治区))?[\u4e00-\u9fff]{2,6}(?:市|区|县)"
+    r"[\u4e00-\u9fff]{1,10}(?:区|县|镇|街道|开发区|保税区)"
+    r"[\u4e00-\u9fff0-9A-Za-z\-]{2,26}(?:路|街|大道|巷|工业区|工业园|科技园|产业园|物流园)"
+    r"[\u4e00-\u9fff0-9A-Za-z\-号栋幢层楼室座单元#（）() ]{1,30}"
+    r"(?:[\s，,、;；]*(?:联系人[：:\s]*)?[\u4e00-\u9fff]{1,6}(?:厂长|经理|先生|小姐|女士|总|生|姐|哥)?[\s：:]*1[3-9]\d{9})?)"
+)
+_SELF_DELIVERY_HABIT_RE = re.compile(
+    r"((?:平时|一般|固定|常规|小货|大货|我们)?自送[\u4e00-\u9fff]{2,14}仓)"
+)
+_PICKUP_SPLIT_TAIL_RE = re.compile(
+    r"[，,。;；]\s*(?=(?:工厂|仓库)?(?:限进|禁进|只能进)|一般贸易|买单报关|产品|货品|内置|带电|带磁|需要|麻烦|走|发往|目的)"
+)
+
+
+def _clean_pickup_candidate(raw_text: str) -> str:
+    txt = re.sub(r"\s+", " ", (raw_text or "").strip()).strip("，,。;；:： ")
+    if not txt:
+        return ""
+    txt = _PICKUP_SPLIT_TAIL_RE.split(txt, maxsplit=1)[0].strip("，,。;；:： ")
+    if len(txt) < 6 or _FORWARDER_RECEIVING_WH_RE.search(txt) or _OVERSEAS_DEST_RE.search(txt):
+        return ""
+    return txt[:120]
+
+
+def mine_company_pickup_and_constraints_from_history(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+) -> tuple[list[str], list[str], list[str]]:
+    """0-Token deterministic miner scanning full company chat history for pickup addresses,
+    customs/truck constraints, and battery/magnet/inspection cargo traits.
+    Strictly excludes forwarder receiving warehouses ('收货入仓地址') and overseas warehouses.
+    """
+    from .business_agent import (
+        filter_company_visible_rows,
+        load_company_contact_aliases,
+        resolve_company_rooms,
+    )
+
+    cids = [
+        str(r["contact_id"])
+        for r in conn.execute(
+            "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+            (account_id, company_id),
+        ).fetchall()
+    ]
+    if not cids:
+        return [], [], []
+    cids_set = set(cids)
+    all_rooms, multi_groups = resolve_company_rooms(conn, account_id, cids, company_id=company_id)
+    if not all_rooms:
+        return [], [], []
+
+    rph = ",".join("?" for _ in all_rooms)
+    kw_clauses = " OR ".join(
+        f"m.body LIKE ?"
+        for _ in (
+            "%提货%", "%取货%", "%装柜%", "%装货%", "%工厂地址%", "%自送%",
+            "%镇%", "%街道%", "%工业区%", "%工业园%", "%大道%", "%路%",
+            "%退税%", "%买单%", "%限进%", "%米车%", "%40HQ%", "%打托%",
+            "%锂电%", "%带电%", "%MSDS%", "%带磁%", "%商检%", "%熏蒸%",
+        )
+    )
+    kw_args = [
+        "%提货%", "%取货%", "%装柜%", "%装货%", "%工厂地址%", "%自送%",
+        "%镇%", "%街道%", "%工业区%", "%工业园%", "%大道%", "%路%",
+        "%退税%", "%买单%", "%限进%", "%米车%", "%40HQ%", "%打托%",
+        "%锂电%", "%带电%", "%MSDS%", "%带磁%", "%商检%", "%熏蒸%",
+    ]
+    cand_rows = conn.execute(
+        f"""
+        SELECT m.message_id, m.conversation_id, m.sender_id, m.sent_at, m.kind, m.body, m.raw_json,
+               c.is_self, c.role
+        FROM messages m
+        LEFT JOIN contacts c ON c.account_id = m.account_id AND c.contact_id = m.sender_id
+        WHERE m.account_id = ? AND m.conversation_id IN ({rph})
+          AND m.kind NOT IN ('system', 'revoke')
+          AND ({kw_clauses})
+        ORDER BY julianday(m.sent_at) DESC, m.message_id DESC
+        LIMIT 120
+        """,
+        [account_id, *all_rooms, *kw_args],
+    ).fetchall()
+    if not cand_rows:
+        return [], [], []
+
+    _, aliases = load_company_contact_aliases(conn, account_id, cids)
+    vis_rows = filter_company_visible_rows(
+        conn,
+        account_id,
+        list(reversed(cand_rows)),
+        cids_set=cids_set,
+        aliases=aliases,
+        multi_groups=multi_groups,
+    )
+
+    pickups: list[str] = []
+    constraints: list[str] = []
+    traits: list[str] = []
+
+    for r in reversed(vis_rows):
+        body = str(r["body"] or "").strip()
+        if not body:
+            continue
+        sender_id = str(r["sender_id"] or "")
+        sender_role = str(r["role"] or "")
+        is_merchant_sender = sender_id in cids_set
+        is_provider_or_self = bool(r["is_self"]) or sender_role in ("provider", "platform")
+
+        # 1. Pickup locations
+        for line in body.splitlines():
+            ln = line.strip()
+            if not ln or _FORWARDER_RECEIVING_WH_RE.search(ln):
+                continue
+            m_lbl = _EXPLICIT_PICKUP_LABEL_RE.search(ln)
+            if m_lbl and sender_role != "provider":
+                cand = _clean_pickup_candidate(m_lbl.group(1))
+                if cand and not any(cand in p or p in cand for p in pickups):
+                    pickups.append(cand)
+                continue
+            if is_merchant_sender and not is_provider_or_self:
+                m_addr = _MERCHANT_STREET_ADDR_RE.search(ln)
+                if m_addr:
+                    cand = _clean_pickup_candidate(m_addr.group(1))
+                    if cand and not any(cand in p or p in cand for p in pickups):
+                        pickups.append(cand)
+                m_self_deliv = _SELF_DELIVERY_HABIT_RE.search(ln)
+                if m_self_deliv:
+                    hab = m_self_deliv.group(1).strip()
+                    if hab and hab not in pickups:
+                        pickups.append(hab)
+
+        # 2. Operation constraints (customs, truck size, palletizing) — from merchant or confirmed by self
+        if is_merchant_sender or bool(r["is_self"]):
+            if re.search(r"一般贸易\s*退税|退税报关", body):
+                constraints.append("一般贸易退税报关")
+            elif "一般贸易报关" in body:
+                constraints.append("一般贸易报关")
+            if "买单报关" in body:
+                constraints.append("买单报关")
+            if re.search(r"自有\s*VAT", body, re.I):
+                constraints.append("自有VAT清关")
+            for m_trk in re.finditer(r"((?:工厂|仓库)?(?:限进|禁进|只能进)\s*[0-9.]+\s*米(?:车|厢车|货车)?|禁(?:进|入)?\s*40HQ)", body, re.I):
+                constraints.append(re.sub(r"\s+", "", m_trk.group(1))[:48])
+            for m_appt in re.finditer(r"(需提前\s*\d+\s*(?:天|小时)预约(?:提货|入仓)?)", body):
+                constraints.append(re.sub(r"\s+", "", m_appt.group(1))[:48])
+            if re.search(r"免熏蒸托盘|打托缠膜|需要打托", body):
+                constraints.append("需打托出货")
+
+        # 3. Cargo traits (battery/MSDS, magnetic, wood inspection, overweight/oversize)
+        if is_merchant_sender or bool(r["is_self"]):
+            if re.search(r"内置锂电|配套电池|纯电|带电", body):
+                if re.search(r"MSDS|UN38\.3|有资质", body, re.I):
+                    traits.append("内置锂电（有MSDS）")
+                else:
+                    traits.append("带电产品")
+            elif re.search(r"\bMSDS\b|UN38\.3", body, re.I):
+                traits.append("带电/MSDS")
+            if re.search(r"带磁|强磁", body):
+                traits.append("带磁需磁检")
+            if re.search(r"商检|熏蒸", body) and re.search(r"木|竹|草|藤", body):
+                traits.append("竹木制品需商检/熏蒸")
+            if re.search(r"单箱超重|超长超重", body):
+                traits.append("超长/单箱超重")
+            if re.search(r"轻抛货|泡货", body):
+                traits.append("轻抛泡货")
+
+    return (
+        list(dict.fromkeys(pickups))[:MAX_PICKUP_LOCATIONS],
+        list(dict.fromkeys(constraints))[:MAX_CONSTRAINTS],
+        list(dict.fromkeys(traits))[:MAX_TRAITS],
+    )
+
+
+
+_VOLUME_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:KG|kg|公斤|吨|T|CBM|cbm|方|立方)|\d+\s*[*]\s*(?:20GP|40GP|40HQ)|\d+\s*(?:箱|件|托|卡板))",
+    re.I,
+)
+
+
+def extract_volume_hint_from_cargo_summary(cargo_summary: str | None) -> str:
+    s = (cargo_summary or "").strip()
+    if not s:
+        return ""
+    hits = [re.sub(r"\s+", "", m.group(1)) for m in _VOLUME_TOKEN_RE.finditer(s)]
+    if not hits:
+        return ""
+    return " ".join(dict.fromkeys(hits))[:48]
+
+
+def _rollup_shipments_into_doc_in_place(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+    doc: CompanyMemoryDoc,
+    *,
+    fallback_market: str = "",
+) -> None:
+    ship_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_shipments)").fetchall()}
+    has_prov_col = "provider_name" in ship_cols
+    prov_sel = "COALESCE(provider_name, '') AS provider_name" if has_prov_col else "'' AS provider_name"
+    sh_rows = conn.execute(
+        f"""
+        SELECT event_date, status, order_no, {prov_sel}, channel, cargo_summary, target_warehouse, quote_note, evidence_msg_ids
+        FROM company_shipments
+        WHERE account_id = ? AND company_id = ?
+        ORDER BY event_date ASC, created_at ASC
+        """,
+        (account_id, company_id),
+    ).fetchall()
+    if not sh_rows:
+        return
+
+    prov_agg: dict[str, dict[str, Any]] = {}
+    for sh in sh_rows:
+        pname = str(sh["provider_name"] or "").strip()
+        ch = str(sh["channel"] or "").strip()
+        qnote = str(sh["quote_note"] or "").strip()
+        wh = str(sh["target_warehouse"] or "").strip()
+        csum = str(sh["cargo_summary"] or "").strip()
+        st = str(sh["status"] or "intent").strip()
+        ev_date = str(sh["event_date"] or "").strip()
+        vol_hint = extract_volume_hint_from_cargo_summary(csum)
+
+        if pname:
+            pkey = pname.lower()
+            bucket = prov_agg.setdefault(
+                pkey,
+                {
+                    "provider_name": pname,
+                    "channels": [],
+                    "ordered_count": 0,
+                    "total_count": 0,
+                    "latest_price": "",
+                },
+            )
+            bucket["provider_name"] = pname
+            bucket["total_count"] += 1
+            if st == "ordered" or str(sh["order_no"] or "").strip():
+                bucket["ordered_count"] += 1
+            if ch and ch not in bucket["channels"]:
+                bucket["channels"].append(ch)
+            if qnote:
+                prefix = f"{wh or fallback_market}{ch}" if (wh or fallback_market or ch) else ""
+                bucket["latest_price"] = f"{prefix} {qnote}".strip()[:80]
+
+        if qnote:
+            rk = f"{wh or fallback_market or doc.profile.target_markets or '航线'}:{ch or '头程'}"[:48]
+            try:
+                ev_list = json.loads(sh["evidence_msg_ids"] or "[]")
+            except Exception:
+                ev_list = []
+            doc.quote_matrix.append(
+                QuoteMatrixEntry(
+                    route_key=rk,
+                    provider_name=pname,
+                    volume_hint=vol_hint,
+                    quote_text=qnote,
+                    quoted_at=ev_date,
+                    evidence_msg_id=str(ev_list[0]) if ev_list else None,
+                )
+            )
+
+    if prov_agg:
+        # Preserve any existing manual/AI providers that aren't in shipment rows, while refreshing shipment-backed ones
+        existing_non_ship = [
+            p for p in doc.profile.preferred_providers
+            if p.provider_name and p.provider_name.strip().lower() not in prov_agg
+        ]
+        ship_provider_entries: list[ProviderPreferenceEntry] = []
+        for b in sorted(
+            prov_agg.values(),
+            key=lambda item: (item["ordered_count"], item["total_count"]),
+            reverse=True,
+        ):
+            if b["ordered_count"] > 0:
+                st_note = f"已走承运 {b['ordered_count']} 票"
+            else:
+                st_note = "曾询价比价"
+            ship_provider_entries.append(
+                ProviderPreferenceEntry(
+                    provider_name=b["provider_name"],
+                    channels=" / ".join(b["channels"])[:64],
+                    price_note=b["latest_price"],
+                    batch_count=b["total_count"],
+                    status_note=st_note,
+                )
+            )
+        doc.profile.preferred_providers = [*ship_provider_entries, *existing_non_ship][:MAX_PREFERRED_PROVIDERS]
+
+
+def sync_shipments_into_memory_ledger(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+    *,
+    persist: bool = True,
+) -> CompanyMemoryDoc:
+    """0-Token deterministic batch-to-memory rollup called whenever shipments are added, edited, or committed."""
+    co = conn.execute(
+        "SELECT * FROM companies WHERE account_id = ? AND company_id = ?",
+        (account_id, company_id),
+    ).fetchone()
+    if co is None:
+        return CompanyMemoryDoc()
+    co_keys = set(co.keys())
+    tmk = str(co["target_markets"] or "").strip() if "target_markets" in co_keys else ""
+    doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True, persist_bootstrap=False)
+    _rollup_shipments_into_doc_in_place(conn, account_id, company_id, doc, fallback_market=tmk)
+    bound_cids = {
+        str(r["contact_id"])
+        for r in conn.execute(
+            "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+            (account_id, company_id),
+        ).fetchall()
+    }
+    doc.schema_version = 3
+    doc = compact_memory_doc(doc, bound_contact_ids=bound_cids or None)
+    if persist:
+        save_company_memory_doc(conn, account_id, company_id, doc)
+    return doc
+
+
 def save_company_memory_doc(
     conn: sqlite3.Connection,
     account_id: str,
@@ -357,9 +779,10 @@ def save_company_memory_doc(
     cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
     if "memory_doc_json" not in cols:
         return
+    doc.schema_version = max(int(doc.schema_version or 3), 3)
     conn.execute(
-        "UPDATE companies SET memory_doc_json = ?, memory_doc_version = 1 WHERE account_id = ? AND company_id = ?",
-        (json.dumps(doc.model_dump(), ensure_ascii=False), account_id, company_id),
+        "UPDATE companies SET memory_doc_json = ?, memory_doc_version = ? WHERE account_id = ? AND company_id = ?",
+        (json.dumps(doc.model_dump(), ensure_ascii=False), doc.schema_version, account_id, company_id),
     )
 
 
@@ -370,7 +793,7 @@ def bootstrap_company_memory_doc(
     *,
     persist: bool = True,
 ) -> CompanyMemoryDoc:
-    """0-Token deterministic bootstrap of `CompanyMemoryDoc` from existing relational columns, shipments, and open todos."""
+    """0-Token deterministic bootstrap of `CompanyMemoryDoc` from existing relational columns, shipments, chat history clues, and open todos."""
     co = conn.execute(
         "SELECT * FROM companies WHERE account_id = ? AND company_id = ?",
         (account_id, company_id),
@@ -399,18 +822,21 @@ def bootstrap_company_memory_doc(
         note = cr["contact_note"].strip() or ("主沟通人" if cid == co["primary_contact_id"] else "同司沟通人")
         contact_roles.append(ContactRoleEntry(contact_id=cid, name=disp, role_note=note[:60]))
 
-    traits: list[str] = []
     cat = str(co["cargo_category"] or "").strip() if "cargo_category" in co_keys else ""
     vol = str(co["typical_volume"] or "").strip() if "typical_volume" in co_keys else ""
-    if cat:
-        traits.append(cat)
-    if vol:
-        traits.append(f"常规货量：{vol}")
+    mined_pickups, mined_constraints, mined_traits = mine_company_pickup_and_constraints_from_history(
+        conn, account_id, company_id
+    )
+    traits: list[str] = list(mined_traits)
+    if cat and (not traits or re.search(r"[（(]|带电|锂电|带磁|强磁|液体|粉末|商检|熏蒸|超重|泡货", cat)):
+        if cat not in traits:
+            traits.insert(0, cat)
 
     constraints: list[str] = []
     mnote = str(co["manual_note"] or "").strip()
     if mnote:
         constraints.append(mnote[:60])
+    constraints.extend(mined_constraints)
 
     quotes: list[QuoteMatrixEntry] = []
     lqs = str(co["latest_quote_summary"] or "").strip() if "latest_quote_summary" in co_keys else ""
@@ -502,8 +928,9 @@ def bootstrap_company_memory_doc(
             )
 
     doc = CompanyMemoryDoc(
-        schema_version=1,
+        schema_version=2,
         profile=MemoryProfileSection(
+            pickup_locations=mined_pickups,
             contact_roles=contact_roles,
             cargo_traits=traits,
             operation_constraints=constraints,
@@ -546,12 +973,102 @@ def load_company_memory_doc(
         try:
             parsed = json.loads(raw_json)
             if isinstance(parsed, dict) and parsed:
-                return CompanyMemoryDoc.model_validate(parsed)
+                doc = CompanyMemoryDoc.model_validate(parsed)
+                raw_ver = int(parsed.get("schema_version") or 1)
+                raw_prof = parsed.get("profile") if isinstance(parsed.get("profile"), dict) else {}
+                if raw_ver < 3 or "pickup_locations" not in raw_prof or "preferred_providers" not in raw_prof:
+                    if raw_ver < 2 or "pickup_locations" not in raw_prof:
+                        mined_p, mined_c, mined_t = mine_company_pickup_and_constraints_from_history(
+                            conn, account_id, company_id
+                        )
+                        cat_cur = str(row["cargo_category"] or "").strip() if "cargo_category" in rkeys else ""
+                        cleaned_traits = [
+                            t
+                            for t in doc.profile.cargo_traits
+                            if t and not t.startswith("常规货量：") and t != cat_cur
+                        ]
+                        doc.profile.pickup_locations = list(
+                            dict.fromkeys([*doc.profile.pickup_locations, *mined_p])
+                        )[:MAX_PICKUP_LOCATIONS]
+                        doc.profile.operation_constraints = list(
+                            dict.fromkeys([*doc.profile.operation_constraints, *mined_c])
+                        )[:MAX_CONSTRAINTS]
+                        doc.profile.cargo_traits = list(
+                            dict.fromkeys([*cleaned_traits, *mined_t])
+                        )[:MAX_TRAITS]
+                    tmk_cur = str(row["target_markets"] or "").strip() if "target_markets" in rkeys else ""
+                    _rollup_shipments_into_doc_in_place(conn, account_id, company_id, doc, fallback_market=tmk_cur)
+                    doc.schema_version = 3
+                    doc = compact_memory_doc(doc)
+                    if persist_bootstrap:
+                        try:
+                            save_company_memory_doc(conn, account_id, company_id, doc)
+                        except sqlite3.OperationalError:
+                            pass
+                return doc
         except Exception:
             pass
     if auto_bootstrap:
         return bootstrap_company_memory_doc(conn, account_id, company_id, persist=persist_bootstrap)
     return CompanyMemoryDoc()
+
+
+def enrich_company_memory_doc_after_commit(
+    conn: sqlite3.Connection,
+    account_id: str,
+    company_id: str,
+    *,
+    pickup_locations: list[str] | None = None,
+    operation_constraints: list[str] | None = None,
+    cargo_traits: list[str] | None = None,
+) -> CompanyMemoryDoc:
+    """Losslessly sync relational updates & newly mined/AI pickup/constraint items into existing `CompanyMemoryDoc`
+    WITHOUT wiping previously saved `pickup_locations`, `operation_constraints`, `cargo_traits`, or `quote_matrix`.
+    """
+    co = conn.execute(
+        "SELECT * FROM companies WHERE account_id = ? AND company_id = ?",
+        (account_id, company_id),
+    ).fetchone()
+    if co is None:
+        return CompanyMemoryDoc()
+    co_keys = set(co.keys())
+    doc = load_company_memory_doc(conn, account_id, company_id, auto_bootstrap=True, persist_bootstrap=False)
+    mined_p, mined_c, mined_t = mine_company_pickup_and_constraints_from_history(conn, account_id, company_id)
+
+    doc.profile.pickup_locations.extend(pickup_locations or [])
+    doc.profile.pickup_locations.extend(mined_p)
+    doc.profile.operation_constraints.extend(operation_constraints or [])
+    doc.profile.operation_constraints.extend(mined_c)
+    doc.profile.cargo_traits.extend(cargo_traits or [])
+    doc.profile.cargo_traits.extend(mined_t)
+
+    for pcol in ("target_markets", "preferred_channels", "cargo_category", "typical_volume"):
+        if pcol in co_keys and str(co[pcol] or "").strip():
+            setattr(doc.profile, pcol, str(co[pcol]).strip()[:80])
+
+    lqs = str(co["latest_quote_summary"] or "").strip() if "latest_quote_summary" in co_keys else ""
+    if lqs:
+        rk = f"{doc.profile.target_markets or '常用线'}:{doc.profile.preferred_channels or '报价'}"[:48]
+        doc.quote_matrix.append(QuoteMatrixEntry(route_key=rk, quote_text=lqs))
+
+    _rollup_shipments_into_doc_in_place(
+        conn, account_id, company_id, doc, fallback_market=doc.profile.target_markets
+    )
+
+    if str(co["rolling_memory"] or "").strip():
+        doc.ui_digest = str(co["rolling_memory"]).strip()[:220]
+
+    bound_cids = {
+        str(r["contact_id"])
+        for r in conn.execute(
+            "SELECT contact_id FROM company_contacts WHERE account_id = ? AND company_id = ?",
+            (account_id, company_id),
+        ).fetchall()
+    }
+    doc.schema_version = 3
+    doc = compact_memory_doc(doc, bound_contact_ids=bound_cids or None)
+    save_company_memory_doc(conn, account_id, company_id, doc)
+    return doc
 
 
 def sync_manual_company_edits_to_memory_doc(
@@ -655,8 +1172,12 @@ def merge_memory_docs(
         existing_tks.add(sth.topic_key)
 
     merged = CompanyMemoryDoc(
-        schema_version=1,
+        schema_version=2,
         profile=MemoryProfileSection(
+            pickup_locations=[
+                *target_doc.profile.pickup_locations,
+                *source_doc.profile.pickup_locations,
+            ],
             contact_roles=[*target_doc.profile.contact_roles, *source_doc.profile.contact_roles],
             cargo_traits=[*target_doc.profile.cargo_traits, *source_doc.profile.cargo_traits],
             operation_constraints=[

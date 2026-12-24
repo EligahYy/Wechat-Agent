@@ -422,6 +422,7 @@ export type V2ContactDirectoryItem = {
   alias_hint?: string;
   search_aliases?: string;
   collector_labels?: string[];
+  is_on_my_collector?: boolean;
 };
 
 export type V2DirectoryCompanyOption = { company_id: string; company_name: string; stage: V2Stage };
@@ -429,6 +430,7 @@ export type V2DirectoryCompanyOption = { company_id: string; company_name: strin
 export type V2ContactDirectoryResponse = {
   scope?: "mine" | "region";
   my_collector_bound?: boolean;
+  pending_ai_classify_count?: number;
   companies?: V2DirectoryCompanyOption[];
   hidden_silent_count?: number;
   counts: {
@@ -512,6 +514,7 @@ export type V2CompanyShipment = {
   event_date: string;
   status: V2ShipmentStatus;
   order_no: string;
+  provider_name?: string;
   channel: V2ShipmentChannel;
   cargo_summary: string;
   target_warehouse: string;
@@ -641,15 +644,35 @@ export type V2CargoProfile = {
   latest_quote_summary: string;
 };
 
+export type V2LatestCargoProfile = {
+  event_date: string;
+  status: string;
+  target_market: string;
+  channel: string;
+  cargo_summary: string;
+  quote_summary: string;
+  is_distinct_from_habitual: boolean;
+};
+
 export type MemoryContactRole = {
   contact_id: string;
   name: string;
   role_note: string;
 };
 
+export type MemoryProviderPreference = {
+  provider_name: string;
+  channels: string | string[];
+  price_note: string;
+  batch_count: number;
+  status_note: string;
+};
+
 export type MemoryQuoteEntry = {
   route_key: string;
   quote_text: string;
+  provider_name?: string;
+  volume_hint?: string;
   quoted_at: string;
   status: "valid" | "expired" | "rejected";
 };
@@ -679,6 +702,8 @@ export type MemoryRecentOutcome = {
 export type CompanyMemoryDoc = {
   schema_version: number;
   profile: {
+    pickup_locations?: string[];
+    preferred_providers?: MemoryProviderPreference[];
     contact_roles: MemoryContactRole[];
     cargo_traits: string[];
     operation_constraints: string[];
@@ -720,6 +745,7 @@ export type V2CompanySummary = {
   total_shipment_count: number;
   latest_shipment_summary: string;
   cargo_profile?: V2CargoProfile;
+  latest_cargo_profile?: V2LatestCargoProfile;
   cargo_profile_summary?: string;
   blocker_type?: V2BlockerType;
   blocker_label?: string;
@@ -776,4 +802,36 @@ export type V2ContactCandidateItem = {
   shared_group_title?: string;
   alias_hint?: string;
   is_same_group_recommend?: boolean;
+};
+
+
+export type CloudAdminBlacklistItem = {
+  entry_id: string;
+  target_type: "contact" | "group";
+  target_id: string;
+  match_name: string;
+  resolved_name: string;
+  reason: string;
+  updated_by?: string;
+  updated_at: string;
+  pending_resync_count?: number;
+  masked: boolean;
+  can_remove: boolean;
+};
+
+export type CloudAdminBlacklistAccountGroup = {
+  account_key: string;
+  account_name: string;
+  username: string;
+  collector_labels: string[];
+  is_self: boolean;
+  can_remove: boolean;
+  item_count: number;
+  items: CloudAdminBlacklistItem[];
+};
+
+export type CloudAdminBlacklistOverview = {
+  policy_version: number;
+  global_items: CloudAdminBlacklistItem[];
+  account_groups: CloudAdminBlacklistAccountGroup[];
 };

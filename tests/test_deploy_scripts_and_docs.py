@@ -100,10 +100,10 @@ def test_deploy_script_verifies_existing_wx_cli_binary_and_initializes_latest_sc
     data_dir = tmp_path / "app_support"
     db_path, ver = mod.initialize_local_database(data_dir)
     assert db_path == data_dir / "archive.sqlite3"
-    assert ver == SCHEMA_VERSION == 44
+    assert ver == SCHEMA_VERSION == 45
     with sqlite3.connect(db_path) as conn:
         row = conn.execute("SELECT version FROM schema_version WHERE singleton=1").fetchone()
-        assert row == (44,)
+        assert row == (45,)
 
 
 def test_shell_scripts_syntax_and_documentation_completeness():

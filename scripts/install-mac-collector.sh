@@ -62,16 +62,29 @@ fi
 
 echo "==> [1/5] 检查 macOS 微信版本兼容性 (支持 4.1.7+ ~ 4.2.x+)..."
 PYTHON_BIN=""
-for cand in python3.12 python3.13 python3.11 python3; do
+HAS_XCODE_CLT="0"
+if xcode-select -p >/dev/null 2>&1; then
+  HAS_XCODE_CLT="1"
+fi
+for cand in \
+  "$HOME/.wechat-agent-collector/python/bin/python3" \
+  /opt/homebrew/bin/python3.12 /usr/local/bin/python3.12 /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 \
+  /opt/homebrew/bin/python3.13 /usr/local/bin/python3.13 /Library/Frameworks/Python.framework/Versions/3.13/bin/python3 \
+  /opt/homebrew/bin/python3.11 /usr/local/bin/python3.11 /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 \
+  python3.12 python3.13 python3.11 python3; do
   if command -v "$cand" >/dev/null 2>&1; then
-    if "$cand" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)'; then
-      PYTHON_BIN="$(command -v "$cand")"
+    RESOLVED_PY="$(command -v "$cand")"
+    if [[ "$(uname -s)" == "Darwin" && "$RESOLVED_PY" == "/usr/bin/python3" && "$HAS_XCODE_CLT" != "1" ]]; then
+      continue
+    fi
+    if "$RESOLVED_PY" -c 'import sys; raise SystemExit(0 if (3, 11) <= sys.version_info[:2] < (3, 14) else 1)' 2>/dev/null; then
+      PYTHON_BIN="$RESOLVED_PY"
       break
     fi
   fi
 done
 if [[ -z "$PYTHON_BIN" ]]; then
-  echo "未检测到 Python 3.11 ~ 3.13，请先执行: brew install python@3.12" >&2
+  echo "未检测到 Python 3.11 ~ 3.13（推荐直接复制网页「设置」中的一键安装命令自动下载独立运行包，或安装 https://www.python.org/ftp/python/3.12.8/python-3.12.8-macos11.pkg）" >&2
   exit 1
 fi
 
@@ -244,7 +257,7 @@ fi
 
 echo "==> [5/5] 执行首次连通性与全量历史会话同步..."
 sync_rc=0
-"$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" run-once || sync_rc=$?
+"$VENV_DIR/bin/wechat-collector" --config "$CONFIG_JSON" run-once --max-seconds 25 --progress || sync_rc=$?
 if ! launchctl load -w "$COLLECTOR_PLIST" || ! launchctl list com.temucrm.wechat-collector >/dev/null; then
   echo "后台服务注册失败，请检查 LaunchAgent" >&2
   exit 1

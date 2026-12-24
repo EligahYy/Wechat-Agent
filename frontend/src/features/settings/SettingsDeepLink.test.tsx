@@ -28,7 +28,7 @@ function mockSettingsBootstrapFetch() {
         JSON.stringify({
           run_mode: "cloud",
           database_path: "/tmp/cloud.db",
-          schema_version: 44,
+          schema_version: 45,
           active_account_id: "cloud_shared",
           accounts: [{ account_id: "cloud_shared", display_name: "Cloud Shared" }],
           model: { provider: "openai_compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-flash", has_api_key: true },

@@ -6,7 +6,7 @@ import sqlite3
 from ..identities import is_person_identifier
 
 
-SCHEMA_VERSION = 44
+SCHEMA_VERSION = 45
 
 
 def open_db(path: Path) -> sqlite3.Connection:
@@ -465,6 +465,24 @@ def _migrate_v40_effective_comm_and_company_cleanup(conn: sqlite3.Connection) ->
     )
 
 
+
+def _migrate_v45_batch_provider_and_history_init(conn: sqlite3.Connection) -> None:
+    ship_cols = {r[1] for r in conn.execute("PRAGMA table_info(company_shipments)").fetchall()}
+    if ship_cols and "provider_name" not in ship_cols:
+        conn.execute("ALTER TABLE company_shipments ADD COLUMN provider_name TEXT NOT NULL DEFAULT ''")
+
+    co_cols = {r[1] for r in conn.execute("PRAGMA table_info(companies)").fetchall()}
+    if co_cols:
+        if "history_initialized" not in co_cols:
+            conn.execute("ALTER TABLE companies ADD COLUMN history_initialized INTEGER NOT NULL DEFAULT 0")
+        if "history_min_msg_ts" not in co_cols:
+            conn.execute("ALTER TABLE companies ADD COLUMN history_min_msg_ts TEXT NOT NULL DEFAULT ''")
+        if "suspected_role" not in co_cols:
+            conn.execute("ALTER TABLE companies ADD COLUMN suspected_role TEXT NOT NULL DEFAULT ''")
+        if "suspected_role_reason" not in co_cols:
+            conn.execute("ALTER TABLE companies ADD COLUMN suspected_role_reason TEXT NOT NULL DEFAULT ''")
+
+
 _MIGRATIONS = (
     (1, "001_archive.sql"),
     (2, "002_source_sync.sql"),
@@ -510,6 +528,7 @@ _MIGRATIONS = (
     (42, _migrate_v42_business_agent_and_lifecycle),
     (43, _migrate_v43_cloud_multi_region_and_memory_ledger),
     (44, "044_cloud_self_bind_and_provenance.sql"),
+    (45, _migrate_v45_batch_provider_and_history_init),
 )
 
 

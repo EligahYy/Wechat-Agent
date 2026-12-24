@@ -1,4 +1,4 @@
-# Mac 单机版部署与启动（本地版 `v1.0.1` · `Schema 44`）
+# Mac 单机版部署与启动（本地版 `v1.0.1` · `Schema 45`）
 
 仅用于个人在单台 Mac 本机独立运行 **半托头程CRM**（团队共用请看 [云端部署文档 (`CLOUD_SETUP.md`)](CLOUD_SETUP.md)）。
 
@@ -10,7 +10,7 @@
 ## 2. 首次初始化与日常启动
 
 ```bash
-# 首次初始化（建虚拟环境、构建前端、编译只读 wx-cli、绑定当前登录 wxid、升级 SQLite 至 Schema 44）
+# 首次初始化（建虚拟环境、构建前端、编译只读 wx-cli、绑定当前登录 wxid、升级 SQLite 至 Schema 45）
 bash scripts/deploy-local.sh
 
 # 日常一键启动（拉起本机 wx-cli 与 http://127.0.0.1:8765 工作台，按 Ctrl+C 退出）
@@ -29,4 +29,4 @@ bash scripts/start-local.sh
    .venv/bin/wechat-agent doctor
    curl -s http://127.0.0.1:8765/api/health
    ```
-   正常返回 `{"status":"ok","schema_version":44}`。
+   正常返回 `{"status":"ok","schema_version":45}`。

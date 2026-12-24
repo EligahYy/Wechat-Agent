@@ -168,30 +168,28 @@ describe("Cloud v2.1.1 Admin Console (应用后台管理 + 云端 AI 模型配�
         deletedCollectorUrl = url;
         return { ok: true };
       }
-      if (url === "/api/cloud/me/blacklist" && (!init || !init.method || init.method === "GET")) {
+      if (url === "/api/cloud/admin/blacklist/overview") {
         return {
           policy_version: 5,
-          items: [
+          global_items: [
             {
               entry_id: "bl_family_1",
               target_type: "contact",
               target_id: "wxid_mom",
-              match_name: "家人微信",
-              scope_collector_wxid: "*",
-              active: 1,
-              reason: "私人亲属",
+              match_name: "全局屏蔽号",
+              resolved_name: "全局屏蔽号",
+              reason: "directory_permanent_purge",
               updated_by: "系统管理员",
               updated_at: "2026-12-21T09:00:00Z",
               pending_resync_count: 0,
+              masked: false,
+              can_remove: true,
             },
           ],
+          account_groups: [],
         };
       }
-      if (url === "/api/cloud/me/blacklist" && init?.method === "POST") {
-        blacklistAddPayload = JSON.parse(String(init.body));
-        return { policy_version: 6, entry: { entry_id: "bl_new_2" } };
-      }
-      if (url.startsWith("/api/cloud/me/blacklist/") && init?.method === "DELETE") {
+      if (url.startsWith("/api/cloud/admin/blacklist/") && init?.method === "DELETE") {
         deletedBlacklistUrl = url;
         return { ok: true, policy_version: 7, resync_tasks_created: 2 };
       }
@@ -279,25 +277,16 @@ describe("Cloud v2.1.1 Admin Console (应用后台管理 + 云端 AI 模型配�
       expect(deletedCollectorUrl).toBe("/api/cloud/admin/collectors/wxid_col_zhang");
     });
 
-    // 3. Personal sync blacklist now lives in 设置 -> 我的同步黑名单 (zero verbose footer copy!)
+    // 3. Admin blacklist overview now lives in 设置 -> 全局同步黑名单管理 (no search form)
+    void blacklistAddPayload;
     await user.click(screen.getByRole("button", { name: "设置" }));
     expect(screen.queryByText(/一期仅后台静默同步纯文本/)).toBeNull();
-    expect(await screen.findByLabelText("我的同步黑名单")).toBeTruthy();
+    expect(await screen.findByLabelText("全局同步黑名单管理")).toBeTruthy();
+    expect(screen.queryByLabelText("搜索黑名单联系人或群聊")).toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "黑名单类型群聊" }));
-    await user.type(screen.getByLabelText("黑名单备注或群名"), "内部闲聊水群");
-    await user.click(screen.getByRole("button", { name: "添加黑名单" }));
+    await user.click(await screen.findByRole("button", { name: "移出黑名单 bl_family_1" }));
     await waitFor(() => {
-      expect(blacklistAddPayload).toMatchObject({
-        target_type: "group",
-        target_id: "",
-        match_name: "内部闲聊水群",
-      });
-    });
-
-    await user.click(screen.getByRole("button", { name: "移出黑名单 bl_family_1" }));
-    await waitFor(() => {
-      expect(deletedBlacklistUrl).toBe("/api/cloud/me/blacklist/bl_family_1");
+      expect(deletedBlacklistUrl).toBe("/api/cloud/admin/blacklist/bl_family_1");
     });
   });
 
