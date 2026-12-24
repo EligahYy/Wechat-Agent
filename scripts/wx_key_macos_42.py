@@ -1,17 +1,111 @@
 #!/usr/bin/env python3
-"""macOS WeChat 4.1.7+ / 4.2.x+ version checker, wx-cli version-guard helper, and key setup wrapper."""
+"""macOS WeChat 4.1.7+ / 4.2.x+ version checker, wx-cli helper, and no-SIP LLDB key bootstrap."""
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
+import select
+import struct
 import subprocess
 import sys
+import time
+from typing import Callable
 
 DEFAULT_WECHAT_APP = Path("/Applications/WeChat.app")
+DEFAULT_LLDB_SCRIPT = Path(__file__).resolve().with_name("wx_lldb_capture.py")
+
+PAGE_SIZE = 4096
+SALT_SIZE = 16
+RAW_KEY_SIZE = 32
+PBKDF2_ROUNDS = 256000
+HMAC_SIZE = 64
+SQLITE_HEADER = b"SQLite format 3\x00"
+WAL_HEADER_SIZE = 32
+WAL_FRAME_HEADER_SIZE = 24
+WAL_MAGIC_LE = 0x377F0682
+WAL_MAGIC_BE = 0x377F0683
+
 _VER_NUM_RE = re.compile(r"\d+")
+_SKIP_ACCOUNT_DIRS = frozenset({"all_users", "backup", "WMPF", "config", "lock"})
+_PRIORITY_DB_NAMES = (
+    "session.db",
+    "contact.db",
+    "message_0.db",
+    "micro_msg.db",
+)
+
+
+class DatabaseCandidate:
+    __slots__ = ("account", "path", "relative_path", "salt", "page1", "source", "size_bytes")
+
+    def __init__(
+        self,
+        account: str,
+        path: Path,
+        relative_path: str,
+        salt: str,
+        page1: bytes,
+        source: str,
+        size_bytes: int,
+    ) -> None:
+        self.account = account
+        self.path = path
+        self.relative_path = relative_path
+        self.salt = salt
+        self.page1 = page1
+        self.source = source
+        self.size_bytes = size_bytes
+
+
+def resolve_wechat_app_path(app_path: Path | None = None) -> Path:
+    """Resolve installed WeChat.app across /Applications and ~/Applications (English & Chinese bundle names)."""
+    if app_path is not None and Path(app_path) != DEFAULT_WECHAT_APP:
+        return Path(app_path)
+    home = Path.home()
+    for cand in (
+        DEFAULT_WECHAT_APP,
+        Path("/Applications/微信.app"),
+        home / "Applications" / "WeChat.app",
+        home / "Applications" / "微信.app",
+    ):
+        if cand.is_dir():
+            return cand
+    return DEFAULT_WECHAT_APP
+
+
+def iter_xwechat_roots(db_root: Path | None = None) -> list[Path]:
+    """Return candidate xwechat_files root directories on macOS."""
+    if db_root is not None:
+        return [Path(db_root)]
+    home = Path.home()
+    return [
+        home / "Library" / "Containers" / "com.tencent.xinWeChat" / "Data" / "Documents" / "xwechat_files",
+        home / "Library" / "Application Support" / "com.tencent.xinWeChat" / "xwechat_files",
+        home / "Documents" / "xwechat_files",
+    ]
+
+
+def _read_tty_confirm(prompt: str) -> str:
+    """Read confirmation from stdin if interactive, otherwise from controlling /dev/tty when piped."""
+    if sys.stdin is not None and sys.stdin.isatty():
+        try:
+            return input(prompt).strip().lower()
+        except EOFError:
+            return ""
+    try:
+        with open("/dev/tty", "w", encoding="utf-8") as tty_out, open("/dev/tty", "r", encoding="utf-8") as tty_in:
+            tty_out.write(prompt)
+            tty_out.flush()
+            return tty_in.readline().strip().lower()
+    except OSError:
+        return ""
 
 
 def parse_wechat_version(version_str: str) -> tuple[int, ...]:
@@ -38,20 +132,25 @@ def is_supported_macos_wechat_version(version_str: str) -> bool:
 
 
 def detect_installed_wechat(app_path: Path = DEFAULT_WECHAT_APP) -> dict[str, object]:
-    plist_path = Path(app_path) / "Contents" / "Info.plist"
+    resolved = resolve_wechat_app_path(app_path)
+    plist_path = Path(resolved) / "Contents" / "Info.plist"
     if not plist_path.is_file():
         return {"installed": False, "version": "", "supported": False, "is_app_store": False}
     version = ""
+    executable = "WeChat"
     try:
         with plist_path.open("rb") as fp:
             info = plistlib.load(fp)
         if isinstance(info, dict):
             version = str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "").strip()
+            executable = str(info.get("CFBundleExecutable") or "WeChat").strip() or "WeChat"
     except Exception:
         version = ""
-    is_mas = (Path(app_path) / "Contents" / "_MASReceipt" / "receipt").is_file()
+    is_mas = (Path(resolved) / "Contents" / "_MASReceipt" / "receipt").is_file()
     return {
         "installed": True,
+        "app_path": str(resolved),
+        "executable": executable,
         "version": version,
         "supported": is_supported_macos_wechat_version(version),
         "is_app_store": is_mas,
@@ -74,20 +173,865 @@ def relax_wx_cli_version_whitelist(source_dir: Path) -> int:
     return patched_count
 
 
-def configure_wx_cli_key(wx_cli_bin: Path, *, key_hex: str = "", wxid: str = "") -> int:
-    """Configure or verify saved local database key via `wx-cli` standard CLI commands."""
+def _wal_checksum(data: bytes, s1: int, s2: int, big_endian: bool) -> tuple[int, int]:
+    fmt = ">II" if big_endian else "<II"
+    for offset in range(0, len(data), 8):
+        w0, w1 = struct.unpack_from(fmt, data, offset)
+        s1 = (s1 + w0 + s2) & 0xFFFFFFFF
+        s2 = (s2 + w1 + s1) & 0xFFFFFFFF
+    return s1, s2
+
+
+def read_wal_page_one(wal_path: Path) -> bytes | None:
+    """Return the latest committed page-1 bytes from a SQLite WAL file after verifying epoch salts & checksums."""
+    try:
+        wal_size = wal_path.stat().st_size
+    except FileNotFoundError:
+        return None
+    if wal_size < WAL_HEADER_SIZE + WAL_FRAME_HEADER_SIZE + PAGE_SIZE:
+        return None
+
+    with wal_path.open("rb") as fp:
+        header = fp.read(WAL_HEADER_SIZE)
+        if len(header) != WAL_HEADER_SIZE:
+            return None
+        magic, _fmt, page_size, _ckpt, salt1, salt2, hdr_ck1, hdr_ck2 = struct.unpack(">IIIIIIII", header)
+        if magic == WAL_MAGIC_BE:
+            big_endian = True
+        elif magic == WAL_MAGIC_LE:
+            big_endian = False
+        else:
+            return None
+        if page_size != PAGE_SIZE:
+            return None
+
+        s1, s2 = _wal_checksum(header[:24], 0, 0, big_endian)
+        if (s1, s2) != (hdr_ck1, hdr_ck2):
+            return None
+
+        pending_page1: bytes | None = None
+        committed_page1: bytes | None = None
+        while True:
+            frame_hdr = fp.read(WAL_FRAME_HEADER_SIZE)
+            if len(frame_hdr) < WAL_FRAME_HEADER_SIZE:
+                break
+            frame_data = fp.read(PAGE_SIZE)
+            if len(frame_data) < PAGE_SIZE:
+                break
+            pgno, db_size, fsalt1, fsalt2, fck1, fck2 = struct.unpack(">IIIIII", frame_hdr)
+            if pgno == 0 or (fsalt1, fsalt2) != (salt1, salt2):
+                break
+            s1, s2 = _wal_checksum(frame_hdr[:8], s1, s2, big_endian)
+            s1, s2 = _wal_checksum(frame_data, s1, s2, big_endian)
+            if (s1, s2) != (fck1, fck2):
+                break
+            if pgno == 1:
+                pending_page1 = frame_data
+            if db_size > 0 and pending_page1 is not None:
+                committed_page1 = pending_page1
+        return committed_page1
+
+
+def _is_encrypted_page1(page1: bytes) -> bool:
+    return (
+        len(page1) == PAGE_SIZE
+        and not page1.startswith(SQLITE_HEADER)
+        and any(b != 0 for b in page1[:SALT_SIZE])
+    )
+
+
+def inspect_wechat_db_access(db_root: Path | None = None) -> dict[str, object]:
+    """Scan local WeChat DB directories while strictly distinguishing TCC EPERM/EACCES from missing DBs."""
+    candidates: list[DatabaseCandidate] = []
+    access_errors: list[dict[str, object]] = []
+    account_dirs_seen: list[str] = []
+
+    def _record_os_error(target: Path, exc: OSError) -> None:
+        if exc.errno in (errno.EPERM, errno.EACCES):
+            access_errors.append(
+                {
+                    "path": str(target),
+                    "errno": exc.errno,
+                    "message": exc.strerror or type(exc).__name__,
+                }
+            )
+
+    for root in iter_xwechat_roots(db_root):
+        try:
+            entries = sorted(root.iterdir())
+        except FileNotFoundError:
+            if db_root is None:
+                container_docs = root.parent
+                try:
+                    if container_docs.exists():
+                        list(container_docs.iterdir())
+                except OSError as exc:
+                    _record_os_error(container_docs, exc)
+            continue
+        except OSError as exc:
+            _record_os_error(root, exc)
+            continue
+
+        for account_dir in entries:
+            if account_dir.name.startswith(".") or account_dir.name in _SKIP_ACCOUNT_DIRS:
+                continue
+            try:
+                if account_dir.is_symlink() or not account_dir.is_dir():
+                    continue
+                db_storage = account_dir / "db_storage"
+                if not db_storage.is_dir():
+                    continue
+            except OSError as exc:
+                _record_os_error(account_dir, exc)
+                continue
+
+            account_dirs_seen.append(account_dir.name)
+
+            def _on_walk_error(exc: OSError) -> None:
+                _record_os_error(Path(exc.filename or db_storage), exc)
+
+            for dirpath, dirnames, filenames in os.walk(db_storage, followlinks=False, onerror=_on_walk_error):
+                dp = Path(dirpath)
+                dirnames[:] = sorted(d for d in dirnames if not (dp / d).is_symlink())
+                for name in sorted(filenames):
+                    if not name.endswith(".db"):
+                        continue
+                    db_path = dp / name
+                    try:
+                        if db_path.is_symlink():
+                            continue
+                        size_bytes = db_path.stat().st_size
+                        page1 = b""
+                        source = "main"
+                        if size_bytes >= PAGE_SIZE:
+                            with db_path.open("rb") as fp:
+                                page1 = fp.read(PAGE_SIZE)
+                        else:
+                            source = "wal_too_small"
+                    except OSError as exc:
+                        _record_os_error(db_path, exc)
+                        continue
+
+                    if len(page1) == PAGE_SIZE and page1.startswith(SQLITE_HEADER):
+                        continue
+
+                    if not _is_encrypted_page1(page1):
+                        try:
+                            wal_page1 = read_wal_page_one(Path(f"{db_path}-wal"))
+                        except OSError as exc:
+                            _record_os_error(Path(f"{db_path}-wal"), exc)
+                            continue
+                        if wal_page1 is not None and _is_encrypted_page1(wal_page1):
+                            page1 = wal_page1
+                            source = "wal" if source == "main" else source
+                        else:
+                            continue
+
+                    rel = db_path.relative_to(db_storage).as_posix()
+                    candidates.append(
+                        DatabaseCandidate(
+                            account=account_dir.name,
+                            path=db_path,
+                            relative_path=rel,
+                            salt=page1[:SALT_SIZE].hex(),
+                            page1=page1,
+                            source=source,
+                            size_bytes=size_bytes,
+                        )
+                    )
+
+    def _sort_key(c: DatabaseCandidate) -> tuple[int, int, str]:
+        name = c.path.name
+        try:
+            prio = _PRIORITY_DB_NAMES.index(name)
+        except ValueError:
+            prio = len(_PRIORITY_DB_NAMES)
+        return (prio, 0 if c.source == "main" else 1, c.relative_path)
+
+    candidates.sort(key=_sort_key)
+
+    if access_errors and not candidates:
+        status = "tcc_denied"
+    elif candidates:
+        status = "ok"
+    else:
+        status = "no_db_candidates"
+
+    return {
+        "status": status,
+        "candidates": candidates,
+        "account_dirs": account_dirs_seen,
+        "access_errors": access_errors,
+    }
+
+
+def discover_wechat_db_candidates(db_root: Path | None = None) -> list[DatabaseCandidate]:
+    """Return encrypted SQLCipher DB page-1 candidates across local WeChat storage directories."""
+    report = inspect_wechat_db_access(db_root)
+    return list(report["candidates"])  # type: ignore[arg-type]
+
+
+def resolve_wx_cli_account_id(wxid: str = "", *, db_root: Path | None = None) -> str:
+    """Resolve the exact `<account_id>` directory name expected by `wx-cli key set <account_id> <hex_key>`."""
+    requested = (wxid or "").strip()
+    discovered: list[str] = []
+    for root in iter_xwechat_roots(db_root):
+        try:
+            if not root.is_dir():
+                continue
+            for child in sorted(root.iterdir()):
+                if child.name.startswith(".") or child.name in _SKIP_ACCOUNT_DIRS or child.is_symlink():
+                    continue
+                if child.is_dir() and ((child / "db_storage").is_dir() or child.name.startswith("wxid_")):
+                    if child.name not in discovered:
+                        discovered.append(child.name)
+        except OSError:
+            continue
+
+    if requested:
+        if requested in discovered:
+            return requested
+        prefix_matches = [name for name in discovered if name.startswith(f"{requested}_")]
+        if len(prefix_matches) == 1:
+            return prefix_matches[0]
+        return requested
+
+    if len(discovered) == 1:
+        return discovered[0]
+    return ""
+
+
+def validate_raw_key(raw_key: bytes, page1: bytes) -> bool:
+    """Verify a 32-byte WeChat SQLCipher raw key against page 1 via PBKDF2-HMAC-SHA512 + HMAC-SHA512."""
+    if len(raw_key) != RAW_KEY_SIZE or len(page1) != PAGE_SIZE:
+        return False
+    salt = page1[:SALT_SIZE]
+    enc_key = hashlib.pbkdf2_hmac("sha512", raw_key, salt, PBKDF2_ROUNDS, dklen=32)
+    mac_salt = bytes(b ^ 0x3A for b in salt)
+    mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=32)
+    mac_data = page1[SALT_SIZE : PAGE_SIZE - HMAC_SIZE] + struct.pack("<I", 1)
+    expected_hmac = hmac.new(mac_key, mac_data, hashlib.sha512).digest()
+    actual_hmac = page1[-HMAC_SIZE:]
+    return hmac.compare_digest(expected_hmac, actual_hmac)
+
+
+def parse_capture_line(line: str) -> tuple[int, int, bytes, str] | None:
+    """Parse `WXKEY|<count>|<rounds>|<pwd_hex>|<salt_hex>` emitted by wx_lldb_capture.py."""
+    stripped = (line or "").strip()
+    if not stripped.startswith("WXKEY|"):
+        return None
+    parts = stripped.split("|")
+    if len(parts) != 5:
+        return None
+    try:
+        count = int(parts[1])
+        rounds = int(parts[2])
+        raw_key = bytes.fromhex(parts[3])
+        salt_hex = parts[4].strip().lower()
+    except ValueError:
+        return None
+    if len(raw_key) != RAW_KEY_SIZE or len(salt_hex) != SALT_SIZE * 2:
+        return None
+    return (count, rounds, raw_key, salt_hex)
+
+
+def parse_capture_error(line: str) -> str | None:
+    stripped = (line or "").strip()
+    if not stripped.startswith("WXERR|"):
+        return None
+    return stripped
+
+
+def check_wechat_signature(
+    app_path: Path = DEFAULT_WECHAT_APP,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[str, object]:
+    """Inspect WeChat.app signature to determine whether LLDB can attach without disabling SIP."""
+    app = resolve_wechat_app_path(app_path)
+    if not app.is_dir():
+        return {"exists": False, "is_adhoc": False, "has_hardened_runtime": False, "ready_for_lldb": False}
+    res = runner(
+        ["codesign", "-dv", "--verbose=4", str(app)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = f"{res.stdout or ''}\n{res.stderr or ''}"
+    is_adhoc = "Signature=adhoc" in output
+    has_runtime = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("Executable="):
+            continue
+        if (stripped.startswith("CodeDirectory ") or stripped.startswith("Runtime Version=")) and re.search(
+            r"\bruntime\b", stripped, flags=re.IGNORECASE
+        ):
+            has_runtime = True
+            break
+    return {
+        "exists": True,
+        "is_adhoc": is_adhoc,
+        "has_hardened_runtime": has_runtime,
+        "ready_for_lldb": is_adhoc and not has_runtime,
+    }
+
+
+def _resolve_console_user() -> tuple[str, str]:
+    sudo_user = os.environ.get("SUDO_USER", "").strip()
+    sudo_uid = os.environ.get("SUDO_UID", "").strip()
+    if sudo_user and sudo_uid:
+        return (sudo_user, sudo_uid)
+    user = os.environ.get("USER", "").strip() or os.environ.get("LOGNAME", "").strip()
+    return (user, str(os.getuid()) if hasattr(os, "getuid") else "")
+
+
+def quit_wechat_gracefully(
+    timeout: float = 20.0,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> bool:
+    """Ask macOS WeChat to activate & quit cleanly via AppleScript (never killall) and wait until it exits."""
+    initial = runner(
+        ["pgrep", "-x", "WeChat"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if initial.returncode != 0:
+        return True
+
+    runner(
+        [
+            "osascript",
+            "-e",
+            'tell application "WeChat" to activate',
+            "-e",
+            'tell application "WeChat" to quit',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        check = runner(
+            ["pgrep", "-x", "WeChat"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if check.returncode != 0:
+            return True
+        time.sleep(0.4)
+    return False
+
+
+def open_wechat_for_console_user(
+    app_path: Path = DEFAULT_WECHAT_APP,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> subprocess.CompletedProcess:
+    app_str = str(resolve_wechat_app_path(app_path))
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        console_user, console_uid = _resolve_console_user()
+        if console_user and console_uid:
+            return runner(
+                ["launchctl", "asuser", console_uid, "sudo", "-u", console_user, "/usr/bin/open", app_str],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+    return runner(["/usr/bin/open", app_str], capture_output=True, text=True, check=False)
+
+
+def prepare_wechat_for_lldb(
+    app_path: Path = DEFAULT_WECHAT_APP,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    interactive: bool = True,
+) -> dict[str, object]:
+    """One-time prep: ad-hoc re-sign WeChat.app (preserving entitlements) so LLDB attaches with SIP enabled."""
+    app = resolve_wechat_app_path(app_path)
+    info = detect_installed_wechat(app)
+    if not info.get("installed"):
+        return {"ok": False, "status": "not_installed", "message": f"未找到桌面微信 ({app})，请先从 https://mac.weixin.qq.com 安装。"}
+    if info.get("is_app_store"):
+        return {
+            "ok": False,
+            "status": "app_store_unsupported",
+            "message": "检测到 Mac App Store 版微信，请改用微信官网独立版 (https://mac.weixin.qq.com) 后重试；切勿关闭 SIP。",
+        }
+    if not info.get("supported"):
+        return {
+            "ok": False,
+            "status": "unsupported_version",
+            "message": f"当前微信版本 ({info.get('version') or '未知'}) 低于 4.1.7，请先从微信官网升级至 4.1.7+ / 4.2.x+。",
+        }
+
+    lldb_check = runner(["xcrun", "--find", "lldb"], capture_output=True, text=True, check=False)
+    if lldb_check.returncode != 0:
+        return {
+            "ok": False,
+            "status": "lldb_missing",
+            "message": "缺少 Xcode Command Line Tools (lldb)，请先执行 xcode-select --install。",
+        }
+
+    sig = check_wechat_signature(app, runner=runner)
+    if sig.get("ready_for_lldb"):
+        verify_existing = runner(
+            ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verify_existing.returncode == 0:
+            return {"ok": True, "status": "already_ready", "signature": sig}
+
+    if interactive:
+        print("准备执行一次性微信本机调试准备（全程保持 SIP 开启，不修改任何聊天记录）：")
+        print(f"  - 目标应用: {app} (v{info.get('version')})")
+        print("  - 操作内容: 正常退出微信 -> 开启 DevToolsSecurity -> 保留 entitlements 的 ad-hoc 重签名")
+        ans = _read_tty_confirm("请输入 y 并按回车继续（输入其他键取消）[y/N]: ")
+        if ans not in ("y", "yes"):
+            return {"ok": False, "status": "cancelled", "message": "已取消微信本机重签名准备。"}
+
+    if not quit_wechat_gracefully(runner=runner):
+        return {
+            "ok": False,
+            "status": "wechat_still_running",
+            "message": "微信未能正常退出（可能存在未完成的迁移/弹窗）。请切到微信按 Command+Q 确认退出后重试；为保护数据库未强制结束进程。",
+        }
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    sudo_prefix = [] if is_root else ["sudo"]
+    if not is_root and interactive:
+        print("接下来若提示 Password:，请输入本机 Mac 开机锁屏密码（输入时屏幕不显示星号，输完按回车即可）...")
+
+    runner([*sudo_prefix, "DevToolsSecurity", "-enable"], check=True)
+
+    console_user, _ = _resolve_console_user()
+    if console_user:
+        grp = runner(
+            ["dscl", ".", "-read", "/Groups/_developer", "GroupMembership"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        members = set((grp.stdout or "").split())
+        if console_user not in members:
+            runner(
+                [*sudo_prefix, "dscl", ".", "append", "/Groups/_developer", "GroupMembership", console_user],
+                check=False,
+            )
+
+    runner(
+        [
+            *sudo_prefix,
+            "codesign",
+            "--force",
+            "--deep",
+            "--sign",
+            "-",
+            "--preserve-metadata=identifier,entitlements",
+            str(app),
+        ],
+        check=True,
+    )
+    verify = runner(
+        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify.returncode != 0:
+        return {
+            "ok": False,
+            "status": "verify_failed",
+            "message": f"重签名完整性校验未通过: {(verify.stderr or verify.stdout).strip()}",
+        }
+    final_sig = check_wechat_signature(app, runner=runner)
+    if not final_sig.get("ready_for_lldb"):
+        return {
+            "ok": False,
+            "status": "signature_not_ready",
+            "message": "重签名完成但 Hardened Runtime 仍未移除；请重新安装微信官网独立版后重试，不要关闭 SIP。",
+            "signature": final_sig,
+        }
+    return {"ok": True, "status": "prepared", "signature": final_sig}
+
+
+def _detach_lldb(proc: subprocess.Popen, *, target_stopped: bool = True) -> bool:
+    if proc.poll() is not None:
+        return proc.returncode == 0
+    cmds = "process detach\nquit\n" if target_stopped else "process interrupt\nprocess detach\nquit\n"
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.write(cmds)
+            proc.stdin.flush()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+        return True
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return False
+
+
+def capture_raw_key_via_lldb(
+    *,
+    db_root: Path | None = None,
+    app_path: Path = DEFAULT_WECHAT_APP,
+    lldb_script: Path = DEFAULT_LLDB_SCRIPT,
+    timeout: float = 180.0,
+    allow_virgin_login: bool = False,
+    lldb_startup_delay: float = 0.0,
+    popen_fn: Callable[..., subprocess.Popen] = subprocess.Popen,
+    launch_fn: Callable[[Path], object] = open_wechat_for_console_user,
+    quit_fn: Callable[[], bool] = quit_wechat_gracefully,
+) -> dict[str, object]:
+    """Attach LLDB to WeChat startup, capture CCKeyDerivationPBKDF raw key, verify page-1 HMAC-SHA512."""
+    access = inspect_wechat_db_access(db_root)
+    if access["status"] == "tcc_denied":
+        if sys.platform == "darwin":
+            subprocess.run(
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                check=False,
+                capture_output=True,
+            )
+        return {
+            "ok": False,
+            "status": "tcc_denied",
+            "message": (
+                "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信本地数据库目录。"
+                "请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 Command+Q 彻底退出并重开终端后重试（切勿关闭 SIP）。"
+            ),
+        }
+
+    candidates: list[DatabaseCandidate] = list(access["candidates"])  # type: ignore[arg-type]
+    if not candidates and not allow_virgin_login:
+        return {
+            "ok": False,
+            "status": "no_db_candidates",
+            "message": "未找到已加密的微信本地数据库，请先打开微信并扫码登录【工作微信】至少一次后重试。",
+        }
+
+    script_path = Path(lldb_script)
+    if not script_path.is_file():
+        return {"ok": False, "status": "script_missing", "message": f"缺少 LLDB 辅助脚本: {script_path}"}
+
+    if not quit_fn():
+        return {
+            "ok": False,
+            "status": "wechat_still_running",
+            "message": "微信未能正常退出，请先在微信按 Command+Q 退出后重试（为保护数据库未强制结束进程）。",
+        }
+
+    by_salt: dict[str, list[DatabaseCandidate]] = {}
+    for cand in candidates:
+        by_salt.setdefault(cand.salt.lower(), []).append(cand)
+
+    env = os.environ.copy()
+    env["WECHAT_AGENT_EXPECTED_SALTS"] = ",".join(sorted(by_salt.keys()))
+    cmd = [
+        "/usr/bin/lldb",
+        "-w",
+        "-n",
+        "WeChat",
+        "-o",
+        f'command script import "{script_path}"',
+        "-o",
+        "capture_keys",
+    ]
+
+    proc = popen_fn(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+
+    resolved_app = resolve_wechat_app_path(app_path)
+    target_stopped = False
+    matched_key_hex = ""
+    matched_cand: DatabaseCandidate | None = None
+    last_error = ""
+    pending_keys: list[tuple[bytes, str]] = []
+
+    def _refresh_and_match(raw_key: bytes, salt_hex: str) -> DatabaseCandidate | None:
+        for cand in by_salt.get(salt_hex, []):
+            if validate_raw_key(raw_key, cand.page1):
+                return cand
+        fresh_access = inspect_wechat_db_access(db_root)
+        for cand in fresh_access["candidates"]:  # type: ignore[union-attr]
+            bucket = by_salt.setdefault(cand.salt.lower(), [])
+            if all(existing.path != cand.path for existing in bucket):
+                bucket.append(cand)
+        for cand in by_salt.get(salt_hex, []):
+            if validate_raw_key(raw_key, cand.page1):
+                return cand
+        return None
+
+    try:
+        if lldb_startup_delay > 0:
+            time.sleep(lldb_startup_delay)
+        launched = launch_fn(resolved_app)
+        if isinstance(launched, subprocess.CompletedProcess) and launched.returncode != 0:
+            detail = (launched.stderr or launched.stdout or "").strip()
+            return {
+                "ok": False,
+                "status": "wechat_launch_failed",
+                "message": f"无法通过系统服务启动微信 ({detail or 'open 返回非零'})；请尝试手动双击打开微信检查系统提示，不要关闭 SIP。",
+            }
+
+        deadline = time.monotonic() + max(5.0, float(timeout))
+        while time.monotonic() < deadline:
+            if proc.stdout is None:
+                break
+
+            if pending_keys:
+                for raw_key, salt_hex in list(pending_keys):
+                    hit = _refresh_and_match(raw_key, salt_hex)
+                    if hit is not None:
+                        matched_key_hex = raw_key.hex()
+                        matched_cand = hit
+                        break
+                if matched_key_hex:
+                    break
+
+            remaining = max(0.1, deadline - time.monotonic())
+            wait_sec = min(0.5, remaining)
+            use_select = False
+            try:
+                proc.stdout.fileno()
+                use_select = True
+            except Exception:
+                use_select = False
+
+            if use_select:
+                ready, _, _ = select.select([proc.stdout], [], [], wait_sec)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+
+            line = proc.stdout.readline()
+            if not line:
+                if proc.poll() is not None:
+                    break
+                continue
+
+            stripped = line.strip()
+            if stripped.startswith("WXSTOP|"):
+                target_stopped = True
+                if matched_key_hex:
+                    break
+                if pending_keys:
+                    raw_key, salt_hex = pending_keys[-1]
+                    hit = _refresh_and_match(raw_key, salt_hex)
+                    if hit is not None:
+                        matched_key_hex = raw_key.hex()
+                        matched_cand = hit
+                        break
+                # Target paused on a non-matching candidate: resume immediately so WeChat never freezes.
+                try:
+                    if proc.stdin and not proc.stdin.closed:
+                        proc.stdin.write("process continue\n")
+                        proc.stdin.flush()
+                        target_stopped = False
+                except OSError:
+                    pass
+                continue
+
+            err = parse_capture_error(stripped)
+            if err:
+                last_error = err
+                break
+
+            parsed = parse_capture_line(stripped)
+            if not parsed:
+                continue
+            _count, _rounds, raw_key, salt_hex = parsed
+            hit = _refresh_and_match(raw_key, salt_hex)
+            if hit is not None:
+                matched_key_hex = raw_key.hex()
+                matched_cand = hit
+                if salt_hex not in env["WECHAT_AGENT_EXPECTED_SALTS"].split(","):
+                    break
+                # If salt was in EXPECTED_SALTS, WXSTOP|<count> is emitted right after WXKEY;
+                # read one brief beat or detach cleanly in finally.
+                break
+            pending_keys.append((raw_key, salt_hex))
+    finally:
+        _detach_lldb(proc, target_stopped=target_stopped or bool(env["WECHAT_AGENT_EXPECTED_SALTS"]))
+
+    if not matched_key_hex or matched_cand is None:
+        msg = last_error or "在超时前未捕获到通过 HMAC-SHA512 校验的微信数据库密钥，请确认已在弹出的微信窗口完成登录。"
+        return {"ok": False, "status": "capture_failed", "message": msg}
+
+    return {
+        "ok": True,
+        "status": "captured",
+        "key_hex": matched_key_hex,
+        "account": matched_cand.account,
+        "db_path": str(matched_cand.path),
+        "db_source": matched_cand.source,
+    }
+
+
+def configure_wx_cli_key(
+    wx_cli_bin: Path,
+    *,
+    key_hex: str = "",
+    wxid: str = "",
+    db_root: Path | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> int:
+    """Configure or verify saved local database key via `wx-cli key set <account_id> <64-hex-key>`."""
     binary = Path(wx_cli_bin)
     if not binary.is_file():
         raise FileNotFoundError(f"wx-cli binary not found: {binary}")
-    if key_hex.strip():
-        cmd = [str(binary), "key", "set", key_hex.strip()]
-        if wxid.strip():
-            cmd.extend(["--wxid", wxid.strip()])
-        subprocess.run(cmd, check=True)
+    clean_key = key_hex.strip().lower()
+    if clean_key:
+        try:
+            raw_bytes = bytes.fromhex(clean_key)
+        except ValueError as exc:
+            raise ValueError("密钥格式无效：必须为 64 位十六进制字符串（32 字节）") from exc
+        if len(raw_bytes) != RAW_KEY_SIZE:
+            raise ValueError("密钥长度无效：必须为 64 位十六进制字符串（32 字节）")
+
+        account_id = resolve_wx_cli_account_id(wxid, db_root=db_root)
+        if not account_id:
+            raise ValueError("wx-cli key set 需要指定微信账号目录 ID（请通过 --wxid 传入，或先登录一次微信）")
+
+        res = runner(
+            [str(binary), "key", "set", account_id, clean_key],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            err_msg = (res.stderr or res.stdout or "").replace(clean_key, "<redacted>").strip()
+            raise RuntimeError(f"wx-cli key set 失败 (account={account_id}): {err_msg}")
         return 0
-    res = subprocess.run([str(binary), "doctor"], capture_output=True, text=True, check=False)
+
+    res = runner([str(binary), "doctor"], capture_output=True, text=True, check=False)
     print(res.stdout or res.stderr, end="")
     return res.returncode
+
+
+def probe_wx_cli_has_account(
+    wx_cli_bin: Path,
+    *,
+    timeout_seconds: float = 12.0,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> bool:
+    """Return True only if wx-cli has a saved raw key AND can decrypt/probe at least one local WeChat account."""
+    binary = Path(wx_cli_bin)
+    if not binary.is_file():
+        return False
+    try:
+        key_list = runner(
+            [str(binary), "key", "list"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if key_list.returncode == 0 and "raw=yes" not in (key_list.stdout or ""):
+            return False
+    except Exception:
+        return False
+
+    try:
+        src_dir = Path(__file__).resolve().parents[1] / "src"
+        if src_dir.is_dir() and str(src_dir) not in sys.path:
+            sys.path.insert(0, str(src_dir))
+        from wechat_agent.collector_daemon.cli import discover_local_wechat_candidates
+
+        candidates = discover_local_wechat_candidates(
+            wx_cli_bin=binary,
+            timeout_seconds=timeout_seconds,
+        )
+        return bool(candidates)
+    except Exception:
+        return False
+
+
+def auto_extract_and_configure_key(
+    wx_cli_bin: Path,
+    *,
+    app_path: Path = DEFAULT_WECHAT_APP,
+    db_root: Path | None = None,
+    lldb_script: Path = DEFAULT_LLDB_SCRIPT,
+    wxid: str = "",
+    timeout: float = 180.0,
+    interactive: bool = True,
+) -> int:
+    """Full no-SIP Apple Silicon bootstrap: TCC check -> ad-hoc prep -> LLDB capture -> HMAC verify -> wx-cli key set."""
+    resolved_app = resolve_wechat_app_path(app_path)
+
+    # 1. Pre-check TCC read access before touching WeChat.app signature.
+    access = inspect_wechat_db_access(db_root)
+    if access["status"] == "tcc_denied":
+        if sys.platform == "darwin":
+            subprocess.run(
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                check=False,
+                capture_output=True,
+            )
+        msg = (
+            "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信数据库目录。"
+            "请在已打开的「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 Command+Q 彻底退出并重开终端后重试（切勿关闭 SIP）。"
+        )
+        print(json.dumps({"ok": False, "status": "tcc_denied", "message": msg}, ensure_ascii=False))
+        return 1
+
+    # 2. Prepare WeChat.app for LLDB attachment with SIP enabled (one-time ad-hoc re-sign).
+    prep = prepare_wechat_for_lldb(app_path=resolved_app, interactive=interactive)
+    if not prep.get("ok"):
+        print(json.dumps({k: v for k, v in prep.items() if k != "key_hex"}, ensure_ascii=False))
+        return 1
+
+    # 3. Launch LLDB + WeChat once (works both for existing DBs and virgin first-time QR scan login).
+    print("正在自动重新打开微信以捕获数据库密钥（全程无需关闭 SIP，密钥仅本地校验并写入 wx-cli，不会打印或上传）...")
+    print("请在弹出的微信窗口点击「进入微信 / 扫码登录工作微信」，并等待聊天主界面加载完成...")
+    cap = capture_raw_key_via_lldb(
+        db_root=db_root,
+        app_path=resolved_app,
+        lldb_script=lldb_script,
+        timeout=timeout,
+        allow_virgin_login=True,
+        lldb_startup_delay=1.0,
+    )
+    if not cap.get("ok"):
+        print(json.dumps({k: v for k, v in cap.items() if k != "key_hex"}, ensure_ascii=False))
+        return 1
+
+    target_account = wxid.strip() or str(cap.get("account") or "").strip()
+    configure_wx_cli_key(
+        wx_cli_bin,
+        key_hex=str(cap["key_hex"]),
+        wxid=target_account,
+        db_root=db_root,
+    )
+    # Never print raw key_hex to stdout/logs.
+    summary = {
+        "ok": True,
+        "status": "key_configured",
+        "account": target_account,
+        "db_source": str(cap.get("db_source") or ""),
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -96,7 +1040,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--relax-source", type=Path, default=None, help="放宽本地 wx-cli 源码的 4.2.x 版本号限制")
     parser.add_argument("--wx-cli-bin", type=Path, default=None, help="wx-cli 可执行文件路径")
     parser.add_argument("--set-key", type=str, default="", help="通过 wx-cli key set 写入本地数据库密钥")
-    parser.add_argument("--wxid", type=str, default="", help="可选绑定的工作微信号 wxid")
+    parser.add_argument("--wxid", type=str, default="", help="微信账号目录 ID（例如 wxid_xxx_ab12）")
+    parser.add_argument(
+        "--probe-ready",
+        action="store_true",
+        help="探测 wx-cli 是否已保存有效原始密钥且可解密本地微信账号（退出码 0=就绪，1=未就绪）",
+    )
+    parser.add_argument(
+        "--auto-extract-key",
+        action="store_true",
+        help="免关闭 SIP 自动提取 macOS 微信数据库密钥并写入 wx-cli",
+    )
+    parser.add_argument("--timeout", type=float, default=180.0, help="LLDB 捕获超时秒数（默认 180）")
+    parser.add_argument("--yes", action="store_true", help="跳过重签名交互确认")
+    parser.add_argument("--app-path", type=Path, default=DEFAULT_WECHAT_APP, help="WeChat.app 路径")
+    parser.add_argument("--db-root", type=Path, default=None, help="xwechat_files 目录路径")
+    parser.add_argument("--lldb-script", type=Path, default=DEFAULT_LLDB_SCRIPT, help="wx_lldb_capture.py 路径")
     args = parser.parse_args(argv)
 
     if args.relax_source is not None:
@@ -104,10 +1063,33 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"relaxed_files": cnt}))
         return 0
 
-    if args.wx_cli_bin is not None:
-        return configure_wx_cli_key(args.wx_cli_bin, key_hex=args.set_key, wxid=args.wxid)
+    if args.probe_ready:
+        if args.wx_cli_bin is None:
+            parser.error("--probe-ready 需要配合 --wx-cli-bin 使用")
+        return 0 if probe_wx_cli_has_account(args.wx_cli_bin) else 1
 
-    info = detect_installed_wechat()
+    if args.auto_extract_key:
+        if args.wx_cli_bin is None:
+            parser.error("--auto-extract-key 需要配合 --wx-cli-bin 使用")
+        return auto_extract_and_configure_key(
+            args.wx_cli_bin,
+            app_path=args.app_path,
+            db_root=args.db_root,
+            lldb_script=args.lldb_script,
+            wxid=args.wxid,
+            timeout=args.timeout,
+            interactive=not args.yes,
+        )
+
+    if args.wx_cli_bin is not None:
+        return configure_wx_cli_key(
+            args.wx_cli_bin,
+            key_hex=args.set_key,
+            wxid=args.wxid,
+            db_root=args.db_root,
+        )
+
+    info = detect_installed_wechat(args.app_path)
     print(json.dumps(info, ensure_ascii=False))
     return 0 if info.get("supported") else 1
 

@@ -957,7 +957,8 @@ def test_self_service_install_script_macos_bash32_utf8_and_zero_args_execution(t
     )
     # Better: symlink real python3 so json parsing & version checks work natively
     (venv_bin / "python").unlink()
-    os.symlink(os.path.realpath("/usr/bin/python3"), venv_bin / "python")
+    import sys
+    os.symlink(os.path.realpath(sys.executable), venv_bin / "python")
     (venv_bin / "pip").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
     (venv_bin / "pip").chmod(0o755)
     (venv_bin / "wechat-collector").write_text(
@@ -986,6 +987,7 @@ def test_self_service_install_script_macos_bash32_utf8_and_zero_args_execution(t
         env=env,
         capture_output=True,
         text=True,
+        start_new_session=True,
     )
     assert proc.returncode == 0, f"Script failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "系统管理员" in proc.stdout
@@ -994,11 +996,11 @@ def test_self_service_install_script_macos_bash32_utf8_and_zero_args_execution(t
     assert 'nohup "${VENV_DIR}/bin/wechat-collector"' not in script_text
     for status in ("wx_cli_unreachable", "partial_success", "paused_account_mismatch"):
         failed = subprocess.run(["bash"], input=script_text, env={**env, "TEST_STATUS": status},
-                                capture_output=True, text=True)
+                                capture_output=True, text=True, start_new_session=True)
         assert failed.returncode and "首次同步未完成" in failed.stderr
         assert "已绑定并启动" not in failed.stdout
     (fake_bin / "launchctl").write_text("#!/usr/bin/env bash\nexit 1\n")
-    failed = subprocess.run(["bash"], input=script_text, env=env, capture_output=True, text=True)
+    failed = subprocess.run(["bash"], input=script_text, env=env, capture_output=True, text=True, start_new_session=True)
     assert failed.returncode and "后台服务注册失败" in failed.stderr
     assert "已绑定并启动" not in failed.stdout
 

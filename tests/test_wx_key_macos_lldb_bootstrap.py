@@ -1,0 +1,427 @@
+from __future__ import annotations
+
+from contextlib import closing
+import errno
+import hashlib
+import hmac
+import importlib.util
+import io
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tarfile
+from unittest.mock import MagicMock
+
+from fastapi.testclient import TestClient
+import pytest
+
+from wechat_agent.api.app import Services, create_app
+from wechat_agent.cloud.auth import CLOUD_SHARED_ACCOUNT_ID, hash_password
+from wechat_agent.config import Settings
+from wechat_agent.storage.db import migrate, open_db
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_wx_key_module():
+    path = REPO_ROOT / "scripts/wx_key_macos_42.py"
+    spec = importlib.util.spec_from_file_location("wx_key_macos_42_audit", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_encrypted_page1(raw_key: bytes, salt: bytes) -> bytes:
+    assert len(raw_key) == 32 and len(salt) == 16
+    body = b"\xAB" * (4096 - 16 - 64)
+    enc_key = hashlib.pbkdf2_hmac("sha512", raw_key, salt, 256000, dklen=32)
+    mac_salt = bytes(b ^ 0x3A for b in salt)
+    mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=32)
+    mac = hmac.new(mac_key, body + struct.pack("<I", 1), hashlib.sha512).digest()
+    return salt + body + mac
+
+
+def _wal_checksum(data: bytes, s1: int, s2: int, big_endian: bool) -> tuple[int, int]:
+    fmt = ">II" if big_endian else "<II"
+    for offset in range(0, len(data), 8):
+        w0, w1 = struct.unpack_from(fmt, data, offset)
+        s1 = (s1 + w0 + s2) & 0xFFFFFFFF
+        s2 = (s2 + w1 + s1) & 0xFFFFFFFF
+    return s1, s2
+
+
+def _make_wal_with_page1(page1: bytes) -> bytes:
+    magic = 0x377F0683
+    salt1, salt2 = 111, 222
+    hdr_prefix = struct.pack(">IIIIII", magic, 3007000, 4096, 0, salt1, salt2)
+    s1, s2 = _wal_checksum(hdr_prefix, 0, 0, True)
+    hdr = hdr_prefix + struct.pack(">II", s1, s2)
+
+    frame_prefix = struct.pack(">IIII", 1, 1, salt1, salt2)
+    fs1, fs2 = _wal_checksum(frame_prefix[:8], s1, s2, True)
+    fs1, fs2 = _wal_checksum(page1, fs1, fs2, True)
+    frame_hdr = frame_prefix + struct.pack(">II", fs1, fs2)
+    return hdr + frame_hdr + page1
+
+
+def test_validate_raw_key_and_parse_lines():
+    mod = _load_wx_key_module()
+    raw_key = bytes.fromhex("11" * 32)
+    salt = bytes.fromhex("22" * 16)
+    page1 = _make_encrypted_page1(raw_key, salt)
+
+    assert mod.validate_raw_key(raw_key, page1) is True
+    assert mod.validate_raw_key(bytes.fromhex("33" * 32), page1) is False
+
+    parsed = mod.parse_capture_line(f"WXKEY|1|256000|{raw_key.hex()}|{salt.hex()}\n")
+    assert parsed == (1, 256000, raw_key, salt.hex())
+    assert mod.parse_capture_line("WXREADY|1|2") is None
+    assert mod.parse_capture_error("WXERR|BREAKPOINT_NOT_FOUND|CCKeyDerivationPBKDF") == (
+        "WXERR|BREAKPOINT_NOT_FOUND|CCKeyDerivationPBKDF"
+    )
+
+
+def test_discover_db_candidates_wal_fallback_and_tcc_eperm_distinction(tmp_path: Path, monkeypatch):
+    mod = _load_wx_key_module()
+    db_storage = tmp_path / "wxid_work_ab12" / "db_storage"
+    (db_storage / "session").mkdir(parents=True)
+    (db_storage / "contact").mkdir(parents=True)
+    (tmp_path / "all_users" / "db_storage").mkdir(parents=True)
+
+    raw_key = bytes.fromhex("44" * 32)
+    salt_main = bytes.fromhex("55" * 16)
+    (db_storage / "session" / "session.db").write_bytes(_make_encrypted_page1(raw_key, salt_main))
+    (db_storage / "plain.db").write_bytes(b"SQLite format 3\x00" + b"\x00" * (4096 - 16))
+    (tmp_path / "all_users" / "db_storage" / "session.db").write_bytes(_make_encrypted_page1(raw_key, salt_main))
+
+    salt_wal = bytes.fromhex("66" * 16)
+    wal_db = db_storage / "contact" / "contact.db"
+    wal_db.write_bytes(b"\x00" * 4096)
+    Path(f"{wal_db}-wal").write_bytes(_make_wal_with_page1(_make_encrypted_page1(raw_key, salt_wal)))
+
+    cands = mod.discover_wechat_db_candidates(tmp_path)
+    assert len(cands) == 2
+    assert {c.account for c in cands} == {"wxid_work_ab12"}
+    assert cands[0].relative_path == "session/session.db"
+    assert cands[0].source == "main"
+    assert cands[1].relative_path == "contact/contact.db"
+    assert cands[1].source == "wal"
+
+    # TCC EPERM must NEVER be collapsed into no_db_candidates
+    blocked_root = tmp_path / "tcc_blocked"
+    blocked_root.mkdir()
+    orig_iterdir = Path.iterdir
+
+    def _eperm_iterdir(self):
+        if self == blocked_root:
+            raise PermissionError(errno.EPERM, "Operation not permitted", str(self))
+        return orig_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", _eperm_iterdir)
+    access = mod.inspect_wechat_db_access(blocked_root)
+    assert access["status"] == "tcc_denied"
+    assert len(access["access_errors"]) == 1
+
+
+def test_check_signature_and_prepare_wechat_for_lldb_guards(tmp_path: Path):
+    mod = _load_wx_key_module()
+    # Place app inside a directory named 'runtime' to ensure path doesn't false-positive Hardened Runtime
+    app = tmp_path / "runtime" / "WeChat.app"
+    contents = app / "Contents"
+    contents.mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        b'<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>4.2.1.12</string></dict></plist>'
+    )
+
+    # 1. Mac App Store receipt rejected
+    mas_dir = contents / "_MASReceipt"
+    mas_dir.mkdir()
+    (mas_dir / "receipt").write_bytes(b"mas")
+    res_mas = mod.prepare_wechat_for_lldb(app, interactive=False)
+    assert res_mas["ok"] is False and res_mas["status"] == "app_store_unsupported"
+    (mas_dir / "receipt").unlink()
+
+    # 2. Already ad-hoc inside /runtime/ path -> ready_for_lldb True, idempotent
+    def runner_adhoc(cmd, **_kwargs):
+        if cmd[:2] == ["xcrun", "--find"]:
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
+        if cmd[:2] == ["codesign", "-dv"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "",
+                f"Executable={app}/Contents/MacOS/WeChat\nSignature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n",
+            )
+        if cmd[:2] == ["codesign", "--verify"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    res_ready = mod.prepare_wechat_for_lldb(app, runner=runner_adhoc, interactive=False)
+    assert res_ready["ok"] is True and res_ready["status"] == "already_ready"
+
+    # 3. Fails closed if WeChat refuses to quit (never runs codesign on running WeChat)
+    monkeypatch_time = [0.0]
+
+    def runner_stuck_wechat(cmd, **_kwargs):
+        if cmd[:2] == ["xcrun", "--find"]:
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
+        if cmd[:2] == ["codesign", "-dv"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "", "Signature size=9000\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n"
+            )
+        if cmd[:2] == ["pgrep", "-x"]:
+            monkeypatch_time[0] += 10.0
+            return subprocess.CompletedProcess(cmd, 0, "12345\n", "")
+        if cmd[0] == "osascript":
+            return subprocess.CompletedProcess(cmd, 1, "", "User canceled (-128)")
+        if "codesign" in cmd and "--sign" in cmd:
+            raise AssertionError("Must NEVER run codesign while WeChat is still running")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    orig_monotonic = mod.time.monotonic
+    orig_sleep = mod.time.sleep
+    mod.time.monotonic = lambda: monkeypatch_time[0]
+    mod.time.sleep = lambda _s: None
+    try:
+        res_stuck = mod.prepare_wechat_for_lldb(app, runner=runner_stuck_wechat, interactive=False)
+        assert res_stuck["ok"] is False and res_stuck["status"] == "wechat_still_running"
+    finally:
+        mod.time.monotonic = orig_monotonic
+        mod.time.sleep = orig_sleep
+
+    # 4. Hardened Runtime -> graceful quit -> DevToolsSecurity -> codesign --sign - -> verify
+    calls: list[list[str]] = []
+    dv_count = 0
+
+    def runner_resign(cmd, **_kwargs):
+        nonlocal dv_count
+        calls.append(list(cmd))
+        if cmd[:2] == ["xcrun", "--find"]:
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
+        if cmd[:2] == ["codesign", "-dv"]:
+            dv_count += 1
+            if dv_count == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 0, "", "Signature size=9000\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n"
+                )
+            return subprocess.CompletedProcess(
+                cmd, 0, "", "Signature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n"
+            )
+        if cmd[:2] == ["pgrep", "-x"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res_prep = mod.prepare_wechat_for_lldb(app, runner=runner_resign, interactive=False)
+    assert res_prep["ok"] is True and res_prep["status"] == "prepared"
+    assert any("DevToolsSecurity" in c for c in calls)
+    assert any("codesign" in c and "--preserve-metadata=identifier,entitlements" in c for c in calls)
+
+
+def test_capture_raw_key_via_lldb_existing_and_virgin_first_login(tmp_path: Path):
+    mod = _load_wx_key_module()
+    fake_script = tmp_path / "wx_lldb_capture.py"
+    fake_script.write_text("# stub\n", encoding="utf-8")
+
+    # Case A: Existing DB on disk, first WXSTOP has wrong key (must auto-continue!), second matches
+    existing_root = tmp_path / "existing"
+    sess_dir = existing_root / "wxid_demo_9a8b" / "db_storage" / "session"
+    sess_dir.mkdir(parents=True)
+    good_key = bytes.fromhex("77" * 32)
+    bad_key = bytes.fromhex("12" * 32)
+    salt = bytes.fromhex("88" * 16)
+    (sess_dir / "session.db").write_bytes(_make_encrypted_page1(good_key, salt))
+
+    stdin_a = io.StringIO()
+    stdout_a = io.StringIO(
+        f"WXREADY|1|1\n"
+        f"WXKEY|1|256000|{bad_key.hex()}|{salt.hex()}\n"
+        f"WXSTOP|1\n"
+        f"WXKEY|2|256000|{good_key.hex()}|{salt.hex()}\n"
+        f"WXSTOP|2\n"
+    )
+    proc_a = MagicMock()
+    proc_a.stdin = stdin_a
+    proc_a.stdout = stdout_a
+    proc_a.poll.return_value = None
+    proc_a.wait.return_value = 0
+
+    res_a = mod.capture_raw_key_via_lldb(
+        db_root=existing_root,
+        app_path=tmp_path / "WeChat.app",
+        lldb_script=fake_script,
+        timeout=10.0,
+        popen_fn=lambda *a, **kw: proc_a,
+        launch_fn=lambda _p: subprocess.CompletedProcess(["open"], 0, "", ""),
+        quit_fn=lambda: True,
+    )
+    assert res_a["ok"] is True
+    assert res_a["key_hex"] == good_key.hex()
+    assert res_a["account"] == "wxid_demo_9a8b"
+    assert "process continue\n" in stdin_a.getvalue()
+    assert "process detach\nquit\n" in stdin_a.getvalue()
+
+    # Case B: Brand-new virgin Mac (0 DBs before WeChat launches; DB written during launch_fn!)
+    virgin_root = tmp_path / "virgin"
+    virgin_root.mkdir()
+    virgin_key = bytes.fromhex("99" * 32)
+    virgin_salt = bytes.fromhex("aa" * 16)
+
+    stdin_b = io.StringIO()
+    stdout_b = io.StringIO(
+        f"WXREADY|1|1\nWXKEY|1|256000|{virgin_key.hex()}|{virgin_salt.hex()}\n"
+    )
+    proc_b = MagicMock()
+    proc_b.stdin = stdin_b
+    proc_b.stdout = stdout_b
+    proc_b.poll.return_value = None
+    proc_b.wait.return_value = 0
+
+    def _virgin_launch(_app: Path):
+        new_db_dir = virgin_root / "wxid_brandnew_1f2e" / "db_storage" / "session"
+        new_db_dir.mkdir(parents=True)
+        (new_db_dir / "session.db").write_bytes(_make_encrypted_page1(virgin_key, virgin_salt))
+        return subprocess.CompletedProcess(["open"], 0, "", "")
+
+    res_b = mod.capture_raw_key_via_lldb(
+        db_root=virgin_root,
+        app_path=tmp_path / "WeChat.app",
+        lldb_script=fake_script,
+        timeout=10.0,
+        allow_virgin_login=True,
+        popen_fn=lambda *a, **kw: proc_b,
+        launch_fn=_virgin_launch,
+        quit_fn=lambda: True,
+    )
+    assert res_b["ok"] is True
+    assert res_b["key_hex"] == virgin_key.hex()
+    assert res_b["account"] == "wxid_brandnew_1f2e"
+    assert "process interrupt\nprocess detach\nquit\n" in stdin_b.getvalue()
+
+
+def test_configure_wx_cli_key_positional_syntax_and_secret_redaction(tmp_path: Path):
+    mod = _load_wx_key_module()
+    fake_bin = tmp_path / "wx-cli"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    db_root = tmp_path / "xwechat_files"
+    (db_root / "wxid_sales01_c3d4" / "db_storage").mkdir(parents=True)
+
+    calls: list[list[str]] = []
+    secret_hex = "ab" * 32
+
+    def ok_runner(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "Key saved\n", "")
+
+    # Passing short wxid resolves to exact xwechat_files directory name `wxid_sales01_c3d4`
+    rc = mod.configure_wx_cli_key(
+        fake_bin,
+        key_hex=secret_hex,
+        wxid="wxid_sales01",
+        db_root=db_root,
+        runner=ok_runner,
+    )
+    assert rc == 0
+    assert calls == [[str(fake_bin), "key", "set", "wxid_sales01_c3d4", secret_hex]]
+
+    # Failure redacts secret key material from exception text
+    def fail_runner(cmd, **_kwargs):
+        return subprocess.CompletedProcess(cmd, 1, "", f"failed for {secret_hex}")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        mod.configure_wx_cli_key(
+            fake_bin,
+            key_hex=secret_hex,
+            wxid="wxid_sales01_c3d4",
+            db_root=db_root,
+            runner=fail_runner,
+        )
+    assert secret_hex not in str(exc_info.value)
+    assert "<redacted>" in str(exc_info.value)
+
+
+def test_probe_wx_cli_has_account_checks_key_list_and_candidates(tmp_path: Path, monkeypatch):
+    mod = _load_wx_key_module()
+    fake_bin = tmp_path / "wx-cli"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # 1. No raw=yes in `wx-cli key list` -> fast False without spawning worker
+    assert (
+        mod.probe_wx_cli_has_account(
+            fake_bin,
+            runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "No keys stored.\n", ""),
+        )
+        is False
+    )
+
+    # 2. `raw=yes` present -> delegates to real `discover_local_wechat_candidates`
+    import wechat_agent.collector_daemon.cli as daemon_cli
+
+    monkeypatch.setattr(
+        daemon_cli,
+        "discover_local_wechat_candidates",
+        lambda **_kw: [{"wxid": "wxid_sales01", "nickname": "销售一号"}],
+    )
+    assert (
+        mod.probe_wx_cli_has_account(
+            fake_bin,
+            runner=lambda cmd, **_kw: subprocess.CompletedProcess(
+                cmd, 0, "wxid_sales01_c3d4 (v4.2.1, raw=yes enc=0 img=no)\n", ""
+            ),
+        )
+        is True
+    )
+
+
+def test_bundle_tarball_and_bash32_scripts_zero_dev_assumptions(tmp_path: Path):
+    db_path = tmp_path / "archive.sqlite3"
+    with closing(open_db(db_path)) as conn:
+        migrate(conn)
+        conn.execute(
+            "INSERT INTO accounts(account_id, display_name) VALUES (?, 'Cloud Shared')",
+            (CLOUD_SHARED_ACCOUNT_ID,),
+        )
+        conn.execute(
+            """
+            INSERT INTO cloud_users(user_id, username, display_name, password_hash, role, allowed_regions_json, active)
+            VALUES ('u_admin', 'admin', '管理员', ?, 'admin', '["eu"]', 1)
+            """,
+            (hash_password("pass_123"),),
+        )
+        conn.commit()
+
+    settings = Settings(
+        data_dir=tmp_path,
+        run_mode="cloud",
+        admin_init_username="admin",
+        admin_init_password="admin_password_123",
+        session_secret="cloud-lldb-bundle-test-secret-32c",
+    )
+    app = create_app(settings, Services(auto_run=False))
+    with TestClient(app) as client:
+        r_login = client.post("/api/cloud/auth/login", json={"username": "admin", "password": "pass_123"})
+        assert r_login.status_code == 200
+        tok = client.get("/api/cloud/me/collector-onboarding").json()["bind_token"]
+        install_sh = client.get(f"/api/collector/v1/install.sh?token={tok}").text
+        bundle_bytes = client.get(f"/api/collector/v1/bundle.tar.gz?token={tok}").content
+
+    with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:gz") as tf:
+        names = set(tf.getnames())
+    assert "scripts/wx_key_macos_42.py" in names
+    assert "scripts/wx_lldb_capture.py" in names
+
+    unbraced_utf8_re = re.compile(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]")
+    for label, content in (
+        ("install.sh", install_sh),
+        ("scripts/install-mac-collector.sh", (REPO_ROOT / "scripts/install-mac-collector.sh").read_text(encoding="utf-8")),
+    ):
+        assert "--probe-ready" in content, label
+        assert "--auto-extract-key" in content, label
+        assert "(: </dev/tty) 2>/dev/null" in content, label
+        assert "[[ -r /dev/tty ]]" not in content, label
+        assert unbraced_utf8_re.findall(content) == [], label
+        syn = subprocess.run(["bash", "-n"], input=content, text=True, capture_output=True, check=False)
+        assert syn.returncode == 0, f"{label}: {syn.stderr}"

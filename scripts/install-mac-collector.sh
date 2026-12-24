@@ -126,6 +126,58 @@ CONFIG_JSON="$COLLECTOR_HOME/config.json"
 WX_CLI_BIN="$(ls -1d "$ROOT_DIR"/.local/tools/wx-cli/*/bin/wx-cli 2>/dev/null | sort -V | tail -n 1 || true)"
 BOUND_WXID=""
 
+WECHAT_CONTAINER_DIR="${HOME}/Library/Containers/com.tencent.xinWeChat/Data/Documents"
+if [[ "$(uname -s)" == "Darwin" && -e "${HOME}/Library/Containers/com.tencent.xinWeChat" ]] && ! ls "${WECHAT_CONTAINER_DIR}" >/dev/null 2>&1; then
+  echo ""
+  echo "⚠️ 检测到 macOS 隐私设置尚未授权当前终端应用读取微信本地数据目录："
+  echo "   1) 已为您打开「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」"
+  echo "   2) 请在列表中勾选当前终端应用（如 终端 Terminal / iTerm / Warp；若无则点 + 号添加）"
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" >/dev/null 2>&1 || true
+  if (: </dev/tty) 2>/dev/null; then
+    read -r -p "   授权完成后请按【回车键】继续（若系统提示退出并重开终端，请重开后再运行本脚本）..." _ </dev/tty || true
+  fi
+  if ! ls "${WECHAT_CONTAINER_DIR}" >/dev/null 2>&1; then
+    echo "⚠️ 当前终端窗口尚未加载新的「完全磁盘访问权限」，请按 Command+Q 彻底退出并重开终端后重试。" >&2
+    exit 1
+  fi
+fi
+
+if [[ "$(uname -s)" == "Darwin" && "${WECHAT_COLLECTOR_SKIP_KEY_BOOTSTRAP:-0}" != "1" && -n "${WX_CLI_BIN}" && -x "${WX_CLI_BIN}" && -f "${ROOT_DIR}/scripts/wx_key_macos_42.py" ]]; then
+  if ! "${VENV_DIR}/bin/python" "${ROOT_DIR}/scripts/wx_key_macos_42.py" --probe-ready --wx-cli-bin "${WX_CLI_BIN}" >/dev/null 2>&1; then
+    if [[ "$(uname -m)" == "arm64" ]]; then
+      echo "==> [2.5/5] 检测到本机微信尚未配置数据库密钥（无需关闭 SIP），准备自动提取..."
+      if ! xcrun --find lldb >/dev/null 2>&1; then
+        echo "   首次提取密钥需要 macOS 命令行调试工具 (lldb)，正在唤起系统安装弹窗..."
+        xcode-select --install >/dev/null 2>&1 || true
+        if (: </dev/tty) 2>/dev/null; then
+          echo "   请在弹出的系统提示框点击「安装」，安装完成后脚本将自动继续..."
+          until xcrun --find lldb >/dev/null 2>&1; do
+            sleep 3
+          done
+        else
+          echo "⚠️ 缺少 Xcode Command Line Tools (lldb)，请先执行 xcode-select --install 后重试。" >&2
+          exit 1
+        fi
+      fi
+      if (: </dev/tty) 2>/dev/null; then
+        if ! "${VENV_DIR}/bin/python" "${ROOT_DIR}/scripts/wx_key_macos_42.py" \
+          --auto-extract-key \
+          --wx-cli-bin "${WX_CLI_BIN}" \
+          --timeout 180 </dev/tty; then
+          echo "⚠️ 微信数据库密钥自动提取未完成，请按上方提示处理后重试（切勿关闭 SIP）。" >&2
+          exit 1
+        fi
+      else
+        echo "⚠️ 当前为非交互终端环境，无法完成首次微信密钥提取确认；请在 Mac「终端」窗口直接运行。" >&2
+        exit 1
+      fi
+    else
+      echo "⚠️ 当前 Mac 为 Intel (x86_64) 架构，暂不支持免关 SIP 的 arm64 LLDB 自动提取，请先通过 wx-cli key set 配置密钥后重试。" >&2
+      exit 1
+    fi
+  fi
+fi
+
 if [[ -n "$BIND_TOKEN" ]]; then
   echo "==> [3/5] 按微信昵称选择要绑定的工作微信并自动关联云端账号..."
   launchctl unload "$HOME/Library/LaunchAgents/com.temucrm.wechat-collector-menubar.plist" >/dev/null 2>&1 || true

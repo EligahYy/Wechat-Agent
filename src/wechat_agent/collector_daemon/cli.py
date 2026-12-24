@@ -295,7 +295,13 @@ def select_wechat_account_candidate(
 ) -> dict[str, Any]:
     """Select a WeChat account by `--wxid`, `--nickname` substring, or interactive numbered/nickname prompt."""
     if not candidates:
-        raise RuntimeError("未检测到本机已登录或已解密的桌面微信，请先登录【工作微信】后重试。")
+        raise RuntimeError(
+            "未检测到本机已登录或已解密的桌面微信，请先登录【工作微信】后重试。"
+            "（切勿关闭 SIP，无需 csrutil disable；Apple Silicon Mac 可运行 "
+            "~/.wechat-agent-collector/venv/bin/python ~/.wechat-agent-collector/runtime/scripts/wx_key_macos_42.py "
+            "--auto-extract-key --wx-cli-bin ~/.wechat-agent-collector/runtime/.local/tools/wx-cli/prebuilt/bin/wx-cli "
+            "免关 SIP 自动提取密钥）"
+        )
 
     wq = (wxid_query or "").strip()
     if wq:
