@@ -17,6 +17,7 @@ from ..cloud.ingest import (
     CollectorPushBatch,
     authenticate_collector_token,
     ingest_collector_batch,
+    mark_collector_offline,
     record_collector_heartbeat,
 )
 from ..cloud.regions import CLOUD_SHARED_ACCOUNT_ID
@@ -105,6 +106,14 @@ def collector_heartbeat(request: Request, payload: HeartbeatPayload):
                 },
             )
     return {"ok": True, "collector_wxid": wxid, **snap}
+
+
+@router.post("/api/collector/v1/offline")
+def collector_offline(request: Request):
+    col = _require_collector(request)
+    wxid = str(col["collector_wxid"])
+    with closing(open_existing_db(request.app.state.database_path)) as conn:
+        return mark_collector_offline(conn, wxid)
 
 
 @router.post("/api/collector/v1/push")

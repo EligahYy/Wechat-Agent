@@ -264,7 +264,36 @@ def load_collector_diagnostics_map(conn: sqlite3.Connection) -> dict[str, dict[s
     return out
 
 
-def _apply_collector_diag(item: dict[str, Any], diag_map: dict[str, dict[str, str]]) -> dict[str, Any]:
+COLLECTOR_HEARTBEAT_TTL_SECONDS = 480
+
+
+def _is_heartbeat_stale(
+    last_heartbeat_at: Any,
+    *,
+    now_dt: datetime | None = None,
+    ttl_seconds: int = COLLECTOR_HEARTBEAT_TTL_SECONDS,
+) -> bool:
+    raw = str(last_heartbeat_at or "").strip()
+    if not raw:
+        return False
+    try:
+        hb_dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if hb_dt.tzinfo is None:
+            hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+        ref_now = now_dt or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        return (ref_now - hb_dt).total_seconds() > float(ttl_seconds)
+    except ValueError:
+        return False
+
+
+def _apply_collector_diag(
+    item: dict[str, Any],
+    diag_map: dict[str, dict[str, str]],
+    *,
+    now_dt: datetime | None = None,
+) -> dict[str, Any]:
     d = diag_map.get(str(item.get("collector_wxid") or ""))
     if d:
         if d.get("status_override") and item.get("status") == "offline":
@@ -272,6 +301,16 @@ def _apply_collector_diag(item: dict[str, Any], diag_map: dict[str, dict[str, st
         item["last_error"] = d.get("last_error") or ""
     else:
         item["last_error"] = ""
+
+    if _is_heartbeat_stale(item.get("last_heartbeat_at"), now_dt=now_dt):
+        if item.get("status") in ("online", "wechat_locked", "wx_cli_error"):
+            item["status"] = "offline"
+            item["last_error"] = ""
+
+    if "pushed_today_count" in item and "pushed_today_date" in item:
+        pt_date = str(item.get("pushed_today_date") or "").strip()
+        if pt_date and pt_date != beijing_today().isoformat():
+            item["pushed_today_count"] = 0
     return item
 
 
@@ -298,7 +337,7 @@ def list_user_collector_accounts(conn: sqlite3.Connection, user_id: str) -> list
     rows = conn.execute(
         """
         SELECT collector_wxid, display_name, default_region, status, wechat_version,
-               last_heartbeat_at, last_push_at, pushed_today_count
+               last_heartbeat_at, last_push_at, pushed_today_count, pushed_today_date
         FROM collector_accounts
         WHERE owner_user_id = ? AND enabled = 1 AND trim(COALESCE(token_hash, '')) != ''
         ORDER BY created_at ASC
@@ -541,6 +580,33 @@ def record_collector_heartbeat(
     if db_status == "account_mismatch":
         raise CollectorAccountMismatchError(collector_wxid, act_wxid)
     return snap
+
+
+def mark_collector_offline(
+    conn: sqlite3.Connection,
+    collector_wxid: str,
+    *,
+    reason: str = "",
+) -> dict[str, Any]:
+    now = _utc_now()
+    with atomic_transaction(conn):
+        conn.execute(
+            """
+            UPDATE collector_accounts
+            SET status = 'offline',
+                updated_at = ?
+            WHERE collector_wxid = ?
+            """,
+            (now, collector_wxid),
+        )
+        _save_collector_diagnostic(
+            conn,
+            collector_wxid,
+            status_override="",
+            last_error=(reason or "").strip(),
+            now=now,
+        )
+    return {"ok": True, "collector_wxid": collector_wxid, "status": "offline"}
 
 
 def ingest_collector_batch(

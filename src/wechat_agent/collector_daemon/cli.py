@@ -698,6 +698,29 @@ def stop_managed(cfg_p: Path, wx_cli_bin: Path | None, *, include_menubar: bool 
     terminate_collector_wx_cli_workers(cfg_p.parent, wx_cli_bin)
 
 
+async def _notify_cloud_collector_offline(
+    cfg: CollectorConfig,
+    *,
+    cloud_transport: httpx.AsyncBaseTransport | None = None,
+) -> bool:
+    if not cfg.collector_token or not cfg.cloud_base_url:
+        return False
+    try:
+        verify = cloud_tls(cfg.cloud_base_url, cfg.ca_cert_path, cloud_transport)
+        async with httpx.AsyncClient(
+            base_url=cfg.cloud_base_url.rstrip("/"),
+            headers={"Authorization": f"Bearer {cfg.collector_token}"},
+            timeout=httpx.Timeout(3.0, connect=1.5),
+            trust_env=False,
+            verify=verify,
+            transport=cloud_transport,
+        ) as client:
+            resp = await client.post("/api/collector/v1/offline")
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
 async def async_unbind_collector(
     *,
     config_path: Path,
@@ -709,6 +732,8 @@ async def async_unbind_collector(
         return {"ok": True, "already_unbound": True}
     cfg = load_collector_config(cfg_p)
     result: dict[str, Any] = {"ok": True}
+    if not purge and cfg.collector_token:
+        result["notified_offline"] = await _notify_cloud_collector_offline(cfg, cloud_transport=cloud_transport)
     if purge and cfg.collector_token:
         verify = cloud_tls(cfg.cloud_base_url, cfg.ca_cert_path, cloud_transport)
         async with httpx.AsyncClient(
@@ -775,6 +800,8 @@ async def async_uninstall_collector(
         try:
             cfg = load_collector_config(cfg_p)
             wx_bin = cfg.wx_cli_bin
+            if not purge_cloud and cfg.collector_token:
+                result["notified_offline"] = await _notify_cloud_collector_offline(cfg, cloud_transport=cloud_transport)
             if purge_cloud and cfg.collector_token:
                 verify = cloud_tls(cfg.cloud_base_url, cfg.ca_cert_path, cloud_transport)
                 async with httpx.AsyncClient(
@@ -928,6 +955,11 @@ async def _daemon_loop(cfg: CollectorConfig, interval_seconds: int, *, config_pa
                 wait_s = min(wait_s, float(rem) + 0.5)
             await _wait_for_stop_or_wake(stop_event, wake_event, wait_s)
     finally:
+        if stop_event.is_set():
+            try:
+                await _notify_cloud_collector_offline(active_cfg)
+            except Exception:
+                pass
         if hasattr(signal, "SIGUSR1"):
             try:
                 loop.remove_signal_handler(signal.SIGUSR1)
