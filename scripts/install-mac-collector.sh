@@ -93,13 +93,21 @@ fi
 }
 
 echo "==> [2/5] 准备本地只读数据源 wx-cli 与 Python 采集运行环境..."
-bash "$ROOT_DIR/scripts/install-wx-cli.sh"
-VENV_DIR="$ROOT_DIR/.venv"
-if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-  "$PYTHON_BIN" -m venv "$VENV_DIR"
+EXISTING_WX_CLI="$(ls -1d \
+  "${ROOT_DIR}"/.local/tools/wx-cli/*/bin/wx-cli \
+  "${HOME}"/.wechat-agent-collector/runtime/.local/tools/wx-cli/*/bin/wx-cli 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ -n "${EXISTING_WX_CLI}" && -x "${EXISTING_WX_CLI}" ]]; then
+  echo "   已复用本机现有 wx-cli 组件 (${EXISTING_WX_CLI})"
+else
+  bash "${ROOT_DIR}/scripts/install-wx-cli.sh"
 fi
-"$VENV_DIR/bin/pip" install --upgrade pip >/dev/null
-"$VENV_DIR/bin/pip" install -e "$ROOT_DIR"
+VENV_DIR="${ROOT_DIR}/.venv"
+if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
+  "${PYTHON_BIN}" -m venv "${VENV_DIR}"
+fi
+"${VENV_DIR}/bin/pip" install --disable-pip-version-check --timeout 8 -q -e "${ROOT_DIR}" -i https://pypi.tuna.tsinghua.edu.cn/simple \
+  || "${VENV_DIR}/bin/pip" install --disable-pip-version-check --timeout 10 -q -e "${ROOT_DIR}" -i https://mirrors.aliyun.com/pypi/simple/ \
+  || "${VENV_DIR}/bin/pip" install --disable-pip-version-check -e "${ROOT_DIR}"
 
 COLLECTOR_HOME="$HOME/.wechat-agent-collector"
 mkdir -p "$COLLECTOR_HOME/logs"
@@ -123,7 +131,12 @@ elif [[ -n "$CA_CERT_PATH" && ! "$CA_CERT_PATH" -ef "$COLLECTOR_HOME/collector-c
 fi
 
 CONFIG_JSON="$COLLECTOR_HOME/config.json"
-WX_CLI_BIN="$(ls -1d "$ROOT_DIR"/.local/tools/wx-cli/*/bin/wx-cli 2>/dev/null | sort -V | tail -n 1 || true)"
+WX_CLI_BIN="$(ls -1d \
+  "${ROOT_DIR}"/.local/tools/wx-cli/*/bin/wx-cli \
+  "${HOME}"/.wechat-agent-collector/runtime/.local/tools/wx-cli/*/bin/wx-cli 2>/dev/null | sort -V | tail -n 1 || true)"
+if [[ -z "${WX_CLI_BIN}" ]] && command -v wx-cli >/dev/null 2>&1; then
+  WX_CLI_BIN="$(command -v wx-cli)"
+fi
 BOUND_WXID=""
 
 WECHAT_CONTAINER_DIR="${HOME}/Library/Containers/com.tencent.xinWeChat/Data/Documents"
@@ -226,9 +239,10 @@ mkdir -p "$LAUNCH_AGENTS_DIR" "$COLLECTOR_HOME/wx-runtime"
 
 WX_PLIST="$LAUNCH_AGENTS_DIR/com.temucrm.wx-cli-serve.plist"
 WX_ACCOUNT_XML=""
-if [[ -n "$BOUND_WXID" ]]; then
+if [[ -n "${BOUND_WXID}" ]]; then
+  WX_DIR_ACCOUNT="$("${VENV_DIR}/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]); from wx_key_macos_42 import resolve_wx_cli_account_id; print(resolve_wx_cli_account_id(sys.argv[2]))' "${ROOT_DIR}/scripts" "${BOUND_WXID}" 2>/dev/null || echo "${BOUND_WXID}")"
   WX_ACCOUNT_XML="    <string>--account</string>
-    <string>${BOUND_WXID}</string>"
+    <string>${WX_DIR_ACCOUNT:-${BOUND_WXID}}</string>"
 fi
 if [[ -n "$WX_CLI_BIN" && -x "$WX_CLI_BIN" ]]; then
   cat >"$WX_PLIST" <<PLIST
@@ -272,6 +286,13 @@ cat >"$COLLECTOR_PLIST" <<PLIST
 <dict>
   <key>Label</key>
   <string>com.temucrm.wechat-collector</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
     <string>${VENV_DIR}/bin/wechat-collector</string>
@@ -298,7 +319,7 @@ if command -v launchctl >/dev/null 2>&1; then
   if [[ -f "$WX_PLIST" ]]; then
     launchctl unload "$WX_PLIST" >/dev/null 2>&1 || true
     launchctl load -w "$WX_PLIST"
-    for _ in $(seq 1 30); do
+    for _ in $(seq 1 90); do
       if curl --noproxy '*' -fsS --max-time 1 "http://127.0.0.1:${WX_CLI_PORT}/api/v1/health" >/dev/null 2>&1; then
         break
       fi

@@ -422,7 +422,21 @@ class CollectorDaemon:
 
         account_modes: list[str | None] = []
         if self.config.expected_wxid.strip():
-            account_modes.append(self.config.expected_wxid.strip())
+            exp_wxid = self.config.expected_wxid.strip()
+            account_modes.append(exp_wxid)
+            for xroot in (
+                Path.home() / "Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files",
+                Path.home() / "Library/Application Support/com.tencent.xinWeChat/xwechat_files",
+                Path.home() / "Documents/xwechat_files",
+            ):
+                try:
+                    if not xroot.is_dir():
+                        continue
+                    for child in sorted(xroot.iterdir()):
+                        if child.is_dir() and child.name.startswith(f"{exp_wxid}_") and child.name not in account_modes:
+                            account_modes.append(child.name)
+                except OSError:
+                    continue
         account_modes.append(None)
 
         last_err = ""

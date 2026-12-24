@@ -528,6 +528,7 @@ fi
 
 WX_CLI_BIN="$(ls -1d \
   "${{RUNTIME_DIR}}"/.local/tools/wx-cli/*/bin/wx-cli \
+  "${{PWD}}"/.local/tools/wx-cli/*/bin/wx-cli \
   "${{HOME}}"/Codes/Wechat-Agent/.local/tools/wx-cli/*/bin/wx-cli \
   "${{HOME}}"/Wechat-Agent/.local/tools/wx-cli/*/bin/wx-cli \
   /opt/Wechat-Agent/.local/tools/wx-cli/*/bin/wx-cli 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -720,8 +721,9 @@ if [[ -n "${{WX_CLI_BIN}}" && -x "${{WX_CLI_BIN}}" ]]; then
       echo "本地端口已由其他微信账号占用，未停止该进程。请检查账号与端口。" >&2
       exit 1
     fi
+    WX_DIR_ACCOUNT="$("${{VENV_DIR}}/bin/python" -c 'import sys; sys.path.insert(0, sys.argv[1]); from wx_key_macos_42 import resolve_wx_cli_account_id; print(resolve_wx_cli_account_id(sys.argv[2]))' "${{RUNTIME_DIR}}/scripts" "${{BOUND_WXID}}" 2>/dev/null || echo "${{BOUND_WXID}}")"
     : >"${{COLLECTOR_HOME}}/logs/wx-cli.err.log"
-    nohup "${{WX_CLI_BIN}}" server _worker --runtime-root "${{WX_RUNTIME_DIR}}" --host 127.0.0.1 --port "${{WX_CLI_PORT}}" --account "${{BOUND_WXID}}" \
+    nohup "${{WX_CLI_BIN}}" server _worker --runtime-root "${{WX_RUNTIME_DIR}}" --host 127.0.0.1 --port "${{WX_CLI_PORT}}" --account "${{WX_DIR_ACCOUNT:-${{BOUND_WXID}}}}" \
       >"${{COLLECTOR_HOME}}/logs/wx-cli.out.log" 2>"${{COLLECTOR_HOME}}/logs/wx-cli.err.log" </dev/null &
     WX_BG_PID="$!"
     RETRIED_NO_ACCOUNT="0"

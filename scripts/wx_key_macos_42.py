@@ -12,9 +12,11 @@ from pathlib import Path
 import plistlib
 import re
 import select
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Callable
 
@@ -33,6 +35,7 @@ WAL_MAGIC_LE = 0x377F0682
 WAL_MAGIC_BE = 0x377F0683
 
 _VER_NUM_RE = re.compile(r"\d+")
+_HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{32,128}\b")
 _SKIP_ACCOUNT_DIRS = frozenset({"all_users", "backup", "WMPF", "config", "lock"})
 _PRIORITY_DB_NAMES = (
     "session.db",
@@ -69,15 +72,20 @@ def resolve_wechat_app_path(app_path: Path | None = None) -> Path:
     if app_path is not None and Path(app_path) != DEFAULT_WECHAT_APP:
         return Path(app_path)
     home = Path.home()
-    for cand in (
+    candidates = (
         DEFAULT_WECHAT_APP,
         Path("/Applications/微信.app"),
         home / "Applications" / "WeChat.app",
         home / "Applications" / "微信.app",
-    ):
+    )
+    first_existing: Path | None = None
+    for cand in candidates:
         if cand.is_dir():
-            return cand
-    return DEFAULT_WECHAT_APP
+            if first_existing is None:
+                first_existing = cand
+            if not (cand / "Contents" / "_MASReceipt" / "receipt").is_file():
+                return cand
+    return first_existing or DEFAULT_WECHAT_APP
 
 
 def iter_xwechat_roots(db_root: Path | None = None) -> list[Path]:
@@ -106,6 +114,13 @@ def _read_tty_confirm(prompt: str) -> str:
             return tty_in.readline().strip().lower()
     except OSError:
         return ""
+
+
+def _sanitize_diag_line(line: str) -> str:
+    clean = (line or "").strip()
+    if not clean or "WXKEY|" in clean:
+        return ""
+    return _HEX_SECRET_RE.sub("<redacted_hex>", clean)
 
 
 def parse_wechat_version(version_str: str) -> tuple[int, ...]:
@@ -551,7 +566,7 @@ def prepare_wechat_for_lldb(
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     interactive: bool = True,
 ) -> dict[str, object]:
-    """One-time prep: ad-hoc re-sign WeChat.app (preserving entitlements) so LLDB attaches with SIP enabled."""
+    """One-time prep: clear xattr & ad-hoc re-sign WeChat.app so LLDB attaches with SIP enabled."""
     app = resolve_wechat_app_path(app_path)
     info = detect_installed_wechat(app)
     if not info.get("installed"):
@@ -591,7 +606,7 @@ def prepare_wechat_for_lldb(
     if interactive:
         print("准备执行一次性微信本机调试准备（全程保持 SIP 开启，不修改任何聊天记录）：")
         print(f"  - 目标应用: {app} (v{info.get('version')})")
-        print("  - 操作内容: 正常退出微信 -> 开启 DevToolsSecurity -> 保留 entitlements 的 ad-hoc 重签名")
+        print("  - 操作内容: 正常退出微信 -> 开启 DevToolsSecurity -> 清理扩展属性并做保留 entitlements 的 ad-hoc 重签名")
         ans = _read_tty_confirm("请输入 y 并按回车继续（输入其他键取消）[y/N]: ")
         if ans not in ("y", "yes"):
             return {"ok": False, "status": "cancelled", "message": "已取消微信本机重签名准备。"}
@@ -608,7 +623,14 @@ def prepare_wechat_for_lldb(
     if not is_root and interactive:
         print("接下来若提示 Password:，请输入本机 Mac 开机锁屏密码（输入时屏幕不显示星号，输完按回车即可）...")
 
-    runner([*sudo_prefix, "DevToolsSecurity", "-enable"], check=True)
+    dev_res = runner([*sudo_prefix, "DevToolsSecurity", "-enable"], capture_output=True, text=True, check=False)
+    if dev_res.returncode != 0:
+        detail = (dev_res.stderr or dev_res.stdout or "").strip()
+        return {
+            "ok": False,
+            "status": "devtools_security_failed",
+            "message": f"开启 DevToolsSecurity 失败: {detail or 'sudo 授权未通过'}",
+        }
 
     console_user, _ = _resolve_console_user()
     if console_user:
@@ -622,10 +644,15 @@ def prepare_wechat_for_lldb(
         if console_user not in members:
             runner(
                 [*sudo_prefix, "dscl", ".", "append", "/Groups/_developer", "GroupMembership", console_user],
+                capture_output=True,
+                text=True,
                 check=False,
             )
 
-    runner(
+    # Clear FinderInfo / quarantine extended attributes dragged from DMG so codesign never fails with detritus error.
+    runner([*sudo_prefix, "xattr", "-cr", str(app)], capture_output=True, text=True, check=False)
+
+    sign_res = runner(
         [
             *sudo_prefix,
             "codesign",
@@ -636,8 +663,34 @@ def prepare_wechat_for_lldb(
             "--preserve-metadata=identifier,entitlements",
             str(app),
         ],
-        check=True,
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    if sign_res.returncode != 0:
+        sign_err = (sign_res.stderr or sign_res.stdout or "").strip()
+        if "Operation not permitted" in sign_err:
+            if sys.platform == "darwin":
+                runner(
+                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            return {
+                "ok": False,
+                "status": "app_management_denied",
+                "message": (
+                    f"macOS「App 管理」隐私权限拦截了对 {app} 的重签名（Operation not permitted）。"
+                    "请改用系统自带「终端 (Terminal.app)」并在「系统设置 -> 隐私与安全性 -> App 管理」勾选终端，重开终端后重试。"
+                ),
+            }
+        return {
+            "ok": False,
+            "status": "codesign_failed",
+            "message": f"微信重签名失败: {sign_err or f'exit {sign_res.returncode}'}",
+        }
+
     verify = runner(
         ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
         capture_output=True,
@@ -661,7 +714,12 @@ def prepare_wechat_for_lldb(
     return {"ok": True, "status": "prepared", "signature": final_sig}
 
 
-def _detach_lldb(proc: subprocess.Popen, *, target_stopped: bool = True) -> bool:
+def _detach_lldb(proc: subprocess.Popen, *, stop_file: Path | None = None, target_stopped: bool = True) -> bool:
+    if stop_file is not None:
+        try:
+            stop_file.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
     if proc.poll() is not None:
         return proc.returncode == 0
     cmds = "process detach\nquit\n" if target_stopped else "process interrupt\nprocess detach\nquit\n"
@@ -672,74 +730,70 @@ def _detach_lldb(proc: subprocess.Popen, *, target_stopped: bool = True) -> bool
     except OSError:
         pass
     try:
-        proc.wait(timeout=10)
+        proc.wait(timeout=8)
         return True
     except subprocess.TimeoutExpired:
-        proc.terminate()
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+            proc.terminate()
+            proc.wait(timeout=4)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
         return False
 
 
-def capture_raw_key_via_lldb(
+def _run_single_lldb_capture_attempt(
     *,
-    db_root: Path | None = None,
-    app_path: Path = DEFAULT_WECHAT_APP,
-    lldb_script: Path = DEFAULT_LLDB_SCRIPT,
-    timeout: float = 180.0,
-    allow_virgin_login: bool = False,
-    lldb_startup_delay: float = 0.0,
-    popen_fn: Callable[..., subprocess.Popen] = subprocess.Popen,
-    launch_fn: Callable[[Path], object] = open_wechat_for_console_user,
-    quit_fn: Callable[[], bool] = quit_wechat_gracefully,
+    use_sudo_lldb: bool,
+    by_salt: dict[str, list[DatabaseCandidate]],
+    db_root: Path | None,
+    resolved_app: Path,
+    script_path: Path,
+    timeout: float,
+    lldb_startup_delay: float,
+    popen_fn: Callable[..., subprocess.Popen],
+    launch_fn: Callable[[Path], object],
+    quit_fn: Callable[[], bool],
 ) -> dict[str, object]:
-    """Attach LLDB to WeChat startup, capture CCKeyDerivationPBKDF raw key, verify page-1 HMAC-SHA512."""
-    access = inspect_wechat_db_access(db_root)
-    if access["status"] == "tcc_denied":
-        if sys.platform == "darwin":
-            subprocess.run(
-                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
-                check=False,
-                capture_output=True,
-            )
-        return {
-            "ok": False,
-            "status": "tcc_denied",
-            "message": (
-                "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信本地数据库目录。"
-                "请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 Command+Q 彻底退出并重开终端后重试（切勿关闭 SIP）。"
-            ),
-        }
-
-    candidates: list[DatabaseCandidate] = list(access["candidates"])  # type: ignore[arg-type]
-    if not candidates and not allow_virgin_login:
-        return {
-            "ok": False,
-            "status": "no_db_candidates",
-            "message": "未找到已加密的微信本地数据库，请先打开微信并扫码登录【工作微信】至少一次后重试。",
-        }
-
-    script_path = Path(lldb_script)
-    if not script_path.is_file():
-        return {"ok": False, "status": "script_missing", "message": f"缺少 LLDB 辅助脚本: {script_path}"}
-
     if not quit_fn():
         return {
             "ok": False,
             "status": "wechat_still_running",
+            "saw_wxready": False,
+            "diagnostics": [],
             "message": "微信未能正常退出，请先在微信按 Command+Q 退出后重试（为保护数据库未强制结束进程）。",
         }
 
-    by_salt: dict[str, list[DatabaseCandidate]] = {}
-    for cand in candidates:
-        by_salt.setdefault(cand.salt.lower(), []).append(cand)
+    ctl_dir = Path(tempfile.mkdtemp(prefix="wx_lldb_ctl_"))
+    if use_sudo_lldb:
+        ctl_dir.chmod(0o755)
+    cand_json_path = ctl_dir / "candidates.json"
+    stop_file = ctl_dir / "stop.flag"
+
+    serialized_cands = []
+    for bucket in by_salt.values():
+        for c in bucket:
+            serialized_cands.append(
+                {
+                    "account": c.account,
+                    "salt": c.salt.lower(),
+                    "page1_hex": c.page1.hex(),
+                }
+            )
+    cand_json_path.write_text(json.dumps(serialized_cands), encoding="utf-8")
+    cand_json_path.chmod(0o644 if use_sudo_lldb else 0o600)
 
     env = os.environ.copy()
     env["WECHAT_AGENT_EXPECTED_SALTS"] = ",".join(sorted(by_salt.keys()))
+    env["WECHAT_AGENT_CANDIDATES_FILE"] = str(cand_json_path)
+    env["WECHAT_AGENT_STOP_FILE"] = str(stop_file)
+    env["WECHAT_AGENT_CAPTURE_TIMEOUT"] = str(int(max(15.0, float(timeout))))
+
+    lldb_prefix = ["sudo", "/usr/bin/lldb"] if use_sudo_lldb else ["/usr/bin/lldb"]
     cmd = [
-        "/usr/bin/lldb",
+        *lldb_prefix,
         "-w",
         "-n",
         "WeChat",
@@ -747,6 +801,8 @@ def capture_raw_key_via_lldb(
         f'command script import "{script_path}"',
         "-o",
         "capture_keys",
+        "-o",
+        "quit",
     ]
 
     proc = popen_fn(
@@ -759,12 +815,13 @@ def capture_raw_key_via_lldb(
         env=env,
     )
 
-    resolved_app = resolve_wechat_app_path(app_path)
+    saw_wxready = False
     target_stopped = False
     matched_key_hex = ""
     matched_cand: DatabaseCandidate | None = None
     last_error = ""
     pending_keys: list[tuple[bytes, str]] = []
+    diagnostics: list[str] = []
 
     def _refresh_and_match(raw_key: bytes, salt_hex: str) -> DatabaseCandidate | None:
         for cand in by_salt.get(salt_hex, []):
@@ -789,6 +846,8 @@ def capture_raw_key_via_lldb(
             return {
                 "ok": False,
                 "status": "wechat_launch_failed",
+                "saw_wxready": False,
+                "diagnostics": diagnostics,
                 "message": f"无法通过系统服务启动微信 ({detail or 'open 返回非零'})；请尝试手动双击打开微信检查系统提示，不要关闭 SIP。",
             }
 
@@ -830,6 +889,13 @@ def capture_raw_key_via_lldb(
                 continue
 
             stripped = line.strip()
+            if stripped.startswith("WXREADY|"):
+                saw_wxready = True
+                continue
+            if stripped.startswith("WXDETACHED|"):
+                if matched_key_hex:
+                    break
+                continue
             if stripped.startswith("WXSTOP|"):
                 target_stopped = True
                 if matched_key_hex:
@@ -841,7 +907,6 @@ def capture_raw_key_via_lldb(
                         matched_key_hex = raw_key.hex()
                         matched_cand = hit
                         break
-                # Target paused on a non-matching candidate: resume immediately so WeChat never freezes.
                 try:
                     if proc.stdin and not proc.stdin.closed:
                         proc.stdin.write("process continue\n")
@@ -858,33 +923,157 @@ def capture_raw_key_via_lldb(
 
             parsed = parse_capture_line(stripped)
             if not parsed:
+                diag = _sanitize_diag_line(stripped)
+                if diag:
+                    diagnostics.append(diag)
+                    diagnostics = diagnostics[-15:]
                 continue
+
             _count, _rounds, raw_key, salt_hex = parsed
             hit = _refresh_and_match(raw_key, salt_hex)
             if hit is not None:
                 matched_key_hex = raw_key.hex()
                 matched_cand = hit
-                if salt_hex not in env["WECHAT_AGENT_EXPECTED_SALTS"].split(","):
-                    break
-                # If salt was in EXPECTED_SALTS, WXSTOP|<count> is emitted right after WXKEY;
-                # read one brief beat or detach cleanly in finally.
                 break
             pending_keys.append((raw_key, salt_hex))
     finally:
-        _detach_lldb(proc, target_stopped=target_stopped or bool(env["WECHAT_AGENT_EXPECTED_SALTS"]))
+        _detach_lldb(
+            proc,
+            stop_file=stop_file,
+            target_stopped=target_stopped or bool(matched_key_hex and env["WECHAT_AGENT_EXPECTED_SALTS"]),
+        )
+        shutil.rmtree(ctl_dir, ignore_errors=True)
 
-    if not matched_key_hex or matched_cand is None:
-        msg = last_error or "在超时前未捕获到通过 HMAC-SHA512 校验的微信数据库密钥，请确认已在弹出的微信窗口完成登录。"
-        return {"ok": False, "status": "capture_failed", "message": msg}
+    if matched_key_hex and matched_cand is not None:
+        return {
+            "ok": True,
+            "status": "captured",
+            "saw_wxready": saw_wxready,
+            "key_hex": matched_key_hex,
+            "account": matched_cand.account,
+            "db_path": str(matched_cand.path),
+            "db_source": matched_cand.source,
+        }
 
+    diag_tail = " | ".join(diagnostics[-4:]) if diagnostics else ""
+    base_msg = last_error or "未在限定时间内捕获到通过 HMAC-SHA512 校验的微信数据库密钥，请确认已在弹出的微信窗口点击「进入微信 / 登录」。"
+    if diag_tail:
+        base_msg = f"{base_msg} (LLDB 诊断: {diag_tail})"
     return {
-        "ok": True,
-        "status": "captured",
-        "key_hex": matched_key_hex,
-        "account": matched_cand.account,
-        "db_path": str(matched_cand.path),
-        "db_source": matched_cand.source,
+        "ok": False,
+        "status": "capture_failed",
+        "saw_wxready": saw_wxready,
+        "diagnostics": diagnostics,
+        "message": base_msg,
     }
+
+
+def capture_raw_key_via_lldb(
+    *,
+    db_root: Path | None = None,
+    app_path: Path = DEFAULT_WECHAT_APP,
+    lldb_script: Path = DEFAULT_LLDB_SCRIPT,
+    timeout: float = 180.0,
+    allow_virgin_login: bool = False,
+    allow_sudo_fallback: bool = True,
+    lldb_startup_delay: float = 0.0,
+    popen_fn: Callable[..., subprocess.Popen] = subprocess.Popen,
+    launch_fn: Callable[[Path], object] = open_wechat_for_console_user,
+    quit_fn: Callable[[], bool] = quit_wechat_gracefully,
+) -> dict[str, object]:
+    """Attach LLDB to WeChat startup, capture CCKeyDerivationPBKDF raw key, verify page-1 HMAC-SHA512."""
+    access = inspect_wechat_db_access(db_root)
+    if access["status"] == "tcc_denied":
+        if sys.platform == "darwin":
+            subprocess.run(
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                check=False,
+                capture_output=True,
+            )
+        return {
+            "ok": False,
+            "status": "tcc_denied",
+            "message": (
+                "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信本地数据库目录。"
+                "请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 Command+Q 彻底退出并重开终端后重试（切勿关闭 SIP）。"
+            ),
+        }
+
+    candidates: list[DatabaseCandidate] = list(access["candidates"])  # type: ignore[arg-type]
+    if not candidates and not allow_virgin_login:
+        return {
+            "ok": False,
+            "status": "no_db_candidates",
+            "message": "未找到已加密的微信本地数据库，请先打开微信并扫码登录【工作微信】至少一次后重试。",
+        }
+
+    script_path = Path(lldb_script)
+    if not script_path.is_file():
+        return {"ok": False, "status": "script_missing", "message": f"缺少 LLDB 辅助脚本: {script_path}"}
+
+    by_salt: dict[str, list[DatabaseCandidate]] = {}
+    for cand in candidates:
+        by_salt.setdefault(cand.salt.lower(), []).append(cand)
+
+    resolved_app = resolve_wechat_app_path(app_path)
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+
+    first = _run_single_lldb_capture_attempt(
+        use_sudo_lldb=False,
+        by_salt=by_salt,
+        db_root=db_root,
+        resolved_app=resolved_app,
+        script_path=script_path,
+        timeout=timeout,
+        lldb_startup_delay=lldb_startup_delay,
+        popen_fn=popen_fn,
+        launch_fn=launch_fn,
+        quit_fn=quit_fn,
+    )
+    if first.get("ok") or is_root or not allow_sudo_fallback:
+        return first
+
+    # If non-sudo LLDB exited immediately before setting up the breakpoint (e.g., fresh `_developer`
+    # group membership not yet active in the current login session), retry once with `sudo /usr/bin/lldb`.
+    diag_joined = " ".join(str(x) for x in (first.get("diagnostics") or [])).lower()
+    attach_rejected = (not first.get("saw_wxready")) or any(
+        kw in diag_joined for kw in ("attach failed", "not allowed", "operation not permitted", "_developer", "permission")
+    )
+    if attach_rejected and first.get("status") == "capture_failed":
+        print("检测到当前终端会话尚未刷新 _developer 调试组令牌，正在自动通过 sudo 权限重新挂载 LLDB（请再次在弹出的微信窗口点击「进入微信」）...")
+        return _run_single_lldb_capture_attempt(
+            use_sudo_lldb=True,
+            by_salt=by_salt,
+            db_root=db_root,
+            resolved_app=resolved_app,
+            script_path=script_path,
+            timeout=timeout,
+            lldb_startup_delay=lldb_startup_delay,
+            popen_fn=popen_fn,
+            launch_fn=launch_fn,
+            quit_fn=quit_fn,
+        )
+    return first
+
+
+def _fix_wx_cli_config_ownership_if_sudo() -> None:
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return
+    try:
+        uid = int(os.environ.get("SUDO_UID", "-1"))
+        gid = int(os.environ.get("SUDO_GID", "-1"))
+    except ValueError:
+        return
+    if uid < 0 or gid < 0:
+        return
+    cfg_root = Path.home() / "Library" / "Application Support" / "wx-cli"
+    if not cfg_root.exists():
+        return
+    for p in [cfg_root, *cfg_root.rglob("*")]:
+        try:
+            os.chown(p, uid, gid)
+        except OSError:
+            pass
 
 
 def configure_wx_cli_key(
@@ -921,6 +1110,7 @@ def configure_wx_cli_key(
         if res.returncode != 0:
             err_msg = (res.stderr or res.stdout or "").replace(clean_key, "<redacted>").strip()
             raise RuntimeError(f"wx-cli key set 失败 (account={account_id}): {err_msg}")
+        _fix_wx_cli_config_ownership_if_sudo()
         return 0
 
     res = runner([str(binary), "doctor"], capture_output=True, text=True, check=False)
@@ -992,28 +1182,34 @@ def auto_extract_and_configure_key(
             "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信数据库目录。"
             "请在已打开的「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 Command+Q 彻底退出并重开终端后重试（切勿关闭 SIP）。"
         )
+        print(f"⚠️ {msg}", file=sys.stderr)
         print(json.dumps({"ok": False, "status": "tcc_denied", "message": msg}, ensure_ascii=False))
         return 1
 
     # 2. Prepare WeChat.app for LLDB attachment with SIP enabled (one-time ad-hoc re-sign).
     prep = prepare_wechat_for_lldb(app_path=resolved_app, interactive=interactive)
     if not prep.get("ok"):
+        if prep.get("message"):
+            print(f"⚠️ {prep['message']}", file=sys.stderr)
         print(json.dumps({k: v for k, v in prep.items() if k != "key_hex"}, ensure_ascii=False))
         return 1
 
-    # 3. Launch LLDB + WeChat once (works both for existing DBs and virgin first-time QR scan login).
+    # 3. Launch LLDB + WeChat once (blocks up to `timeout` seconds until user clicks "进入微信" / logs in).
     print("正在自动重新打开微信以捕获数据库密钥（全程无需关闭 SIP，密钥仅本地校验并写入 wx-cli，不会打印或上传）...")
-    print("请在弹出的微信窗口点击「进入微信 / 扫码登录工作微信」，并等待聊天主界面加载完成...")
+    print(f"请在弹出的微信窗口点击「进入微信 / 扫码登录工作微信」（脚本将持续等待最多 {int(timeout)} 秒，登录成功后自动继续）...")
     cap = capture_raw_key_via_lldb(
         db_root=db_root,
         app_path=resolved_app,
         lldb_script=lldb_script,
         timeout=timeout,
         allow_virgin_login=True,
+        allow_sudo_fallback=True,
         lldb_startup_delay=1.0,
     )
     if not cap.get("ok"):
-        print(json.dumps({k: v for k, v in cap.items() if k != "key_hex"}, ensure_ascii=False))
+        if cap.get("message"):
+            print(f"⚠️ {cap['message']}", file=sys.stderr)
+        print(json.dumps({k: v for k, v in cap.items() if k not in ("key_hex", "diagnostics")}, ensure_ascii=False))
         return 1
 
     target_account = wxid.strip() or str(cap.get("account") or "").strip()
@@ -1023,7 +1219,6 @@ def auto_extract_and_configure_key(
         wxid=target_account,
         db_root=db_root,
     )
-    # Never print raw key_hex to stdout/logs.
     summary = {
         "ok": True,
         "status": "key_configured",

@@ -425,3 +425,329 @@ def test_bundle_tarball_and_bash32_scripts_zero_dev_assumptions(tmp_path: Path):
         assert unbraced_utf8_re.findall(content) == [], label
         syn = subprocess.run(["bash", "-n"], input=content, text=True, capture_output=True, check=False)
         assert syn.returncode == 0, f"{label}: {syn.stderr}"
+
+
+def test_lldb_capture_script_allows_pending_zero_locations_at_dyld_start_and_sync_detaches(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    raw_key = bytes.fromhex("55" * 32)
+    salt = bytes.fromhex("66" * 16)
+    page1 = _make_encrypted_page1(raw_key, salt)
+    cand_file = tmp_path / "candidates.json"
+    import json
+
+    cand_file.write_text(
+        json.dumps([{"account": "wxid_dmj_1a2b", "salt": salt.hex(), "page1_hex": page1.hex()}]),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("WECHAT_AGENT_CANDIDATES_FILE", str(cand_file))
+    monkeypatch.setenv("WECHAT_AGENT_CAPTURE_TIMEOUT", "30")
+
+    fake_lldb = types.ModuleType("lldb")
+    fake_lldb.eStateStopped = 5
+    fake_lldb.eStateExited = 10
+    fake_lldb.eStateCrashed = 8
+    fake_lldb.eStateDetached = 9
+
+    class FakeSBError:
+        def Success(self):
+            return True
+
+    fake_lldb.SBError = FakeSBError
+    monkeypatch.setitem(sys.modules, "lldb", fake_lldb)
+
+    cap_path = REPO_ROOT / "scripts/wx_lldb_capture.py"
+    spec = importlib.util.spec_from_file_location("wx_lldb_capture_test", cap_path)
+    assert spec and spec.loader
+    cap_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cap_mod)
+
+    events: list[str] = []
+
+    class FakeBP:
+        def IsValid(self):
+            return True
+
+        def GetNumLocations(self):
+            # Simulates _dyld_start before libSystem.B.dylib / CommonCrypto is mapped!
+            return 0
+
+        def GetID(self):
+            return 1
+
+        def SetScriptCallbackFunction(self, fn_name):
+            events.append(f"cb:{fn_name}")
+
+    class FakeReg:
+        def __init__(self, val: int):
+            self._v = val
+
+        def GetValueAsUnsigned(self):
+            return self._v
+
+    class FakeProcess:
+        def __init__(self):
+            self._state = fake_lldb.eStateStopped
+            self.detached = False
+
+        def IsValid(self):
+            return True
+
+        def GetState(self):
+            return self._state
+
+        def ReadMemory(self, ptr, length, _err):
+            return raw_key if ptr == 0x1000 else salt
+
+        def Continue(self):
+            events.append("continue")
+            # Simulate user clicking "进入微信" 5 seconds later, triggering pbkdf_callback
+            frame = FakeFrame(self)
+            stopped = cap_mod.pbkdf_callback(frame, None, None)
+            assert stopped is True
+            self._state = fake_lldb.eStateStopped
+            return FakeSBError()
+
+        def Detach(self):
+            self.detached = True
+            self._state = fake_lldb.eStateDetached
+            events.append("detach")
+
+    class FakeThread:
+        def __init__(self, proc):
+            self._p = proc
+
+        def GetProcess(self):
+            return self._p
+
+    class FakeFrame:
+        def __init__(self, proc):
+            self._t = FakeThread(proc)
+            self._regs = {"x1": 0x1000, "x2": 32, "x3": 0x2000, "x4": 16, "x6": 256000}
+
+        def GetThread(self):
+            return self._t
+
+        def FindRegister(self, name):
+            return FakeReg(self._regs[name])
+
+    proc = FakeProcess()
+
+    class FakeTarget:
+        def BreakpointCreateByName(self, name):
+            assert name == "CCKeyDerivationPBKDF"
+            return FakeBP()
+
+        def GetProcess(self):
+            return proc
+
+    class FakeDebugger:
+        def SetAsync(self, val):
+            events.append(f"async:{val}")
+
+        def GetSelectedTarget(self):
+            return FakeTarget()
+
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    cap_mod.setup(FakeDebugger(), "", None, {})
+    printed = out_buf.getvalue()
+
+    assert "WXERR|BREAKPOINT_NOT_FOUND" not in printed
+    assert "WXREADY|1|0" in printed
+    assert f"WXKEY|1|256000|{raw_key.hex()}|{salt.hex()}" in printed
+    assert "WXDETACHED|1" in printed
+    assert proc.detached is True
+    assert "async:False" in events
+
+
+def test_capture_retries_with_sudo_lldb_when_first_session_attach_rejected(tmp_path: Path, monkeypatch):
+    mod = _load_wx_key_module()
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 501)
+
+    db_dir = tmp_path / "wxid_dmj_1a2b" / "db_storage" / "session"
+    db_dir.mkdir(parents=True)
+    raw_key = bytes.fromhex("ab" * 32)
+    salt = bytes.fromhex("cd" * 16)
+    (db_dir / "session.db").write_bytes(_make_encrypted_page1(raw_key, salt))
+    fake_script = tmp_path / "wx_lldb_capture.py"
+    fake_script.write_text("# stub\n", encoding="utf-8")
+
+    spawned_cmds: list[list[str]] = []
+
+    def fake_popen(cmd, **_kwargs):
+        spawned_cmds.append(list(cmd))
+        p = MagicMock()
+        p.stdin = io.StringIO()
+        if len(spawned_cmds) == 1:
+            # First non-sudo attempt fails immediately because _developer group isn't active in current login session
+            p.stdout = io.StringIO("error: attach failed: Not allowed to attach to process\n")
+            p.poll.return_value = 1
+            p.returncode = 1
+        else:
+            # Second attempt uses sudo /usr/bin/lldb and succeeds
+            p.stdout = io.StringIO(
+                f"WXREADY|1|0\nWXKEY|1|256000|{raw_key.hex()}|{salt.hex()}\nWXDETACHED|1\n"
+            )
+            p.poll.return_value = 0
+            p.returncode = 0
+        p.wait.return_value = 0
+        return p
+
+    res = mod.capture_raw_key_via_lldb(
+        db_root=tmp_path,
+        app_path=tmp_path / "WeChat.app",
+        lldb_script=fake_script,
+        timeout=10.0,
+        popen_fn=fake_popen,
+        launch_fn=lambda _p: subprocess.CompletedProcess(["open"], 0, "", ""),
+        quit_fn=lambda: True,
+    )
+    assert res["ok"] is True
+    assert res["key_hex"] == raw_key.hex()
+    assert len(spawned_cmds) == 2
+    assert spawned_cmds[0][0] == "/usr/bin/lldb"
+    assert spawned_cmds[1][:2] == ["sudo", "/usr/bin/lldb"]
+
+
+def test_prepare_clears_xattr_and_handles_app_management_tcc_cleanly(tmp_path: Path):
+    mod = _load_wx_key_module()
+    app = tmp_path / "WeChat.app"
+    contents = app / "Contents"
+    contents.mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+        b'<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>4.2.1</string></dict></plist>'
+    )
+
+    seen_xattr = False
+
+    def runner_app_mgmt_denied(cmd, **_kwargs):
+        nonlocal seen_xattr
+        if cmd[:2] == ["xcrun", "--find"]:
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
+        if cmd[:2] == ["codesign", "-dv"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, "", "Signature size=9000\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n"
+            )
+        if cmd[:2] == ["pgrep", "-x"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if "xattr" in cmd and "-cr" in cmd:
+            seen_xattr = True
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "codesign" in cmd and "--sign" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", f"{app}: replacing existing signature\nOperation not permitted\n")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res = mod.prepare_wechat_for_lldb(app, runner=runner_app_mgmt_denied, interactive=False)
+    assert seen_xattr is True
+    assert res["ok"] is False
+    assert res["status"] == "app_management_denied"
+    assert "App 管理" in str(res["message"])
+
+
+def test_lldb_capture_watchdog_interrupts_blocking_continue_on_stop_file(tmp_path: Path, monkeypatch):
+    import sys
+    import threading
+    import time
+    import types
+
+    stop_file = tmp_path / "stop.flag"
+    monkeypatch.setenv("WECHAT_AGENT_CANDIDATES_FILE", "")
+    monkeypatch.setenv("WECHAT_AGENT_STOP_FILE", str(stop_file))
+    monkeypatch.setenv("WECHAT_AGENT_CAPTURE_TIMEOUT", "30")
+
+    fake_lldb = types.ModuleType("lldb")
+    fake_lldb.eStateStopped = 5
+    fake_lldb.eStateExited = 10
+    fake_lldb.eStateCrashed = 8
+    fake_lldb.eStateDetached = 9
+
+    class FakeSBError:
+        def Success(self):
+            return True
+
+    fake_lldb.SBError = FakeSBError
+    monkeypatch.setitem(sys.modules, "lldb", fake_lldb)
+
+    cap_path = REPO_ROOT / "scripts/wx_lldb_capture.py"
+    spec = importlib.util.spec_from_file_location("wx_lldb_capture_watchdog_test", cap_path)
+    assert spec and spec.loader
+    cap_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cap_mod)
+
+    interrupted = threading.Event()
+
+    class FakeBP:
+        def IsValid(self):
+            return True
+
+        def GetNumLocations(self):
+            return 0
+
+        def GetID(self):
+            return 1
+
+        def SetScriptCallbackFunction(self, _fn_name):
+            pass
+
+    class FakeProcess:
+        def __init__(self):
+            self._state = fake_lldb.eStateStopped
+            self.detached = False
+
+        def IsValid(self):
+            return True
+
+        def GetState(self):
+            return self._state
+
+        def Continue(self):
+            # Block until SendAsyncInterrupt() is called by watchdog after stop_file appears
+            ok = interrupted.wait(timeout=3.0)
+            assert ok is True
+            self._state = fake_lldb.eStateStopped
+            return FakeSBError()
+
+        def SendAsyncInterrupt(self):
+            interrupted.set()
+
+        def Detach(self):
+            self.detached = True
+            self._state = fake_lldb.eStateDetached
+
+    proc = FakeProcess()
+
+    class FakeTarget:
+        def BreakpointCreateByName(self, _name):
+            return FakeBP()
+
+        def GetProcess(self):
+            return proc
+
+    class FakeDebugger:
+        def SetAsync(self, _val):
+            pass
+
+        def GetSelectedTarget(self):
+            return FakeTarget()
+
+    def _delayed_stop_writer():
+        time.sleep(0.35)
+        stop_file.write_text("1\n", encoding="utf-8")
+
+    writer = threading.Thread(target=_delayed_stop_writer, daemon=True)
+    writer.start()
+
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    t0 = time.monotonic()
+    cap_mod.setup(FakeDebugger(), "", None, {})
+    elapsed = time.monotonic() - t0
+
+    assert elapsed < 2.5
+    assert proc.detached is True
+    assert "WXDETACHED|1" in out_buf.getvalue()

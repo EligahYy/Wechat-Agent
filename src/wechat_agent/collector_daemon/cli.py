@@ -156,6 +156,8 @@ def _scan_local_xwechat_account_dirs() -> list[str]:
                         wxid_guess = parts[0]
                 if wxid_guess not in found:
                     found.append(wxid_guess)
+                if raw_name != wxid_guess and raw_name not in found:
+                    found.append(raw_name)
     return found
 
 
@@ -188,7 +190,10 @@ def discover_local_wechat_candidates(
     if wx_cli_bin and Path(wx_cli_bin).is_file() and os.access(wx_cli_bin, os.X_OK):
         use_legacy_server_run = False
         for target_acc in probe_targets:
-            if target_acc and target_acc in by_wxid:
+            if target_acc and (
+                target_acc in by_wxid
+                or any(target_acc.startswith(f"{known}_") for known in by_wxid)
+            ):
                 continue
             for _attempt in range(3):
                 port = _pick_free_port()
@@ -1078,6 +1083,13 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "bind":
         wx_url = f"http://127.0.0.1:{args.wx_port}"
         cands = discover_local_wechat_candidates(args.wx_cli_bin, wx_url)
+        if not cands and _scan_local_xwechat_account_dirs():
+            # Freshly logged-in WeChat right after LLDB key capture may still be initializing contact/session DBs.
+            for _retry in range(2):
+                time.sleep(2.0)
+                cands = discover_local_wechat_candidates(args.wx_cli_bin, wx_url)
+                if cands:
+                    break
         try:
             chosen = select_wechat_account_candidate(cands, nickname_query=args.nickname, wxid_query=args.wxid)
         except (RuntimeError, ValueError) as exc:
