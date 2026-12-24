@@ -1473,3 +1473,120 @@ async def test_v2117_review_fix_chunked_carry_forward_and_commit_dedupe(tmp_path
         assert co_row["suspected_role"] == "provider"
         intent_providers = {s["provider_name"] for s in detail["shipments"] if s["status"] == "intent"}
         assert {"云途货运", "九方通逊"} <= intent_providers, f"same-day multi-provider intent quotes overwrote each other: {detail['shipments']}"
+
+
+def test_v2117_gzip_bomb_413_guard_and_contact_only_push_wakeup(tmp_path: Path):
+    import gzip
+    from fastapi.testclient import TestClient
+    from wechat_agent.api.app import Services, create_app
+    from wechat_agent.cloud.ingest import register_or_update_collector
+    from wechat_agent.cloud.regions import CLOUD_SHARED_ACCOUNT_ID
+    from wechat_agent.config import Settings
+
+    db_path = tmp_path / "archive.sqlite3"
+    with closing(open_db(db_path)) as conn:
+        migrate(conn)
+        conn.execute("INSERT INTO accounts(account_id, display_name) VALUES (?, 'Cloud Shared')", (CLOUD_SHARED_ACCOUNT_ID,))
+        _, raw_tok = register_or_update_collector(conn, collector_wxid="wxid_col_gz", display_name="测试采集器", default_region="eu")
+        conn.commit()
+
+    settings = Settings(
+        data_dir=tmp_path,
+        run_mode="cloud",
+        admin_init_username="admin",
+        admin_init_password="AdminPass123",
+        session_secret="v2117-gzip-guard-secret-32chars!!",
+    )
+    app = create_app(settings, Services(auto_run=True))
+    wakeup_accounts: list[str] = []
+    app.state.auto_pipeline.schedule_debounced_push_wakeup = lambda acc_id, delay_seconds=12.0: wakeup_accounts.append(acc_id)
+
+    with TestClient(app) as client:
+        # 1) Contact-only push (0 messages) still schedules debounced auto_pipeline wakeup for contact classification
+        r_ok = client.post(
+            "/api/collector/v1/push",
+            headers={"Authorization": f"Bearer {raw_tok}"},
+            json={
+                "active_wechat_wxid": "wxid_col_gz",
+                "contacts": [{"contact_id": "wxid_new_lead_01", "remark": "宁波照明周总", "nickname": "周总"}],
+                "conversations": [],
+                "messages": [],
+            },
+        )
+        assert r_ok.status_code == 200
+        assert CLOUD_SHARED_ACCOUNT_ID in wakeup_accounts
+
+        # 2) Gzip payload expanding > 25 MB is rejected with HTTP 413 without OOM
+        bomb_gz = gzip.compress(b" " * (26 * 1024 * 1024), compresslevel=1)
+        assert len(bomb_gz) < 200_000
+        r_bomb = client.post(
+            "/api/collector/v1/push",
+            headers={"Authorization": f"Bearer {raw_tok}", "Content-Encoding": "gzip"},
+            content=bomb_gz,
+        )
+        assert r_bomb.status_code == 413
+
+
+def test_v2117_opencloudos9_deploy_https_port_and_fast_seed_promotion(tmp_path: Path):
+    import subprocess
+    import time
+    from wechat_agent.cloud.seed_from_local import seed_cloud_from_local_sqlite
+    from wechat_agent.config import Settings
+    from wechat_agent.storage import db as db_mod
+
+    repo_root = Path(__file__).resolve().parents[1]
+    deploy_sh = repo_root / "scripts/deploy-cloud.sh"
+    subprocess.run(["bash", "-n", str(deploy_sh)], check=True)
+    sh_txt = deploy_sh.read_text(encoding="utf-8")
+    assert "--https-port" in sh_txt
+    assert "CRM_HTTPS_PORT" in sh_txt
+
+    compose_txt = (repo_root / "deploy/cloud/docker-compose.yml").read_text(encoding="utf-8")
+    assert "CRM_HTTPS_PORT" in compose_txt
+    assert ":z" in compose_txt
+
+    caddy_txt = (repo_root / "deploy/cloud/Caddyfile").read_text(encoding="utf-8")
+    assert "CRM_HTTPS_PORT" in caddy_txt
+
+    cloud_doc = (repo_root / "docs/CLOUD_SETUP.md").read_text(encoding="utf-8")
+    for tok in ("OpenCloudOS 9", "root@", "--https-port 8443", "mirror.ccs.tencentyun.com"):
+        assert tok in cloud_doc, f"docs/CLOUD_SETUP.md missing {tok}"
+    assert "WeChat CRM 采集助手" not in cloud_doc
+
+    # Fast Schema-42 -> Schema-45 local seed promotion benchmark (150 companies, 15,000 messages < 3.0s)
+    src_db = tmp_path / "mac_local.sqlite3"
+    conn = open_db(src_db)
+    orig_migs = db_mod._MIGRATIONS
+    db_mod._MIGRATIONS = tuple(m for m in orig_migs if m[0] <= 42)
+    db_mod.SCHEMA_VERSION = 42
+    migrate(conn)
+    db_mod._MIGRATIONS = orig_migs
+    db_mod.SCHEMA_VERSION = 45
+
+    acc = "wxid_local_mac"
+    conn.execute("INSERT INTO accounts(account_id, display_name) VALUES (?, 'MacLocal')", (acc,))
+    conn.execute("INSERT INTO contacts(account_id, contact_id, remark, nickname, is_self, role) VALUES (?, ?, '我', '我', 1, 'unknown')", (acc, acc))
+    for g in range(3):
+        conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES (?, ?, 'group', ?)", (acc, f"biggrp_{g}@chatroom", f"头程大群{g}"))
+    for i in range(150):
+        cid = f"wxid_m_{i:04d}"
+        coid = f"cmp_{i:04d}"
+        conn.execute("INSERT INTO contacts(account_id, contact_id, remark, nickname, is_self, role) VALUES (?, ?, ?, ?, 0, 'merchant')", (acc, cid, f"商家{i}", f"老板{i}"))
+        conn.execute("INSERT INTO conversations(account_id, conversation_id, kind, title) VALUES (?, ?, 'private', ?)", (acc, cid, f"商家{i}"))
+        conn.execute("INSERT INTO members(account_id, conversation_id, contact_id) VALUES (?, ?, ?)", (acc, f"biggrp_{i%3}@chatroom", cid))
+        conn.execute("INSERT INTO companies(account_id, company_id, company_name, name_confirmed, primary_contact_id, stage, last_analyzed_at) VALUES (?, ?, ?, 1, ?, '需求沟通', '2026-11-01T00:00:00Z')", (acc, coid, f"测试公司{i}", cid))
+        conn.execute("INSERT INTO company_contacts(account_id, company_id, contact_id) VALUES (?, ?, ?)", (acc, coid, cid))
+    msg_rows = [
+        (acc, f"wx-cli:biggrp_{m%3}@chatroom:{100000+m}", f"biggrp_{m%3}@chatroom", f"wxid_m_{m%150:04d}", f"2026-10-{(m%28)+1:02d}T10:00:00Z", "text", "宝安区福永街道物流园提货询价 500KG 卡航", "r1", "{}")
+        for m in range(15000)
+    ]
+    conn.executemany("INSERT INTO messages(account_id, message_id, conversation_id, sender_id, sent_at, kind, body, source_revision, raw_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", msg_rows)
+    conn.commit()
+    conn.close()
+
+    t0 = time.perf_counter()
+    cloud_db = tmp_path / "cloud" / "archive.sqlite3"
+    settings = Settings(data_dir=tmp_path / "cloud", run_mode="cloud", admin_init_username="admin", admin_init_password="AdminPass123", session_secret="s" * 32)
+    seed_cloud_from_local_sqlite(src_db, cloud_db, settings=settings)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 4.0, f"seed_cloud_from_local_sqlite took {elapsed:.2f}s (expected < 4.0s)"

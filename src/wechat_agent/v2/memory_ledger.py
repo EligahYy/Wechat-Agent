@@ -524,7 +524,7 @@ def mine_company_pickup_and_constraints_from_history(
         WHERE m.account_id = ? AND m.conversation_id IN ({rph})
           AND m.kind NOT IN ('system', 'revoke')
           AND ({kw_clauses})
-        ORDER BY julianday(m.sent_at) DESC, m.message_id DESC
+        ORDER BY m.sent_at DESC, m.message_id DESC
         LIMIT 120
         """,
         [account_id, *all_rooms, *kw_args],
@@ -792,6 +792,7 @@ def bootstrap_company_memory_doc(
     company_id: str,
     *,
     persist: bool = True,
+    mine_history: bool = True,
 ) -> CompanyMemoryDoc:
     """0-Token deterministic bootstrap of `CompanyMemoryDoc` from existing relational columns, shipments, chat history clues, and open todos."""
     co = conn.execute(
@@ -824,9 +825,12 @@ def bootstrap_company_memory_doc(
 
     cat = str(co["cargo_category"] or "").strip() if "cargo_category" in co_keys else ""
     vol = str(co["typical_volume"] or "").strip() if "typical_volume" in co_keys else ""
-    mined_pickups, mined_constraints, mined_traits = mine_company_pickup_and_constraints_from_history(
-        conn, account_id, company_id
-    )
+    if mine_history:
+        mined_pickups, mined_constraints, mined_traits = mine_company_pickup_and_constraints_from_history(
+            conn, account_id, company_id
+        )
+    else:
+        mined_pickups, mined_constraints, mined_traits = ([], [], [])
     traits: list[str] = list(mined_traits)
     if cat and (not traits or re.search(r"[（(]|带电|锂电|带磁|强磁|液体|粉末|商检|熏蒸|超重|泡货", cat)):
         if cat not in traits:

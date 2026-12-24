@@ -4,10 +4,10 @@
 }
 
 http://{$CRM_PUBLIC_IP:127.0.0.1} {
-	redir https://{$CRM_PUBLIC_IP:127.0.0.1}{uri} permanent
+	redir https://{$CRM_PUBLIC_IP:127.0.0.1}{$CRM_HTTPS_PORT_SUFFIX:}{uri} permanent
 }
 
-https://{$CRM_PUBLIC_IP:127.0.0.1} {
+https://{$CRM_PUBLIC_IP:127.0.0.1}:{$CRM_HTTPS_PORT:443} {
 	tls internal
 	encode zstd gzip
 

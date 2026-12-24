@@ -89,36 +89,40 @@ def _migrate_v43_cloud_multi_region_and_memory_ledger(conn: sqlite3.Connection) 
 
     _run_sql_migration(conn, "043_cloud_multi_region_and_collectors.sql")
 
-    conn.execute(
-        """
-        UPDATE conversation_watermarks
-        SET last_scanned_ingest_seq = COALESCE(
-            (
-                SELECT m.ingest_seq FROM messages m
-                WHERE m.account_id = conversation_watermarks.account_id
-                  AND m.message_id = conversation_watermarks.last_scanned_msg_id
-            ),
-            0
+    max_seq = int(conn.execute("SELECT COALESCE(MAX(ingest_seq), 0) FROM messages").fetchone()[0] or 0)
+    if max_seq > 0:
+        conn.execute(
+            """
+            UPDATE conversation_watermarks
+            SET last_scanned_ingest_seq = COALESCE(
+                (
+                    SELECT m.ingest_seq FROM messages m
+                    WHERE m.account_id = conversation_watermarks.account_id
+                      AND m.message_id = conversation_watermarks.last_scanned_msg_id
+                ),
+                0
+            )
+            WHERE last_scanned_msg_id IS NOT NULL AND last_scanned_ingest_seq = 0
+            """
         )
-        WHERE last_scanned_msg_id IS NOT NULL AND last_scanned_ingest_seq = 0
-        """
-    )
-    conn.execute(
-        """
-        UPDATE companies
-        SET last_analyzed_ingest_seq = COALESCE(
-            (
-                SELECT MAX(m.ingest_seq) FROM messages m
-                WHERE m.account_id = companies.account_id
-                  AND julianday(m.sent_at) <= julianday(companies.last_analyzed_at)
-            ),
-            0
+        conn.execute(
+            """
+            UPDATE companies
+            SET last_analyzed_ingest_seq = COALESCE(
+                (
+                    SELECT MAX(m.ingest_seq) FROM messages m
+                    WHERE m.account_id = companies.account_id
+                      AND m.sent_at <= companies.last_analyzed_at
+                ),
+                0
+            )
+            WHERE last_analyzed_at IS NOT NULL AND last_analyzed_ingest_seq = 0
+            """
         )
-        WHERE last_analyzed_at IS NOT NULL AND last_analyzed_ingest_seq = 0
-        """
-    )
-    for r in conn.execute("SELECT account_id, company_id FROM companies").fetchall():
-        bootstrap_company_memory_doc(conn, str(r["account_id"]), str(r["company_id"]))
+    co_rows = conn.execute("SELECT account_id, company_id FROM companies").fetchall()
+    use_fast_bulk = len(co_rows) > 30
+    for r in co_rows:
+        bootstrap_company_memory_doc(conn, str(r["account_id"]), str(r["company_id"]), mine_history=not use_fast_bulk)
 
 
 def _migrate_v42_business_agent_and_lifecycle(conn: sqlite3.Connection) -> None:

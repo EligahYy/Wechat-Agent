@@ -52,11 +52,24 @@ def _require_collector(request: Request) -> dict[str, Any]:
     return col
 
 
+MAX_COLLECTOR_PAYLOAD_BYTES = 25 * 1024 * 1024
+
+
 async def _read_json_or_gzip(request: Request) -> dict[str, Any]:
+    import io
+
     raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_COLLECTOR_PAYLOAD_BYTES:
+        raise HTTPException(status_code=413, detail={"code": "payload_too_large", "message": "推送负载超过 25MB 上限"})
     encoding = (request.headers.get("Content-Encoding") or "").lower()
     if encoding == "gzip":
-        raw_bytes = gzip.decompress(raw_bytes)
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+                raw_bytes = gz.read(MAX_COLLECTOR_PAYLOAD_BYTES + 1)
+        except Exception:
+            raise HTTPException(status_code=400, detail={"code": "invalid_gzip", "message": "无效的 gzip 压缩数据"})
+        if len(raw_bytes) > MAX_COLLECTOR_PAYLOAD_BYTES:
+            raise HTTPException(status_code=413, detail={"code": "payload_too_large", "message": "解压后推送负载超过 25MB 上限"})
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except Exception:
@@ -131,7 +144,7 @@ async def collector_push(request: Request):
                 "details": {"expected_wxid": exc.expected_wxid, "actual_wxid": exc.actual_wxid},
             },
         )
-    if auto_run and int(result.get("inserted_messages", 0) or 0) > 0:
+    if auto_run and (int(result.get("inserted_messages", 0) or 0) > 0 or bool(batch.contacts)):
         coord = getattr(request.app.state, "auto_pipeline", None)
         if coord is not None and hasattr(coord, "schedule_debounced_push_wakeup"):
             coord.schedule_debounced_push_wakeup(CLOUD_SHARED_ACCOUNT_ID, delay_seconds=12.0)

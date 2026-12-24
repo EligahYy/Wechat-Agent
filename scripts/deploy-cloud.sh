@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 腾讯云轻量应用服务器（2核 2GB / 40GB SSD / 3Mbps）公网 IP 一键部署脚本
-# 特性：自动挂载 2GB /swapfile 防 OOM、校验预编译 frontend/dist（严禁在 2核2G 云机执行前端打包）、仅在全新部署时指定单机版底库
+# 腾讯云轻量应用服务器（OpenCloudOS 9 / Ubuntu · 2核 2GB / 40GB SSD / 200Mbps 峰值）公网 IP 一键部署脚本
+# 特性：自动挂载 2GB /swapfile 防 OOM、支持自定义 HTTPS 端口（中国内地免备案推荐 --https-port 8443）、兼容 SELinux、校验预编译 frontend/dist
 set -euo pipefail
 umask 077
 
@@ -10,11 +10,21 @@ DATA_ROOT="$ROOT_DIR/.cloud-data"
 PUBLIC_IP=""
 ADMIN_USER="admin"
 SEED_DB=""
+HTTPS_PORT=""
+HTTP_PORT="80"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --public-ip)
       PUBLIC_IP="$2"
+      shift 2
+      ;;
+    --https-port)
+      HTTPS_PORT="$2"
+      shift 2
+      ;;
+    --http-port)
+      HTTP_PORT="$2"
       shift 2
       ;;
     --admin-user)
@@ -27,7 +37,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "未知参数: $1" >&2
-      echo "用法: bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP> [--admin-user admin] [--base-db /path/to/archive.sqlite3]" >&2
+      echo "用法: bash scripts/deploy-cloud.sh --public-ip <腾讯云公网IP> [--https-port 443|8443] [--admin-user admin] [--base-db /path/to/archive.sqlite3]" >&2
       exit 2
       ;;
   esac
@@ -35,6 +45,11 @@ done
 
 if [[ -z "$PUBLIC_IP" ]]; then
   echo "错误：请通过 --public-ip 指定腾讯云轻量主机公网 IPv4 地址（无需购买域名）" >&2
+  exit 2
+fi
+
+if [[ -n "$HTTPS_PORT" ]] && ! [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]]; then
+  echo "错误：--https-port 必须是有效端口号（如 443 或 8443）" >&2
   exit 2
 fi
 
@@ -59,12 +74,12 @@ if [[ "$(uname -s)" == "Linux" ]]; then
       fi
       echo "已自动创建并启用 2GB /swapfile。"
     else
-      echo "提示：当前非 root 用户，建议首次在云机执行 sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile"
+      echo "提示：当前非 root 用户，建议首次在云机以 root 或 sudo 运行本脚本自动挂载 2GB /swapfile。"
     fi
   fi
 fi
 
-echo "==> [2/4] 初始化云端环境变量与高强度会话密钥..."
+echo "==> [2/4] 初始化云端环境变量、SELinux 目录上下文与高强度会话密钥..."
 mkdir -p "$DATA_ROOT/crm" "$DATA_ROOT/caddy_data" "$DATA_ROOT/caddy_config" "$DATA_ROOT/backups"
 chmod 700 "$DATA_ROOT/crm"
 
@@ -72,6 +87,10 @@ chmod 700 "$DATA_ROOT/crm"
 if [[ "$(id -u)" -eq 0 ]]; then
   chown 10001:10001 "$DATA_ROOT/crm"
 fi
+if command -v chcon >/dev/null 2>&1; then
+  chcon -Rt container_file_t "$DATA_ROOT" "$COMPOSE_DIR/Caddyfile" >/dev/null 2>&1 || true
+fi
+
 if [[ -n "$SEED_DB" ]]; then
   python3 - "$SEED_DB" "$DATA_ROOT/crm" <<'PY'
 from contextlib import closing
@@ -103,10 +122,18 @@ fi
 ENV_FILE="$COMPOSE_DIR/.env"
 GENERATED_PASS=""
 if [[ ! -f "$ENV_FILE" ]]; then
+  EFF_HTTPS_PORT="${HTTPS_PORT:-443}"
+  EFF_SUFFIX=""
+  if [[ "$EFF_HTTPS_PORT" != "443" ]]; then
+    EFF_SUFFIX=":${EFF_HTTPS_PORT}"
+  fi
   GENERATED_PASS="$(python3 -c 'import secrets; print(secrets.token_urlsafe(16))')"
   SESSION_SEC="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
   cat >"$ENV_FILE" <<ENV
 CRM_PUBLIC_IP=${PUBLIC_IP}
+CRM_HTTP_PORT=${HTTP_PORT}
+CRM_HTTPS_PORT=${EFF_HTTPS_PORT}
+CRM_HTTPS_PORT_SUFFIX=${EFF_SUFFIX}
 CRM_ADMIN_INIT_USERNAME=${ADMIN_USER}
 CRM_ADMIN_INIT_PASSWORD=${GENERATED_PASS}
 CRM_SESSION_SECRET=${SESSION_SEC}
@@ -115,10 +142,34 @@ ENV
   chmod 600 "$ENV_FILE"
 else
   sed -i.bak "s/^CRM_PUBLIC_IP=.*/CRM_PUBLIC_IP=${PUBLIC_IP}/" "$ENV_FILE" && rm -f "${ENV_FILE}.bak"
+  if [[ -n "$HTTPS_PORT" ]]; then
+    EFF_HTTPS_PORT="$HTTPS_PORT"
+    EFF_SUFFIX=""
+    if [[ "$EFF_HTTPS_PORT" != "443" ]]; then
+      EFF_SUFFIX=":${EFF_HTTPS_PORT}"
+    fi
+    if grep -q "^CRM_HTTPS_PORT=" "$ENV_FILE"; then
+      sed -i.bak "s/^CRM_HTTPS_PORT=.*/CRM_HTTPS_PORT=${EFF_HTTPS_PORT}/" "$ENV_FILE" && rm -f "${ENV_FILE}.bak"
+    else
+      echo "CRM_HTTPS_PORT=${EFF_HTTPS_PORT}" >> "$ENV_FILE"
+    fi
+    if grep -q "^CRM_HTTPS_PORT_SUFFIX=" "$ENV_FILE"; then
+      sed -i.bak "s/^CRM_HTTPS_PORT_SUFFIX=.*/CRM_HTTPS_PORT_SUFFIX=${EFF_SUFFIX}/" "$ENV_FILE" && rm -f "${ENV_FILE}.bak"
+    else
+      echo "CRM_HTTPS_PORT_SUFFIX=${EFF_SUFFIX}" >> "$ENV_FILE"
+    fi
+  else
+    EFF_HTTPS_PORT="$(grep '^CRM_HTTPS_PORT=' "$ENV_FILE" | cut -d= -f2 || true)"
+    EFF_HTTPS_PORT="${EFF_HTTPS_PORT:-443}"
+    EFF_SUFFIX=""
+    if [[ "$EFF_HTTPS_PORT" != "443" ]]; then
+      EFF_SUFFIX=":${EFF_HTTPS_PORT}"
+    fi
+  fi
 fi
 
-echo "==> [3/4] 构建并启动 Docker Compose 服务 (crm-api --workers 1 + Caddy tls internal)..."
-docker compose --env-file "$ENV_FILE" -f "$COMPOSE_DIR/docker-compose.yml" up -d --build --wait --wait-timeout 900
+echo "==> [3/4] 构建并启动 Docker Compose 服务 (crm-api --workers 1 + Caddy tls internal, HTTPS 端口: ${EFF_HTTPS_PORT})..."
+docker compose --env-file "$ENV_FILE" -f "$COMPOSE_DIR/docker-compose.yml" up -d --build --wait --wait-timeout 360
 
 echo "==> [4/4] 导出 Caddy 内置根证书..."
 CA_OUT="$DATA_ROOT/collector-ca.crt"
@@ -136,10 +187,14 @@ for _ in $(seq 1 20); do
   sleep 1
 done
 
+ACCESS_URL="https://${PUBLIC_IP}${EFF_SUFFIX}"
 echo ""
 echo "=========================================================="
 echo "半托头程CRM 云端共用版已启动！"
-echo "工作台访问地址: https://${PUBLIC_IP}"
+echo "工作台访问地址: ${ACCESS_URL}"
+if [[ "$EFF_HTTPS_PORT" != "443" ]]; then
+  echo "防火墙提示: 请确认腾讯云控制台「防火墙」已放行入站 TCP ${EFF_HTTPS_PORT}（禁止开放 8000）"
+fi
 if [[ -n "$GENERATED_PASS" ]]; then
   echo "初始管理员账号: ${ADMIN_USER}"
   echo "初始管理员密码: ${GENERATED_PASS}  (首次登录后请立即在「设置」页修改)"

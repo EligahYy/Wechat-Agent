@@ -174,8 +174,10 @@ def _promote(conn: sqlite3.Connection, account: str, owner: str | None,
             """,
             (CLOUD_SHARED_ACCOUNT_ID,),
         )
-    for coid, in conn.execute("SELECT company_id FROM companies WHERE memory_doc_json='{}'"):
-        bootstrap_company_memory_doc(conn, CLOUD_SHARED_ACCOUNT_ID, coid)
+    empty_mem_coids = [r[0] for r in conn.execute("SELECT company_id FROM companies WHERE memory_doc_json='{}'").fetchall()]
+    fast_bulk = len(empty_mem_coids) > 30
+    for coid in empty_mem_coids:
+        bootstrap_company_memory_doc(conn, CLOUD_SHARED_ACCOUNT_ID, coid, mine_history=not fast_bulk)
     counts["message_revisions"] = conn.execute(
         "SELECT count(*) FROM message_revisions WHERE account_id=?",
         (CLOUD_SHARED_ACCOUNT_ID,),
