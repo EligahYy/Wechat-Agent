@@ -12,10 +12,13 @@
 
 1. **准备桌面微信**：Mac 安装官网版微信（`4.1.7+ ~ 4.2.x+`），登录工作微信，在微信「设置 -> 通用」取消勾选「有更新时自动升级微信」。
 2. **（可选）首次安装前预填私人黑名单防首采**：若工作微信里有绝不希望首次扫描上传的亲友，可在运行安装命令前先写入本机 `~/.wechat-agent-collector/local_blacklist.txt`（每行一个 `name:微信备注名`、`wxid_xxx` 或 `xxx@chatroom`），采集器首次同步前会自动上报生效。
-3. **1 分钟绑定采集器**：
+3. **首次从 0 到 1 绑定采集器（全程无需关闭 SIP）**：
    - 登录网页工作台 -> 进入 **「设置 -> 我的工作微信采集状态」** -> 点击 **「一键复制安装命令」**；
-   - 打开 Mac「终端」粘贴回车（全新无环境 Mac 会自动拉取独立 Python 3.12 与云端预编译组件；若提示隐私权限，在自动弹出的「完全磁盘访问权限」中勾选「终端」即可），在微信账号列表中选择工作微信完成绑定；
-   - 安装完成后 Mac 右上角出现 **`🟢 头程采集`** 状态栏图标（默认不占底部 Dock 栏），可随时点 **「立即同步最新消息」**、**「暂停同步 1 小时」** 或图形化切换绑定工作号。
+   - 打开 Mac「终端」粘贴回车：
+     - 全新无环境 Mac 会自动拉取独立 Python 3.12 与云端预编译 `wx-cli` 组件；
+     - 若提示隐私权限，在自动打开的「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 `Command+Q` 彻底退出并重开终端后再次粘贴同一条命令继续；
+     - 若本机首次接入尚未提取微信数据库密钥（Apple Silicon `arm64`），脚本自动进入 `[2.5/4]` 免关 SIP 自举：自动检查/引导安装命令行调试工具 `lldb` -> 输入 `y` 确认一次性本机 ad-hoc 重签名（保留微信聊天数据）-> 自动重开微信捕获并本地校验密钥写入 `wx-cli`（全程密钥不打印、不上传）；
+   - 在弹出的微信账号列表中选择工作微信完成绑定；安装完成后 Mac 右上角出现 **`🟢 头程采集`** 状态栏图标（默认不占底部 Dock 栏），可随时点 **「立即同步最新消息」**、**「暂停同步 1 小时」** 或图形化切换绑定工作号。
 4. **拉黑私人好友与误删恢复**：统一在 **「联系人身份」** 勾选或点击行内 **「永久移除」**（输入 `确认永久移除`），系统立即物理清除已同步私聊并加入同步黑名单；误拉黑可在 **「设置 -> 我的同步黑名单」** 点 `移出` 恢复。
 5. **选错私人微信号自救**：点击「设置」页 **「选错微信号？解绑并清除该号上云数据」**，一键清空该微信号上传数据后重新复制命令绑定工作号。
 
@@ -129,3 +132,18 @@ nohup ~/.wechat-agent-collector/venv/bin/wechat-collector --config ~/.wechat-age
   ~/.wechat-agent-collector/venv/bin/wechat-collector --config ~/.wechat-agent-collector/config.json uninstall --purge-cloud
   ```
   （旧版采集器可先执行 `~/.wechat-agent-collector/venv/bin/wechat-collector --config ~/.wechat-agent-collector/config.json unbind --purge`，再按上方通用卸载步骤删除 LaunchAgents 文件与 `~/.wechat-agent-collector` 目录。）
+
+### 7. 免关闭 SIP 探测或手动重新提取微信数据库密钥（排障专用）
+
+当桌面微信重装覆盖升级后出现无法解密本地库时，**切勿关闭 macOS SIP（无需 `csrutil disable`，也不要运行 `sudo wx-cli key scan`）**，直接在终端执行以下命令即可自动重签并提取密钥：
+
+```zsh
+~/.wechat-agent-collector/venv/bin/python ~/.wechat-agent-collector/runtime/scripts/wx_key_macos_42.py \
+  --probe-ready \
+  --wx-cli-bin ~/.wechat-agent-collector/runtime/.local/tools/wx-cli/prebuilt/bin/wx-cli
+
+~/.wechat-agent-collector/venv/bin/python ~/.wechat-agent-collector/runtime/scripts/wx_key_macos_42.py \
+  --auto-extract-key \
+  --wx-cli-bin ~/.wechat-agent-collector/runtime/.local/tools/wx-cli/prebuilt/bin/wx-cli \
+  --timeout 180
+```

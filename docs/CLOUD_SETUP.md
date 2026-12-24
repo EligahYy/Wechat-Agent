@@ -116,29 +116,83 @@ rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' 
      - 在「团队成员账号」为各位业务同事创建账号并勾选负责大区（`欧区 EU` / `美区 GLO`）。
 3. **管理员与团队成员绑定 Mac 采集器（零 SSH、免装 Homebrew）**：
    - **建议管理员先在自己 Mac 上绑定一次**：管理员登录工作台 -> **「设置 -> 我的工作微信采集状态 -> 一键复制安装命令」** -> 在自己 Mac 终端粘贴执行。安装脚本会自动把预编译好的 macOS `wx-cli` 组件同步缓存至云端 `.cloud-data/collector-bins/`；
-   - **业务同事纯小白 Mac 秒装**：同事用各自账号登录网页复制安装命令到 Mac 终端回车，脚本会自动写入云端 CA 根证书（`~/.wechat-agent-collector/collector-ca.crt`，全程严格 TLS 校验）、自动拉取独立 Python 3.12 与云端预编译 `wx-cli`、引导授权「完全磁盘访问权限」并弹窗选择工作微信。推送满 12 秒静默后云端自动触发 AI 联系人识别与 0→1 全历史建档。
+   - **业务同事零配置 Mac 从 0 到 1 自动接入（免关闭 SIP）**：同事在仅安装官网版微信的全新 Apple Silicon Mac 上，登录网页复制安装命令到终端回车，脚本会自动写入云端 CA 根证书（`~/.wechat-agent-collector/collector-ca.crt`，全程严格 TLS 校验）、自动拉取独立 Python 3.12 与云端预编译 `wx-cli`、引导授权「完全磁盘访问权限」（授权后按 `Command+Q` 重开终端再粘贴一次即可秒续）、自动引导安装 `lldb` 并通过一次性 ad-hoc 重签名 + LLDB 断点捕获微信数据库密钥写入本机 `wx-cli`（全程保持 SIP 开启，密钥不出本机），随后选择工作微信完成绑定。推送满 12 秒静默后云端自动触发 AI 联系人识别与 0→1 全历史建档。
    - 采集器日常启停、卸载与状态栏/Dock 操作详见 [日常使用 SOP (`USER_GUIDE.md`)](USER_GUIDE.md) 第四章（注：网页一键安装版统一使用 `~/.wechat-agent-collector/venv`，无需拉取代码仓库；若开发者在本地代码仓库直接运行 `scripts/install-mac-collector.sh`，其虚拟环境位于仓库 `.venv`）。
 
-## 5. 日常平滑更新与每日自动热备
+## 5. 日常平滑更新、状态巡检与备份恢复运维手册
 
-1. **平滑更新版本（零数据丢失）**：
-   在管理员 Mac 拉取最新代码并构建前端后同步至云机，重跑 `deploy-cloud.sh`（**不带** `--base-db`，脚本会自动沿用 `deploy/cloud/.env` 中已保存的端口、会话密钥及 `.cloud-data/` 数据）：
-   ```zsh
-   IP=203.0.113.10
-   npm --prefix frontend run build
-   rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' --exclude '.local' --exclude '.cloud-data' --exclude '*.sqlite3*' --exclude '.env*' --exclude '*.vault' --exclude '*.patch' \
-     ./ "root@$IP:/opt/Wechat-Agent/"
-   ssh -t "root@$IP" "cd /opt/Wechat-Agent && bash scripts/deploy-cloud.sh --public-ip $IP"
+1. **平滑更新与版本回退（零数据丢失）**：
+   - **方式 A（Git 仓库同步，支持一键回退）**：云主机 `/opt/Wechat-Agent` 已关联 Git 仓库时，本地推送分支后在云主机拉取并执行 `deploy-cloud.sh`（**切勿带 `--base-db`**；若本次改动涉及 `frontend/`，需同步上传本地编译好的 `frontend/dist/`）：
+     ```bash
+     cd /opt/Wechat-Agent
+     git pull origin feat/server-edition
+     git rev-parse --short HEAD
+     sudo bash scripts/deploy-cloud.sh --public-ip 203.0.113.10 --https-port 8443
+     ```
+     若新版本异常需回退到指定历史提交 `<commit_sha>`：
+     ```bash
+     cd /opt/Wechat-Agent
+     git checkout <commit_sha>
+     sudo bash scripts/deploy-cloud.sh --public-ip 203.0.113.10 --https-port 8443
+     ```
+   - **方式 B（本地预构建前端 + `rsync` 同步）**：
+     ```zsh
+     IP=203.0.113.10
+     npm --prefix frontend run build
+     rsync -avz --exclude '.git' --exclude '.venv' --exclude 'frontend/node_modules' --exclude '.local' --exclude '.cloud-data' --exclude '*.sqlite3*' --exclude '.env*' --exclude '*.vault' --exclude '*.patch' \
+       ./ "root@$IP:/opt/Wechat-Agent/"
+     ssh -t "root@$IP" "cd /opt/Wechat-Agent && bash scripts/deploy-cloud.sh --public-ip $IP --https-port 8443"
+     ```
+
+2. **服务状态、健康探针与实时日志巡检**：
+   在云主机执行以下命令查看容器运行状态、内存/Swap 水位、API 健康状态与最新日志：
+   ```bash
+   docker ps --format "table {{.Names}}	{{.Status}}	{{.Ports}}"
+   docker stats --no-stream temucrm-api temucrm-caddy
+   free -h && df -h /opt/Wechat-Agent
+   curl -sk https://127.0.0.1:8443/api/health
+   docker logs --tail 100 temucrm-api
+   docker logs -f --tail 50 temucrm-api
+   docker logs --tail 50 temucrm-caddy
    ```
-2. **配置每日凌晨 SQLite WAL 在线热备（保留 14 天）**：
-   因 `.cloud-data/crm` 目录权限为 `0700`（容器 UID `10001`），请以 **`root` 用户** 在云主机配置定时任务：
-   ```zsh
-   ssh "root@$IP" '(crontab -l 2>/dev/null | grep -v "backup-cloud-sqlite.sh"; echo "30 3 * * * /bin/bash /opt/Wechat-Agent/scripts/backup-cloud-sqlite.sh >> /opt/Wechat-Agent/.cloud-data/backups/backup.log 2>&1") | crontab - && crontab -l'
+
+3. **服务日常启停与重启（不重建镜像）**：
+   ```bash
+   cd /opt/Wechat-Agent/deploy/cloud
+   sudo docker compose --env-file .env restart crm-api
+   sudo docker compose --env-file .env restart caddy
+   sudo docker compose --env-file .env stop
+   sudo docker compose --env-file .env start
    ```
-3. **常用云端排障命令**：
-   ```zsh
-   ssh "root@$IP" "docker ps && docker logs --tail 80 temucrm-api"
-   ssh "root@$IP" "/bin/bash /opt/Wechat-Agent/scripts/backup-cloud-sqlite.sh"
+
+4. **配置每日凌晨 SQLite WAL 在线热备与手动备份恢复（保留 14 天）**：
+   - 配置 `root` 定时热备任务（每天 03:30 自动在线备份至 `.cloud-data/backups/`）：
+     ```bash
+     sudo bash -c '(crontab -l 2>/dev/null | grep -v "backup-cloud-sqlite.sh"; echo "30 3 * * * /bin/bash /opt/Wechat-Agent/scripts/backup-cloud-sqlite.sh >> /opt/Wechat-Agent/.cloud-data/backups/backup.log 2>&1") | crontab - && crontab -l'
+     ```
+   - 手动立即热备并检查备份列表与主库完整性：
+     ```bash
+     sudo bash /opt/Wechat-Agent/scripts/backup-cloud-sqlite.sh
+     sudo ls -lh /opt/Wechat-Agent/.cloud-data/backups/
+     sudo python3 -c 'import sqlite3; c=sqlite3.connect("file:/opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3?mode=ro", uri=True); print("quick_check:", c.execute("PRAGMA quick_check;").fetchone()[0])'
+     ```
+   - 从历史热备包恢复数据库（恢复前必须先停 `crm-api` 并清理残留 `-wal`/`-shm`）：
+     ```bash
+     cd /opt/Wechat-Agent/deploy/cloud
+     sudo docker compose --env-file .env stop crm-api
+     sudo cp /opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3 /opt/Wechat-Agent/.cloud-data/backups/pre-restore-$(date +%Y%m%d-%H%M%S).sqlite3
+     sudo rm -f /opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3-wal /opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3-shm
+     sudo gunzip -c /opt/Wechat-Agent/.cloud-data/backups/<要恢复的备份文件名>.sqlite3.gz > /tmp/restored.sqlite3
+     sudo mv /tmp/restored.sqlite3 /opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3
+     sudo chown 10001:10001 /opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3
+     sudo chmod 600 /opt/Wechat-Agent/.cloud-data/crm/archive.sqlite3
+     sudo docker compose --env-file .env start crm-api
+     ```
+
+5. **安全释放 Docker 历史构建缓存（不影响业务数据）**：
+   ```bash
+   sudo docker image prune -f
+   sudo docker builder prune -f
    ```
 
 ## 6. 隐私边界与采集器守护说明
