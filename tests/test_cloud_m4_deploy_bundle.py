@@ -42,6 +42,9 @@ def test_cloud_compose_and_caddyfile_support_direct_public_ip_tls_internal():
     caddy_text = caddyfile.read_text(encoding="utf-8")
     assert "tls internal" in caddy_text
     assert "CRM_PUBLIC_IP" in caddy_text
+    assert "https_port {$CRM_HTTPS_PORT:443}" in caddy_text
+    assert "default_sni {$CRM_PUBLIC_IP:127.0.0.1}" in caddy_text
+    assert "fallback_sni {$CRM_PUBLIC_IP:127.0.0.1}" in caddy_text
     assert "reverse_proxy crm-api:8000" in caddy_text
 
 

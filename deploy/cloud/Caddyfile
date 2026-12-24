@@ -1,6 +1,9 @@
 {
+	https_port {$CRM_HTTPS_PORT:443}
 	auto_https disable_redirects
 	local_certs
+	default_sni {$CRM_PUBLIC_IP:127.0.0.1}
+	fallback_sni {$CRM_PUBLIC_IP:127.0.0.1}
 }
 
 http://{$CRM_PUBLIC_IP:127.0.0.1} {
