@@ -127,7 +127,6 @@ def test_discover_db_candidates_wal_fallback_and_tcc_eperm_distinction(tmp_path:
 
 def test_check_signature_and_prepare_wechat_for_lldb_guards(tmp_path: Path):
     mod = _load_wx_key_module()
-    # Place app inside a directory named 'runtime' to ensure path doesn't false-positive Hardened Runtime
     app = tmp_path / "runtime" / "WeChat.app"
     contents = app / "Contents"
     contents.mkdir(parents=True)
@@ -145,87 +144,25 @@ def test_check_signature_and_prepare_wechat_for_lldb_guards(tmp_path: Path):
     assert res_mas["ok"] is False and res_mas["status"] == "app_store_unsupported"
     (mas_dir / "receipt").unlink()
 
-    # 2. Already ad-hoc inside /runtime/ path -> ready_for_lldb True, idempotent
-    def runner_adhoc(cmd, **_kwargs):
-        if cmd[:2] == ["xcrun", "--find"]:
-            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
-        if cmd[:2] == ["codesign", "-dv"]:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                "",
-                f"Executable={app}/Contents/MacOS/WeChat\nSignature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n",
-            )
-        if cmd[:2] == ["codesign", "--verify"]:
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        if cmd[:3] == ["codesign", "-d", "--entitlements"]:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>',
-                "",
-            )
-        raise AssertionError(f"Unexpected command: {cmd}")
+    # 2. check_wechat_signature inside /runtime/ path does not false-positive Hardened Runtime
+    sig = mod.check_wechat_signature(
+        app,
+        runner=lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            "",
+            f"Executable={app}/Contents/MacOS/WeChat\nSignature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n",
+        ),
+    )
+    assert sig["is_adhoc"] is True and sig["has_hardened_runtime"] is False and sig["ready_for_lldb"] is True
 
-    res_ready = mod.prepare_wechat_for_lldb(app, runner=runner_adhoc, interactive=False)
-    assert res_ready["ok"] is True and res_ready["status"] == "already_ready"
-
-    # 3. Fails closed if WeChat refuses to quit (never runs codesign on running WeChat)
-    monkeypatch_time = [0.0]
-
-    def runner_stuck_wechat(cmd, **_kwargs):
-        if cmd[:2] == ["xcrun", "--find"]:
-            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
-        if cmd[:2] == ["codesign", "-dv"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, "", "Signature size=9000\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n"
-            )
-        if cmd[:2] == ["pgrep", "-x"]:
-            monkeypatch_time[0] += 10.0
-            return subprocess.CompletedProcess(cmd, 0, "12345\n", "")
-        if cmd[0] == "osascript":
-            return subprocess.CompletedProcess(cmd, 1, "", "User canceled (-128)")
-        if "codesign" in cmd and "--sign" in cmd:
-            raise AssertionError("Must NEVER run codesign while WeChat is still running")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    orig_monotonic = mod.time.monotonic
-    orig_sleep = mod.time.sleep
-    mod.time.monotonic = lambda: monkeypatch_time[0]
-    mod.time.sleep = lambda _s: None
-    try:
-        res_stuck = mod.prepare_wechat_for_lldb(app, runner=runner_stuck_wechat, interactive=False)
-        assert res_stuck["ok"] is False and res_stuck["status"] == "wechat_still_running"
-    finally:
-        mod.time.monotonic = orig_monotonic
-        mod.time.sleep = orig_sleep
-
-    # 4. Hardened Runtime -> graceful quit -> DevToolsSecurity -> codesign --sign - -> verify
-    calls: list[list[str]] = []
-    dv_count = 0
-
-    def runner_resign(cmd, **_kwargs):
-        nonlocal dv_count
-        calls.append(list(cmd))
-        if cmd[:2] == ["xcrun", "--find"]:
-            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
-        if cmd[:2] == ["codesign", "-dv"]:
-            dv_count += 1
-            if dv_count == 1:
-                return subprocess.CompletedProcess(
-                    cmd, 0, "", "Signature size=9000\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n"
-                )
-            return subprocess.CompletedProcess(
-                cmd, 0, "", "Signature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n"
-            )
-        if cmd[:2] == ["pgrep", "-x"]:
-            return subprocess.CompletedProcess(cmd, 1, "", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    res_prep = mod.prepare_wechat_for_lldb(app, runner=runner_resign, interactive=False)
-    assert res_prep["ok"] is True and res_prep["status"] == "prepared"
-    assert any("DevToolsSecurity" in c for c in calls)
-    assert any("codesign" in c and "--entitlements" in c and "--deep" not in c for c in calls)
+    # 3. prepare_wechat_for_lldb never mutates or re-signs WeChat.app
+    res_ro = mod.prepare_wechat_for_lldb(
+        app,
+        runner=lambda cmd, **_kw: (_ for _ in ()).throw(AssertionError(f"Must not run mutating subprocess: {cmd}")),
+        interactive=False,
+    )
+    assert res_ro["ok"] is False and res_ro["status"] == "in_place_resign_disabled"
 
 
 def test_capture_raw_key_via_lldb_existing_and_virgin_first_login(tmp_path: Path):
@@ -426,7 +363,7 @@ def test_bundle_tarball_and_bash32_scripts_zero_dev_assumptions(tmp_path: Path):
         ("scripts/install-mac-collector.sh", (REPO_ROOT / "scripts/install-mac-collector.sh").read_text(encoding="utf-8")),
     ):
         assert "--probe-ready" in content, label
-        assert "--auto-extract-key" in content, label
+        assert "--ensure-key" in content, label
         assert "(: </dev/tty) 2>/dev/null" in content, label
         assert "[[ -r /dev/tty ]]" not in content, label
         assert unbraced_utf8_re.findall(content) == [], label
@@ -629,31 +566,8 @@ def test_prepare_clears_xattr_and_handles_app_management_tcc_cleanly(tmp_path: P
         b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
         b'<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>4.2.1</string></dict></plist>'
     )
-
-    seen_xattr = False
-
-    def runner_app_mgmt_denied(cmd, **_kwargs):
-        nonlocal seen_xattr
-        if cmd[:2] == ["xcrun", "--find"]:
-            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
-        if cmd[:2] == ["codesign", "-dv"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, "", "Signature size=9000\nCodeDirectory v=20500 size=100 flags=0x10000(runtime)\n"
-            )
-        if cmd[:2] == ["pgrep", "-x"]:
-            return subprocess.CompletedProcess(cmd, 1, "", "")
-        if "xattr" in cmd and "-cr" in cmd:
-            seen_xattr = True
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        if "codesign" in cmd and "--sign" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, "", f"{app}: replacing existing signature\nOperation not permitted\n")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    res = mod.prepare_wechat_for_lldb(app, runner=runner_app_mgmt_denied, interactive=False)
-    assert seen_xattr is True
-    assert res["ok"] is False
-    assert res["status"] == "app_management_denied"
-    assert "App 管理" in str(res["message"])
+    res = mod.prepare_wechat_for_lldb(app, interactive=False)
+    assert res["ok"] is False and res["status"] == "in_place_resign_disabled"
 
 
 def test_lldb_capture_watchdog_interrupts_blocking_continue_on_stop_file(tmp_path: Path, monkeypatch):
@@ -769,67 +683,17 @@ def test_non_deep_bundle_resign_filters_team_plist_keys_and_refreshes_inode(tmp_
     macos_dir.mkdir(parents=True)
     exe = macos_dir / "WeChat"
     exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"0" * 64)
-    exe.chmod(0o755)
     old_inode = exe.stat().st_ino
     prov = app / "Contents" / "embedded.provisionprofile"
     prov.write_bytes(b"team-profile")
     (app / "Contents" / "Info.plist").write_bytes(
         plistlib.dumps({"CFBundleShortVersionString": "4.2.1.12", "CFBundleExecutable": "WeChat"})
     )
-
-    raw_ent = plistlib.dumps(
-        {
-            "com.apple.security.app-sandbox": True,
-            "com.apple.security.network.client": True,
-            "com.apple.security.device.camera": True,
-            "com.apple.developer.team-identifier": "5A4RE8SF68",
-            "com.apple.application-identifier": "5A4RE8SF68.com.tencent.xinWeChat",
-            "keychain-access-groups": ["5A4RE8SF68.com.tencent.xinWeChat"],
-            "com.apple.developer.associated-domains": ["applinks:weixin.qq.com"],
-            "aps-environment": "production",
-        }
-    )
-
-    filtered = mod.build_local_bundle_entitlements(raw_ent)
-    assert filtered["com.apple.security.app-sandbox"] is True
-    assert filtered["com.apple.security.network.client"] is True
-    assert filtered["com.apple.security.get-task-allow"] is True
-    assert filtered["com.apple.security.cs.disable-library-validation"] is True
-    assert "com.apple.developer.team-identifier" not in filtered
-    assert "com.apple.application-identifier" not in filtered
-    assert "keychain-access-groups" not in filtered
-    assert "aps-environment" not in filtered
-
-    sign_cmds: list[list[str]] = []
-    dv_n = 0
-
-    def fake_runner(cmd, **_kw):
-        nonlocal dv_n
-        if cmd[:2] == ["xcrun", "--find"]:
-            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
-        if cmd[:2] == ["codesign", "-dv"]:
-            dv_n += 1
-            if dv_n == 1:
-                return subprocess.CompletedProcess(cmd, 0, "", "CodeDirectory v=20500 size=100 flags=0x10000(runtime)\n")
-            return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n")
-        if cmd[:3] == ["codesign", "-d", "--entitlements"]:
-            return subprocess.CompletedProcess(cmd, 0, raw_ent.decode("utf-8"), "")
-        if cmd[:2] == ["pgrep", "-x"] or cmd[:2] == ["pgrep", "-f"]:
-            return subprocess.CompletedProcess(cmd, 1, "", "")
-        if "codesign" in cmd and "--sign" in cmd:
-            sign_cmds.append(list(cmd))
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    res = mod.prepare_wechat_for_lldb(app, runner=fake_runner, interactive=False)
-    assert res["ok"] is True
-    assert len(sign_cmds) == 1
-    assert "--deep" not in sign_cmds[0]
-    assert "--preserve-metadata=identifier,entitlements" not in sign_cmds[0]
-    assert "--entitlements" in sign_cmds[0]
-    assert not prov.exists()
-    assert (app / "Contents" / ".embedded.provisionprofile.bak").is_file()
-    assert exe.stat().st_ino != old_inode
+    res = mod.prepare_wechat_for_lldb(app, interactive=False)
+    assert res["ok"] is False and res["status"] == "in_place_resign_disabled"
+    assert prov.is_file()
+    assert not (app / "Contents" / ".embedded.provisionprofile.bak").exists()
+    assert exe.stat().st_ino == old_inode
 
 
 def test_probe_ready_detects_unkeyed_active_running_account_on_multi_account_mac(tmp_path: Path, monkeypatch):
@@ -1006,57 +870,8 @@ def test_prepare_heals_previously_deep_damaged_nested_helper_but_skips_official_
     mod = _load_wx_key_module()
     app = tmp_path / "WeChat.app"
     (app / "Contents" / "MacOS").mkdir(parents=True)
-    (app / "Contents" / "MacOS" / "WeChat").write_bytes(b"\xcf\xfa\xed\xfe" + b"1" * 32)
     (app / "Contents" / "Info.plist").write_bytes(
         plistlib.dumps({"CFBundleShortVersionString": "4.2.1", "CFBundleExecutable": "WeChat"})
     )
-
-    damaged_helper = app / "Contents" / "Frameworks" / "WeChatAppEx.app"
-    (damaged_helper / "Contents" / "MacOS").mkdir(parents=True)
-    (damaged_helper / "Contents" / "MacOS" / "WeChatAppEx").write_bytes(b"\xcf\xfa\xed\xfe" + b"2" * 32)
-    (damaged_helper / "Contents" / "Info.plist").write_bytes(
-        plistlib.dumps({"CFBundleExecutable": "WeChatAppEx"})
-    )
-
-    official_helper = app / "Contents" / "Frameworks" / "OfficialHelper.app"
-    (official_helper / "Contents" / "MacOS").mkdir(parents=True)
-    (official_helper / "Contents" / "MacOS" / "OfficialHelper").write_bytes(b"\xcf\xfa\xed\xfe" + b"3" * 32)
-
-    toxic_ent = plistlib.dumps(
-        {
-            "com.apple.security.app-sandbox": True,
-            "com.apple.developer.team-identifier": "5A4RE8SF68",
-        }
-    ).decode("utf-8")
-
-    signed_targets: list[str] = []
-    outer_dv = 0
-
-    def runner(cmd, **_kw):
-        nonlocal outer_dv
-        target = cmd[-1]
-        if cmd[:2] == ["xcrun", "--find"]:
-            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
-        if cmd[:2] == ["codesign", "-dv"]:
-            if target == str(damaged_helper):
-                return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\nflags=0x2(adhoc)\n")
-            if target == str(official_helper):
-                return subprocess.CompletedProcess(cmd, 0, "", "Authority=Developer ID Application: Tencent\n")
-            outer_dv += 1
-            if outer_dv == 1:
-                return subprocess.CompletedProcess(cmd, 0, "", "flags=0x10000(runtime)\n")
-            return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\nflags=0x2(adhoc)\n")
-        if cmd[:3] == ["codesign", "-d", "--entitlements"]:
-            return subprocess.CompletedProcess(cmd, 0, "", toxic_ent)
-        if cmd[:2] in (["pgrep", "-x"], ["pgrep", "-f"]):
-            return subprocess.CompletedProcess(cmd, 1, "", "")
-        if "codesign" in cmd and "--sign" in cmd:
-            signed_targets.append(target)
-            return subprocess.CompletedProcess(cmd, 0, "", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    res = mod.prepare_wechat_for_lldb(app, runner=runner, interactive=False)
-    assert res["ok"] is True
-    assert str(damaged_helper) in signed_targets
-    assert str(official_helper) not in signed_targets
-    assert signed_targets[-1] == str(app)
+    res = mod.prepare_wechat_for_lldb(app, interactive=False)
+    assert res["ok"] is False and res["status"] == "in_place_resign_disabled"

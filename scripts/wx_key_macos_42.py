@@ -818,7 +818,8 @@ def prepare_wechat_for_lldb(
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     interactive: bool = True,
 ) -> dict[str, object]:
-    """One-time prep: clear xattr & ad-hoc re-sign WeChat.app so LLDB attaches with SIP enabled."""
+    """Read-only precheck for WeChat.app; in-place bundle re-signing is permanently disabled to protect official signature."""
+    _ = (runner, interactive)
     app = resolve_wechat_app_path(app_path)
     info = detect_installed_wechat(app)
     if not info.get("installed"):
@@ -835,169 +836,11 @@ def prepare_wechat_for_lldb(
             "status": "unsupported_version",
             "message": f"当前微信版本 ({info.get('version') or '未知'}) 低于 4.1.7，请先从微信官网升级至 4.1.7+ / 4.2.x+。",
         }
-
-    lldb_check = runner(["xcrun", "--find", "lldb"], capture_output=True, text=True, check=False)
-    if lldb_check.returncode != 0:
-        return {
-            "ok": False,
-            "status": "lldb_missing",
-            "message": "缺少 Xcode Command Line Tools (lldb)，请先执行 xcode-select --install。",
-        }
-
-    sig = check_wechat_signature(app, runner=runner)
-    if sig.get("ready_for_lldb"):
-        verify_existing = runner(
-            ["codesign", "--verify", "--strict", "--verbose=2", str(app)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if verify_existing.returncode == 0:
-            ent_chk = runner(
-                ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            ent_out = f"{ent_chk.stdout or ''}\n{ent_chk.stderr or ''}"
-            has_stale_team_ent = (
-                "com.apple.developer.team-identifier" in ent_out
-                or "com.apple.security.get-task-allow" not in ent_out
-            )
-            if not has_stale_team_ent:
-                return {"ok": True, "status": "already_ready", "signature": sig}
-
-    if interactive:
-        print("准备执行一次性微信本机调试准备（全程保持 SIP 开启，不修改任何聊天记录）：")
-        print(f"  - 目标应用: {app} (v{info.get('version')})")
-        print("  - 操作内容: 正常退出微信 -> 开启 DevToolsSecurity -> 清理扩展属性并做保留 entitlements 的 ad-hoc 重签名")
-        ans = _read_tty_confirm("请输入 y 并按回车继续（输入其他键取消）[y/N]: ")
-        if ans not in ("y", "yes"):
-            return {"ok": False, "status": "cancelled", "message": "已取消微信本机重签名准备。"}
-
-    if not quit_wechat_gracefully(runner=runner):
-        return {
-            "ok": False,
-            "status": "wechat_still_running",
-            "message": "微信未能正常退出（可能存在未完成的迁移/弹窗）。请切到微信按 Command+Q 确认退出后重试；为保护数据库未强制结束进程。",
-        }
-
-    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-    sudo_prefix = [] if is_root else ["sudo"]
-    if not is_root and interactive:
-        print("接下来若提示 Password:，请输入本机 Mac 开机锁屏密码（输入时屏幕不显示星号，输完按回车即可）...")
-
-    dev_res = runner([*sudo_prefix, "DevToolsSecurity", "-enable"], capture_output=True, text=True, check=False)
-    if dev_res.returncode != 0:
-        detail = (dev_res.stderr or dev_res.stdout or "").strip()
-        return {
-            "ok": False,
-            "status": "devtools_security_failed",
-            "message": f"开启 DevToolsSecurity 失败: {detail or 'sudo 授权未通过'}",
-        }
-
-    console_user, _ = _resolve_console_user()
-    if console_user:
-        grp = runner(
-            ["dscl", ".", "-read", "/Groups/_developer", "GroupMembership"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        members = set((grp.stdout or "").split())
-        if console_user not in members:
-            runner(
-                [*sudo_prefix, "dscl", ".", "append", "/Groups/_developer", "GroupMembership", console_user],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-    # Clear FinderInfo / quarantine extended attributes dragged from DMG so codesign never fails with detritus error.
-    runner([*sudo_prefix, "xattr", "-cr", str(app)], capture_output=True, text=True, check=False)
-
-    _heal_adhoc_damaged_nested_bundles(app, sudo_prefix, runner)
-
-    ent_dump = runner(
-        ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    raw_ent_xml = f"{ent_dump.stdout or ''}\n{ent_dump.stderr or ''}" if ent_dump.returncode == 0 else ""
-    clean_ent = build_local_bundle_entitlements(raw_ent_xml)
-
-    _stash_embedded_provision_profile(app, sudo_prefix, runner)
-    _refresh_bundle_executable_inode(app, str(info.get("executable") or "WeChat"), sudo_prefix, runner)
-
-    ent_tmp_dir = Path(tempfile.mkdtemp(prefix="wx_ent_"))
-    ent_tmp_dir.chmod(0o755)
-    ent_plist_path = ent_tmp_dir / "wechat_local_entitlements.plist"
-    ent_plist_path.write_bytes(plistlib.dumps(clean_ent))
-    ent_plist_path.chmod(0o644)
-    try:
-        sign_res = runner(
-            [
-                *sudo_prefix,
-                "codesign",
-                "--force",
-                "--sign",
-                "-",
-                "--entitlements",
-                str(ent_plist_path),
-                str(app),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    finally:
-        shutil.rmtree(ent_tmp_dir, ignore_errors=True)
-    if sign_res.returncode != 0:
-        sign_err = (sign_res.stderr or sign_res.stdout or "").strip()
-        if "Operation not permitted" in sign_err:
-            if sys.platform == "darwin" and runner is _ORIG_SUBPROCESS_RUN:
-                runner(
-                    ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-            return {
-                "ok": False,
-                "status": "app_management_denied",
-                "message": (
-                    f"macOS「App 管理」隐私权限拦截了对 {app} 的重签名（Operation not permitted）。"
-                    "请改用系统自带「终端 (Terminal.app)」并在「系统设置 -> 隐私与安全性 -> App 管理」勾选终端，重开终端后重试。"
-                ),
-            }
-        return {
-            "ok": False,
-            "status": "codesign_failed",
-            "message": f"微信重签名失败: {sign_err or f'exit {sign_res.returncode}'}",
-        }
-
-    verify = runner(
-        ["codesign", "--verify", "--strict", "--verbose=2", str(app)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify.returncode != 0:
-        return {
-            "ok": False,
-            "status": "verify_failed",
-            "message": f"重签名完整性校验未通过: {(verify.stderr or verify.stdout).strip()}",
-        }
-    final_sig = check_wechat_signature(app, runner=runner)
-    if not final_sig.get("ready_for_lldb"):
-        return {
-            "ok": False,
-            "status": "signature_not_ready",
-            "message": "重签名完成但 Hardened Runtime 仍未移除；请重新安装微信官网独立版后重试，不要关闭 SIP。",
-            "signature": final_sig,
-        }
-    return {"ok": True, "status": "prepared", "signature": final_sig}
+    return {
+        "ok": False,
+        "status": "in_place_resign_disabled",
+        "message": "为保护官方 WeChat.app 签名完整性并防止微信闪退，已禁用对微信程序包重签名；请保持官方微信原样并通过 wx-cli key set 配置本地密钥。",
+    }
 
 
 def _detach_lldb(proc: subprocess.Popen, *, stop_file: Path | None = None, target_stopped: bool = True) -> bool:
@@ -1480,6 +1323,127 @@ def probe_wx_cli_has_account(
         return False
 
 
+def ensure_wx_cli_key_non_invasive(
+    wx_cli_bin: Path,
+    *,
+    app_path: Path | None = None,
+    db_root: Path | None = None,
+    wxid: str = "",
+    input_fn: Callable[[str], str] | None = None,
+    probe_fn: Callable[[Path], bool] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> int:
+    """Verify wx-cli has a working local key or interactively configure an existing 64-hex key without touching WeChat.app."""
+    checker = probe_fn or (lambda b: probe_wx_cli_has_account(b, db_root=db_root))
+    if checker(wx_cli_bin):
+        return 0
+
+    access = inspect_wechat_db_access(db_root)
+    if access["status"] == "tcc_denied":
+        if sys.platform == "darwin" and runner is _ORIG_SUBPROCESS_RUN:
+            runner(
+                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
+                check=False,
+                capture_output=True,
+            )
+        msg = (
+            "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信本地数据目录。"
+            "请在「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端，按 Command+Q 重开终端后重试。"
+        )
+        print(f"⚠️ {msg}", file=sys.stderr)
+        return 1
+
+    resolved_app: Path | None = None
+    if app_path is not None:
+        resolved_app = resolve_wechat_app_path(app_path) if Path(app_path) == DEFAULT_WECHAT_APP else Path(app_path)
+    elif runner is _ORIG_SUBPROCESS_RUN:
+        resolved_app = resolve_wechat_app_path(None)
+    if resolved_app is not None and resolved_app.is_dir():
+        sig = check_wechat_signature(resolved_app, runner=runner)
+        if sig.get("is_adhoc"):
+            print(
+                f"⚠️ 检测到 {resolved_app} 当前处于非官方 ad-hoc 签名状态（会导致官方微信启动闪退）。\n"
+                "   请先执行 brew install --cask --force wechat 或从 https://mac.weixin.qq.com 覆盖恢复官方微信（聊天记录不会丢失）。",
+                file=sys.stderr,
+            )
+
+    account_dirs = list(access.get("account_dirs") or [])  # type: ignore[arg-type]
+    target_acc = resolve_wx_cli_account_id(wxid, db_root=db_root)
+    if not target_acc and runner is _ORIG_SUBPROCESS_RUN:
+        active_acc = detect_active_running_wechat_account(db_root)
+        if active_acc:
+            target_acc = resolve_wx_cli_account_id(active_acc, db_root=db_root)
+    if not target_acc and len(account_dirs) == 1:
+        target_acc = account_dirs[0]
+
+    reader = input_fn
+    if reader is None:
+        def _tty_line(prompt: str) -> str:
+            if sys.stdin is not None and sys.stdin.isatty():
+                try:
+                    return input(prompt).strip()
+                except EOFError:
+                    return ""
+            try:
+                with open("/dev/tty", "w", encoding="utf-8") as out_fp, open("/dev/tty", "r", encoding="utf-8") as in_fp:
+                    out_fp.write(prompt)
+                    out_fp.flush()
+                    return in_fp.readline().strip()
+            except OSError:
+                return ""
+
+        reader = _tty_line
+
+    if not target_acc and len(account_dirs) > 1:
+        print("检测到本机存在多个微信本地账号目录：")
+        for idx, acc in enumerate(account_dirs, start=1):
+            print(f"  [{idx}] {acc}")
+        choice = reader(f"请输入要配置密钥的工作微信目录序号 (1-{len(account_dirs)}) [直接回车取消]: ").strip()
+        if choice.isdigit() and 1 <= int(choice) <= len(account_dirs):
+            target_acc = account_dirs[int(choice) - 1]
+
+    if not target_acc:
+        print(
+            "⚠️ 未检测到已登录的微信本地账号目录，请先打开官方微信登录一次【工作微信】后再重试。",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"检测到当前微信账号目录 ({target_acc}) 尚未配置本地 64 位十六进制密钥（全程不修改 WeChat.app、不关闭微信）。")
+    entered = reader(
+        f"请粘贴 {target_acc} 的 64 位十六进制密钥并按回车（暂未准备好请直接按回车退出）: "
+    ).strip()
+    if not entered:
+        print(
+            f"⚠️ 未输入密钥，已安全退出（准备好密钥后可执行：{wx_cli_bin} key set {target_acc} <64位hex>，再重跑安装命令）。",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        configure_wx_cli_key(
+            wx_cli_bin,
+            key_hex=entered,
+            wxid=target_acc,
+            db_root=db_root,
+            runner=runner,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"⚠️ {exc}", file=sys.stderr)
+        return 1
+
+    if sys.platform == "darwin" and runner is _ORIG_SUBPROCESS_RUN and Path(wx_cli_bin).is_file():
+        print("密钥已写入本地配置，正在预热微信数据库只读缓存（首次约需 10~30 秒）...")
+        runner(
+            [str(wx_cli_bin), "decrypt", "--incremental"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+    return 0
+
+
 def auto_extract_and_configure_key(
     wx_cli_bin: Path,
     *,
@@ -1490,76 +1454,16 @@ def auto_extract_and_configure_key(
     timeout: float = 180.0,
     interactive: bool = True,
 ) -> int:
-    """Full no-SIP Apple Silicon bootstrap: TCC check -> ad-hoc prep -> LLDB capture -> HMAC verify -> wx-cli key set."""
-    resolved_app = resolve_wechat_app_path(app_path)
-
-    # 1. Pre-check TCC read access before touching WeChat.app signature.
-    access = inspect_wechat_db_access(db_root)
-    if access["status"] == "tcc_denied":
-        if sys.platform == "darwin":
-            subprocess.run(
-                ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
-                check=False,
-                capture_output=True,
-            )
-        msg = (
-            "当前终端尚未生效 macOS「完全磁盘访问权限」，无法读取微信数据库目录。"
-            "请在已打开的「系统设置 -> 隐私与安全性 -> 完全磁盘访问权限」勾选当前终端应用，按 Command+Q 彻底退出并重开终端后重试（切勿关闭 SIP）。"
-        )
-        print(f"⚠️ {msg}", file=sys.stderr)
-        print(json.dumps({"ok": False, "status": "tcc_denied", "message": msg}, ensure_ascii=False))
-        return 1
-
-    # 2. Prepare WeChat.app for LLDB attachment with SIP enabled (one-time ad-hoc re-sign).
-    prep = prepare_wechat_for_lldb(app_path=resolved_app, interactive=interactive)
-    if not prep.get("ok"):
-        if prep.get("message"):
-            print(f"⚠️ {prep['message']}", file=sys.stderr)
-        print(json.dumps({k: v for k, v in prep.items() if k != "key_hex"}, ensure_ascii=False))
-        return 1
-
-    # 3. Launch LLDB + WeChat once (blocks up to `timeout` seconds until user clicks "进入微信" / logs in).
-    print("正在自动重新打开微信以捕获数据库密钥（全程无需关闭 SIP，密钥仅本地校验并写入 wx-cli，不会打印或上传）...")
-    print(f"请在弹出的微信窗口点击「进入微信 / 扫码登录工作微信」（脚本将持续等待最多 {int(timeout)} 秒，登录成功后自动继续）...")
-    cap = capture_raw_key_via_lldb(
-        db_root=db_root,
-        app_path=resolved_app,
-        lldb_script=lldb_script,
-        timeout=timeout,
-        allow_virgin_login=True,
-        allow_sudo_fallback=True,
-        lldb_startup_delay=1.0,
-    )
-    if not cap.get("ok"):
-        if cap.get("message"):
-            print(f"⚠️ {cap['message']}", file=sys.stderr)
-        print(json.dumps({k: v for k, v in cap.items() if k not in ("key_hex", "diagnostics")}, ensure_ascii=False))
-        return 1
-
-    target_account = wxid.strip() or str(cap.get("account") or "").strip()
-    configure_wx_cli_key(
+    """Non-invasive key configuration entry (never modifies WeChat.app or closes WeChat)."""
+    _ = (lldb_script, timeout)
+    if not interactive:
+        return 0 if probe_wx_cli_has_account(wx_cli_bin, db_root=db_root) else 1
+    return ensure_wx_cli_key_non_invasive(
         wx_cli_bin,
-        key_hex=str(cap["key_hex"]),
-        wxid=target_account,
+        app_path=app_path,
         db_root=db_root,
+        wxid=wxid,
     )
-    if sys.platform == "darwin" and Path(wx_cli_bin).is_file():
-        print("密钥校验通过并已写入本地配置，正在预热微信数据库缓存（大聊天记录首次约需 10~30 秒）...")
-        subprocess.run(
-            [str(wx_cli_bin), "decrypt", "--incremental"],
-            capture_output=True,
-            text=True,
-            timeout=90,
-            check=False,
-        )
-    summary = {
-        "ok": True,
-        "status": "key_configured",
-        "account": target_account,
-        "db_source": str(cap.get("db_source") or ""),
-    }
-    print(json.dumps(summary, ensure_ascii=False))
-    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1575,15 +1479,20 @@ def main(argv: list[str] | None = None) -> int:
         help="探测 wx-cli 是否已保存有效原始密钥且可解密本地微信账号（退出码 0=就绪，1=未就绪）",
     )
     parser.add_argument(
+        "--ensure-key",
+        action="store_true",
+        help="以只读非侵入方式检查或引导配置本地 wx-cli 密钥（绝不修改 WeChat.app 或关闭微信）",
+    )
+    parser.add_argument(
         "--auto-extract-key",
         action="store_true",
-        help="免关闭 SIP 自动提取 macOS 微信数据库密钥并写入 wx-cli",
+        help="兼容入口：转发至非侵入式密钥检查与配置流程",
     )
-    parser.add_argument("--timeout", type=float, default=180.0, help="LLDB 捕获超时秒数（默认 180）")
-    parser.add_argument("--yes", action="store_true", help="跳过重签名交互确认")
+    parser.add_argument("--timeout", type=float, default=180.0, help="兼容保留参数")
+    parser.add_argument("--yes", action="store_true", help="非交互模式")
     parser.add_argument("--app-path", type=Path, default=DEFAULT_WECHAT_APP, help="WeChat.app 路径")
     parser.add_argument("--db-root", type=Path, default=None, help="xwechat_files 目录路径")
-    parser.add_argument("--lldb-script", type=Path, default=DEFAULT_LLDB_SCRIPT, help="wx_lldb_capture.py 路径")
+    parser.add_argument("--lldb-script", type=Path, default=DEFAULT_LLDB_SCRIPT, help="兼容保留参数")
     args = parser.parse_args(argv)
 
     if args.relax_source is not None:
@@ -1594,19 +1503,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.probe_ready:
         if args.wx_cli_bin is None:
             parser.error("--probe-ready 需要配合 --wx-cli-bin 使用")
-        return 0 if probe_wx_cli_has_account(args.wx_cli_bin) else 1
+        return 0 if probe_wx_cli_has_account(args.wx_cli_bin, db_root=args.db_root) else 1
 
-    if args.auto_extract_key:
+    if args.ensure_key or args.auto_extract_key:
         if args.wx_cli_bin is None:
-            parser.error("--auto-extract-key 需要配合 --wx-cli-bin 使用")
-        return auto_extract_and_configure_key(
+            parser.error("--ensure-key 需要配合 --wx-cli-bin 使用")
+        if args.yes:
+            return 0 if probe_wx_cli_has_account(args.wx_cli_bin, db_root=args.db_root) else 1
+        return ensure_wx_cli_key_non_invasive(
             args.wx_cli_bin,
             app_path=args.app_path,
             db_root=args.db_root,
-            lldb_script=args.lldb_script,
             wxid=args.wxid,
-            timeout=args.timeout,
-            interactive=not args.yes,
         )
 
     if args.wx_cli_bin is not None:

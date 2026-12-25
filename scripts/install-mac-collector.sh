@@ -375,34 +375,20 @@ if [[ ! -f "${LOCAL_BLACKLIST_PATH}" ]]; then
 TXT
 fi
 
-# 免关闭 SIP 密钥自举（同时支持 Apple Silicon arm64 与 Intel x86_64）：当当前活跃工作微信或本机尚未配置有效原始密钥时触发
+# 只读非侵入式密钥检查与配置（全程绝不修改 /Applications/WeChat.app、绝不关闭正在运行的微信）
 if [[ "${IS_DARWIN}" == "1" && "${WECHAT_COLLECTOR_SKIP_KEY_BOOTSTRAP:-0}" != "1" && -n "${WX_CLI_BIN}" && -x "${WX_CLI_BIN}" && -f "${RUNTIME_DIR}/scripts/wx_key_macos_42.py" ]] \
   && grep -q "wechat_agent.collector_daemon" "${VENV_DIR}/bin/wechat-collector" 2>/dev/null; then
   if ! "${VENV_DIR}/bin/python" "${RUNTIME_DIR}/scripts/wx_key_macos_42.py" --probe-ready --wx-cli-bin "${WX_CLI_BIN}" >/dev/null 2>&1; then
-    echo "==> [2.5/4] 检测到当前工作微信尚未配置数据库密钥（无需关闭 SIP），准备自动提取..."
-    if ! xcrun --find lldb >/dev/null 2>&1; then
-      echo "   首次提取密钥需要 macOS 命令行调试工具 (lldb)，正在唤起系统安装弹窗..."
-      xcode-select --install >/dev/null 2>&1 || true
-      if (: </dev/tty) 2>/dev/null; then
-        echo "   请在弹出的系统提示框点击「安装」（约需数分钟，安装完成前请勿关闭本终端窗口，装完后将自动继续）..."
-        until xcrun --find lldb >/dev/null 2>&1; do
-          sleep 3
-        done
-      else
-        echo "⚠️ 缺少 Xcode Command Line Tools (lldb)，请先执行 xcode-select --install 后重新运行本命令。" >&2
-        exit 1
-      fi
-    fi
+    echo "==> [2.5/4] 检测到当前工作微信尚未在 wx-cli 中配置本地密钥（全程只读保护官方 WeChat.app，不关闭微信）..."
     if (: </dev/tty) 2>/dev/null; then
       if ! "${VENV_DIR}/bin/python" "${RUNTIME_DIR}/scripts/wx_key_macos_42.py" \
-        --auto-extract-key \
-        --wx-cli-bin "${WX_CLI_BIN}" \
-        --timeout 180 </dev/tty; then
-        echo "⚠️ 微信数据库密钥自动提取未完成，请按上方提示处理后重新粘贴运行本安装命令（也可单独执行 ~/.wechat-agent-collector/venv/bin/wechat-collector extract-key 重试；切勿关闭 SIP）。" >&2
+        --ensure-key \
+        --wx-cli-bin "${WX_CLI_BIN}" </dev/tty; then
+        echo "⚠️ 本地微信数据库密钥尚未配置完成，请按上方提示配置密钥后重新运行本安装命令。" >&2
         exit 1
       fi
     else
-      echo "⚠️ 当前为非交互终端环境，无法完成首次微信密钥提取确认；请在 Mac「终端 (Terminal.app)」窗口直接粘贴运行本命令。" >&2
+      echo "⚠️ 当前为非交互终端且尚未配置 wx-cli 密钥；请先在终端配置密钥后再运行安装命令。" >&2
       exit 1
     fi
   fi

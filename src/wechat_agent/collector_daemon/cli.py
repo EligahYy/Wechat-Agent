@@ -305,8 +305,8 @@ def select_wechat_account_candidate(
             "未检测到本机已登录或已解密的桌面微信，请先登录【工作微信】后重试。"
             "（切勿关闭 SIP，无需 csrutil disable；Apple Silicon Mac 可运行 "
             "~/.wechat-agent-collector/venv/bin/python ~/.wechat-agent-collector/runtime/scripts/wx_key_macos_42.py "
-            "--auto-extract-key --wx-cli-bin ~/.wechat-agent-collector/runtime/.local/tools/wx-cli/prebuilt/bin/wx-cli "
-            "免关 SIP 自动提取密钥）"
+            "--ensure-key --wx-cli-bin ~/.wechat-agent-collector/runtime/.local/tools/wx-cli/prebuilt/bin/wx-cli "
+            "配置本地 wx-cli 密钥（不修改 WeChat.app））"
         )
 
     wq = (wxid_query or "").strip()
@@ -358,7 +358,7 @@ def select_wechat_account_candidate(
             prev_txt = f" · 最近会话：{', '.join(previews[:3])}" if previews else ""
             output_fn(f"  [{idx}] {c.get('nickname') or c['wxid']} ({c['wxid']}){live_tag}{prev_txt}")
         if extract_more_fn is not None:
-            output_fn("  [e] 未看到要绑定的工作微信？立即启动微信并自动提取当前工作号密钥")
+            output_fn("  [e] 未看到要绑定的工作微信？配置新工作微信号的本地 wx-cli 密钥")
         return d_idx
 
     default_idx = _render_list(candidates)
