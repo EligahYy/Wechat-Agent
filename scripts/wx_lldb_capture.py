@@ -1,10 +1,8 @@
 """LLDB helper script for capturing macOS WeChat 4.1.7+ / 4.2.x+ SQLCipher raw key.
 
-Hooks CommonCrypto's `CCKeyDerivationPBKDF` on Apple Silicon (arm64) during WeChat startup
+Supports both Apple Silicon (arm64) and Intel (x86_64) CommonCrypto `CCKeyDerivationPBKDF`
 without disabling SIP. Runs in synchronous LLDB mode (`SetAsync(False)`) with an async-interrupt
-watchdog so `/usr/bin/lldb` patiently waits for user login ("进入微信" / QR scan) and detaches
-cleanly via `SBProcess.Detach()`.
-Machine-readable output is consumed strictly locally by `wx_key_macos_42.py`.
+watchdog so `/usr/bin/lldb` waits for user login and detaches cleanly via `SBProcess.Detach()`.
 """
 from __future__ import annotations
 
@@ -25,6 +23,7 @@ HMAC_SIZE = 64
 
 CALL_COUNT = 0
 MATCHED_VALID_KEY = False
+IS_X86_64 = False
 MODULE_NAME = __name__
 
 EXPECTED_SALTS = {
@@ -84,17 +83,26 @@ def pbkdf_callback(frame, _bp_loc, _dict) -> bool:
     global CALL_COUNT, MATCHED_VALID_KEY
     CALL_COUNT += 1
     process = frame.GetThread().GetProcess()
+    error = lldb.SBError()
 
-    # arm64 ABI for CCKeyDerivationPBKDF:
-    # x0=algorithm, x1=password, x2=passwordLen, x3=salt, x4=saltLen, x5=PRF, x6=rounds
-    pwd_ptr, pwd_len = _reg(frame, "x1"), _reg(frame, "x2")
-    salt_ptr, salt_len = _reg(frame, "x3"), _reg(frame, "x4")
-    rounds = _reg(frame, "x6")
+    if IS_X86_64:
+        # x86_64 SysV ABI: rdi=alg, rsi=password, rdx=passwordLen, rcx=salt, r8=saltLen, r9=PRF, [rsp+8]=rounds
+        pwd_ptr, pwd_len = _reg(frame, "rsi"), _reg(frame, "rdx")
+        salt_ptr, salt_len = _reg(frame, "rcx"), _reg(frame, "r8")
+        rsp = _reg(frame, "rsp")
+        rounds_raw = process.ReadMemory(rsp + 8, 4, error)
+        if not error.Success() or len(rounds_raw) != 4:
+            return False
+        rounds = struct.unpack("<I", rounds_raw)[0]
+    else:
+        # arm64 ABI: x0=alg, x1=password, x2=passwordLen, x3=salt, x4=saltLen, x5=PRF, x6=rounds
+        pwd_ptr, pwd_len = _reg(frame, "x1"), _reg(frame, "x2")
+        salt_ptr, salt_len = _reg(frame, "x3"), _reg(frame, "x4")
+        rounds = _reg(frame, "x6")
 
     if not (0 < pwd_len <= 128 and 0 < salt_len <= 128):
         return False
 
-    error = lldb.SBError()
     password = process.ReadMemory(pwd_ptr, pwd_len, error)
     if not error.Success():
         return False
@@ -119,16 +127,15 @@ def pbkdf_callback(frame, _bp_loc, _dict) -> bool:
         MATCHED_VALID_KEY = True
         return True
 
-    # Keep WeChat running uninterrupted when key hasn't matched pre-existing DBs yet
-    # (e.g. brand-new account flushing page 1 / WAL to disk for the first time).
     return False
 
 
 def setup(debugger, _command, _result, _internal_dict) -> None:
+    global IS_X86_64
     target = debugger.GetSelectedTarget()
-    # IMPORTANT: When `lldb -w -n WeChat` attaches at `_dyld_start`, libSystem/libcommonCrypto
-    # is not mapped yet (`bp.GetNumLocations() == 0`). A valid pending breakpoint resolves
-    # automatically as soon as `dyld` loads CommonCrypto after `Continue()`.
+    triple = str(getattr(target, "GetTriple", lambda: "")() or "").lower()
+    IS_X86_64 = "x86_64" in triple
+
     bp = target.BreakpointCreateByName("CCKeyDerivationPBKDF")
     if not bp.IsValid():
         print("WXERR|BREAKPOINT_INVALID|CCKeyDerivationPBKDF", flush=True)

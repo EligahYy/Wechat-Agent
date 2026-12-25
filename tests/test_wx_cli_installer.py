@@ -79,3 +79,17 @@ def test_installer_refuses_symlink_to_another_checkout(tmp_path, source_patch):
     with pytest.raises(ValueError, match='source_destination_is_symlink'):
         module.prepare_checkout(destination, manifest, patch)
     assert (source / 'main.rs').read_text() == 'original\n'
+
+
+def test_installer_allow_reset_recovers_from_interrupted_relaxed_checkout(tmp_path, source_patch):
+    _, patch, manifest = source_patch
+    module = installer()
+    dest = tmp_path / "managed_relaxed"
+    module.prepare_checkout(dest, manifest, patch)
+    (dest / "main.rs").write_text('fn check(v: &str) -> bool { v.starts_with("4.1.7") || v.starts_with("4.1.8") }\n')
+    # Default strict mode still refuses
+    with pytest.raises(ValueError, match="source_checkout_modified"):
+        module.prepare_checkout(dest, manifest, patch)
+    # With allow_reset=True, resets to base_commit and cleanly reapplies fixed patch
+    module.prepare_checkout(dest, manifest, patch, allow_reset=True)
+    assert (dest / "main.rs").read_text() == "fixed\n"

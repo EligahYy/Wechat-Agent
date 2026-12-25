@@ -560,8 +560,8 @@ def _installer_command(url: str, ca_pem: str = "") -> str:
         ca_b64 = shlex.quote(base64.b64encode(ca_pem.encode("utf-8")).decode("ascii"))
         ca_bootstrap = (
             'mkdir -p "$HOME/.wechat-agent-collector" && chmod 700 "$HOME/.wechat-agent-collector"; '
-            f'if [ ! -s "$ca" ]; then (printf \'%s\' {ca_b64} | base64 -d > "$ca" 2>/dev/null '
-            f'|| printf \'%s\' {ca_b64} | base64 -D > "$ca") && chmod 600 "$ca"; fi; '
+            f'(printf \'%s\' {ca_b64} | base64 -d > "$ca.tmp.$$" 2>/dev/null '
+            f'|| printf \'%s\' {ca_b64} | base64 -D > "$ca.tmp.$$") && chmod 600 "$ca.tmp.$$" && mv -f "$ca.tmp.$$" "$ca"; '
         )
     return (
         f'(set -e; ca="$HOME/.wechat-agent-collector/collector-ca.crt"; {ca_bootstrap}'

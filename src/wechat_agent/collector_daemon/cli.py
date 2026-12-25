@@ -165,7 +165,7 @@ def discover_local_wechat_candidates(
     wx_cli_bin: Path | None = None,
     wx_cli_base_url: str = "http://127.0.0.1:9100",
     *,
-    timeout_seconds: float = 20.0,
+    timeout_seconds: float = 45.0,
 ) -> list[dict[str, Any]]:
     """Discover local WeChat accounts on this Mac with nickname + 3 recent session previews.
 
@@ -218,7 +218,7 @@ def discover_local_wechat_candidates(
                     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                     should_retry_legacy = False
                     try:
-                        per_target_timeout = timeout_seconds if target_acc is None else min(timeout_seconds, 8.0)
+                        per_target_timeout = max(1.0, float(timeout_seconds))
                         deadline = time.monotonic() + max(1.0, per_target_timeout)
                         while time.monotonic() < deadline:
                             probed = _probe_wx_cli_account_and_previews(eph_url, timeout=0.8)
@@ -297,6 +297,7 @@ def select_wechat_account_candidate(
     output_fn: Callable[[str], Any] = print,
     prefer_gui: bool | None = None,
     gui_only: bool = False,
+    extract_more_fn: Callable[[], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Select a WeChat account by `--wxid`, `--nickname` substring, or interactive numbered/nickname prompt."""
     if not candidates:
@@ -346,23 +347,35 @@ def select_wechat_account_candidate(
         if gui_only:
             raise RuntimeError("无法弹出 macOS 图形选择窗口，请在终端重新运行安装命令。")
 
-    output_fn("检测到本机以下微信账号（请核对昵称与最近会话预览，切勿选择私人微信）：")
-    default_idx = 1
-    for idx, c in enumerate(candidates, start=1):
-        live_tag = " [当前登录]" if c.get("is_live") else ""
-        if c.get("is_live"):
-            default_idx = idx
-        previews = c.get("session_previews") or []
-        prev_txt = f" · 最近会话：{', '.join(previews[:3])}" if previews else ""
-        output_fn(f"  [{idx}] {c.get('nickname') or c['wxid']} ({c['wxid']}){live_tag}{prev_txt}")
+    def _render_list(items: list[dict[str, Any]]) -> int:
+        output_fn("检测到本机以下微信账号（请核对昵称与最近会话预览，切勿选择私人微信）：")
+        d_idx = 1
+        for idx, c in enumerate(items, start=1):
+            live_tag = " [当前登录]" if c.get("is_live") else ""
+            if c.get("is_live"):
+                d_idx = idx
+            previews = c.get("session_previews") or []
+            prev_txt = f" · 最近会话：{', '.join(previews[:3])}" if previews else ""
+            output_fn(f"  [{idx}] {c.get('nickname') or c['wxid']} ({c['wxid']}){live_tag}{prev_txt}")
+        if extract_more_fn is not None:
+            output_fn("  [e] 未看到要绑定的工作微信？立即启动微信并自动提取当前工作号密钥")
+        return d_idx
 
+    default_idx = _render_list(candidates)
     reader = input_fn or _read_interactive_tty_line
-    for _ in range(3):
+    for _ in range(4):
+        extra_hint = "，输入 e 提取新工作号密钥" if extract_more_fn is not None else ""
         ans = reader(
-            f"请输入要绑定的工作微信序号 (1-{len(candidates)}) 或微信昵称 [回车默认选 {default_idx}，输入 0 取消]: "
+            f"请输入要绑定的工作微信序号 (1-{len(candidates)}) 或微信昵称 [回车默认选 {default_idx}{extra_hint}，输入 0 取消]: "
         ).strip()
         if ans.lower() in {"0", "q", "quit", "n", "no", "cancel"}:
             raise RuntimeError("已取消绑定（请先切换登录工作微信后再运行安装命令）。")
+        if ans.lower() == "e" and extract_more_fn is not None:
+            refreshed = extract_more_fn()
+            if refreshed:
+                candidates = list(refreshed)
+                default_idx = _render_list(candidates)
+            continue
         if not ans:
             return candidates[default_idx - 1]
         if ans.isdigit():
@@ -536,12 +549,108 @@ async def async_rebind_collector(
         "wechat_version": eff_ver,
     }
     _write_collector_config_atomic(cfg_p, new_payload)
+    legacy_wx_plist = Path.home() / "Library" / "LaunchAgents" / "com.temucrm.wx-cli-serve.plist"
+    if legacy_wx_plist.is_file():
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        for lcmd in (
+            ["launchctl", "bootout", f"gui/{uid}", str(legacy_wx_plist)],
+            ["launchctl", "unload", "-w", str(legacy_wx_plist)],
+        ):
+            try:
+                subprocess.run(lcmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except OSError:
+                pass
+        try:
+            legacy_wx_plist.unlink()
+        except OSError:
+            pass
     terminate_collector_wx_cli_workers(cfg_p.parent, wx_cli_bin)
     store = CollectorStatusStore(cfg_p.parent, config_path=cfg_p)
     store.resume_sync()
     store.request_force_sync()
     notify_running_daemon_sigusr1(cfg_p)
     return data
+
+
+
+
+async def async_upload_wx_cli_binary(
+    *,
+    cloud_base_url: str,
+    bind_token: str,
+    wx_cli_bin: Path | None = None,
+    arch: str = "",
+    ca_cert_path: Path | None = None,
+    cloud_transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    from .pusher import discover_default_wx_cli_binary
+    import platform
+
+    target_bin = Path(wx_cli_bin).expanduser() if wx_cli_bin else discover_default_wx_cli_binary()
+    if target_bin is None or not target_bin.is_file():
+        raise FileNotFoundError("未找到本机可上传的 wx-cli 可执行文件")
+    eff_arch = (arch or platform.machine() or "arm64").strip().lower()
+    if eff_arch in ("aarch64", "arm64"):
+        eff_arch = "arm64"
+    elif eff_arch in ("x86_64", "amd64"):
+        eff_arch = "x86_64"
+    blob = target_bin.read_bytes()
+    verify = cloud_tls(cloud_base_url, ca_cert_path, cloud_transport)
+    async with httpx.AsyncClient(
+        base_url=cloud_base_url.rstrip("/"),
+        timeout=60.0,
+        trust_env=False,
+        verify=verify,
+        transport=cloud_transport,
+    ) as client:
+        resp = await client.put(
+            "/api/collector/v1/wx-cli-bin",
+            params={"token": bind_token.strip(), "arch": eff_arch},
+            content=blob,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+def _load_wx_key_helper_module():
+    import importlib.util
+
+    candidates = [
+        Path.home() / ".wechat-agent-collector/runtime/scripts/wx_key_macos_42.py",
+        Path(__file__).resolve().parents[3] / "scripts/wx_key_macos_42.py",
+    ]
+    for script_p in candidates:
+        if script_p.is_file():
+            spec = importlib.util.spec_from_file_location("wx_key_macos_42_cli", script_p)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+    raise FileNotFoundError("未找到 wx_key_macos_42.py 辅助模块")
+
+
+def run_extract_key_command(
+    *,
+    wx_cli_bin: Path | None = None,
+    timeout: float = 180.0,
+    yes: bool = False,
+    wxid: str = "",
+) -> int:
+    from .pusher import discover_default_wx_cli_binary
+
+    target_bin = Path(wx_cli_bin).expanduser() if wx_cli_bin else discover_default_wx_cli_binary()
+    if target_bin is None or not target_bin.is_file():
+        print("⚠️ 未找到本机 wx-cli 组件，请先运行一键安装脚本。", file=sys.stderr)
+        return 1
+    mod = _load_wx_key_helper_module()
+    return int(
+        mod.auto_extract_and_configure_key(
+            target_bin,
+            wxid=wxid,
+            timeout=timeout,
+            interactive=not yes,
+        )
+    )
 
 
 def _terminate_owned_pid_file(
@@ -1017,6 +1126,19 @@ def main(argv: list[str] | None = None) -> int:
     p_unbind.add_argument("--purge", dest="purge", action="store_true", default=True, help="同时从云端物理清除该微信号已上传数据（默认开启）")
     p_unbind.add_argument("--no-purge", dest="purge", action="store_false", help="仅解绑本机，保留云端已上传历史数据")
 
+    p_ext = sub.add_parser("extract-key", help="免关闭 SIP 自动提取本机微信数据库密钥并写入 wx-cli")
+    p_ext.add_argument("--wx-cli-bin", type=Path, default=None)
+    p_ext.add_argument("--wxid", default="", help="可选指定微信账号目录 ID")
+    p_ext.add_argument("--timeout", type=float, default=180.0)
+    p_ext.add_argument("--yes", action="store_true", default=False)
+
+    p_up = sub.add_parser("upload-wx-cli", help="管理员将本机预编译 wx-cli 上传固化至云端供团队免编译秒装")
+    p_up.add_argument("--server", required=True, help="云端服务地址")
+    p_up.add_argument("--bind-token", required=True, help="管理员安装绑定令牌")
+    p_up.add_argument("--wx-cli-bin", type=Path, default=None)
+    p_up.add_argument("--arch", default="", help="arm64 或 x86_64（默认自动识别本机架构）")
+    p_up.add_argument("--ca-cert", type=Path, default=None)
+
     p_uninst = sub.add_parser("uninstall", help="彻底停止并卸载本机采集器 LaunchAgent 与运行目录")
     p_uninst.add_argument("--purge-cloud", action="store_true", default=False, help="卸载前同时清除该微信号已上传至云端的数据")
     p_uninst.add_argument("--keep-files", action="store_true", default=False, help="仅停止并移除开机自启 LaunchAgent，保留 ~/.wechat-agent-collector 目录")
@@ -1024,6 +1146,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cmd = args.cmd or "run-once"
     cfg_path = args.config.expanduser()
+
+    if cmd == "extract-key":
+        return run_extract_key_command(
+            wx_cli_bin=getattr(args, "wx_cli_bin", None),
+            timeout=float(getattr(args, "timeout", 180.0)),
+            yes=bool(getattr(args, "yes", False)),
+            wxid=str(getattr(args, "wxid", "") or ""),
+        )
+
+    if cmd == "upload-wx-cli":
+        res_up = asyncio.run(
+            async_upload_wx_cli_binary(
+                cloud_base_url=args.server,
+                bind_token=args.bind_token,
+                wx_cli_bin=args.wx_cli_bin,
+                arch=args.arch,
+                ca_cert_path=args.ca_cert,
+            )
+        )
+        print(json.dumps(res_up, ensure_ascii=False))
+        return 0 if res_up.get("ok") else 1
 
     if cmd == "stop-managed":
         stop_managed(cfg_path, args.wx_cli_bin, include_menubar=bool(getattr(args, "include_menubar", False)))
@@ -1090,8 +1233,20 @@ def main(argv: list[str] | None = None) -> int:
                 cands = discover_local_wechat_candidates(args.wx_cli_bin, wx_url)
                 if cands:
                     break
+        local_dirs = _scan_local_xwechat_account_dirs()
+        extract_cb = None
+        if sys.platform == "darwin" and args.wx_cli_bin and len(local_dirs) > len(cands):
+            def _extract_and_rescan() -> list[dict[str, Any]]:
+                run_extract_key_command(wx_cli_bin=args.wx_cli_bin, timeout=180.0, yes=False)
+                return discover_local_wechat_candidates(args.wx_cli_bin, wx_url)
+            extract_cb = _extract_and_rescan
         try:
-            chosen = select_wechat_account_candidate(cands, nickname_query=args.nickname, wxid_query=args.wxid)
+            chosen = select_wechat_account_candidate(
+                cands,
+                nickname_query=args.nickname,
+                wxid_query=args.wxid,
+                extract_more_fn=extract_cb,
+            )
         except (RuntimeError, ValueError) as exc:
             print(f"\n⚠️  {exc}", file=sys.stderr)
             return 1

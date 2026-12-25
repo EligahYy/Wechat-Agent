@@ -14,7 +14,7 @@ def _git(path, *args):
     return subprocess.check_output(['git', '-C', str(path), *args], text=True).rstrip('\n')
 
 
-def prepare_checkout(destination, manifest, patch):
+def prepare_checkout(destination, manifest, patch, *, allow_reset=False):
     if destination.is_symlink():
         raise ValueError('source_destination_is_symlink')
     payload = patch.read_bytes()
@@ -35,7 +35,10 @@ def prepare_checkout(destination, manifest, patch):
     if current == payload and not untracked:
         return
     if current or untracked or _git(destination, 'status', '--porcelain'):
-        raise ValueError('source_checkout_modified')
+        if not allow_reset:
+            raise ValueError('source_checkout_modified')
+        subprocess.run(['git', '-C', str(destination), 'reset', '--hard', manifest['base_commit']], check=True)
+        subprocess.run(['git', '-C', str(destination), 'clean', '-fd'], check=True)
     subprocess.run(['git', '-C', str(destination), 'apply', '--check', str(patch.resolve())], check=True)
     subprocess.run(['git', '-C', str(destination), 'apply', str(patch.resolve())], check=True)
     # Include newly created source files in subsequent integrity comparisons.
@@ -47,6 +50,7 @@ def prepare_checkout(destination, manifest, patch):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare-only', action='store_true', help='Verify/apply source without building or starting a service.')
+    parser.add_argument('--relax-wechat-42', action='store_true', help='Idempotently relax WeChat 4.1/4.2 version whitelist after patch verification.')
     parser.add_argument('--transport', choices=('https', 'ssh'), default='https')
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
@@ -56,7 +60,14 @@ def main(argv=None):
         manifest['upstream'] = 'git@github.com:pandorafuture/wx-cli.git'
     managed = root / '.local/tools/wx-cli' / manifest['version']
     source = managed / 'source'
-    prepare_checkout(source, manifest, patch_dir / manifest['patch'])
+    prepare_checkout(source, manifest, patch_dir / manifest['patch'], allow_reset=bool(args.relax_wechat_42))
+    if args.relax_wechat_42:
+        scripts_dir = Path(__file__).resolve().parent
+        if str(scripts_dir) not in sys.path:
+            sys.path.insert(0, str(scripts_dir))
+        from wx_key_macos_42 import relax_wx_cli_version_whitelist
+
+        relax_wx_cli_version_whitelist(source)
     if args.prepare_only:
         print(source)
         return 0

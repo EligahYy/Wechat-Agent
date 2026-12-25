@@ -20,6 +20,8 @@ import tempfile
 import time
 from typing import Callable
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
 DEFAULT_WECHAT_APP = Path("/Applications/WeChat.app")
 DEFAULT_LLDB_SCRIPT = Path(__file__).resolve().with_name("wx_lldb_capture.py")
 
@@ -457,6 +459,246 @@ def parse_capture_error(line: str) -> str | None:
     return stripped
 
 
+_TEAM_BOUND_PLIST_KEYS = frozenset(
+    {
+        "com.apple.application-identifier",
+        "keychain-access-groups",
+        "aps-environment",
+    }
+)
+
+
+def build_local_bundle_entitlements(raw_plist: bytes | str | None) -> dict[str, object]:
+    """Filter team-bound keys from extracted bundle plist and enable local debug/library-load flags."""
+    parsed: dict[str, object] = {}
+    if raw_plist:
+        raw_bytes = raw_plist.encode("utf-8", errors="ignore") if isinstance(raw_plist, str) else raw_plist
+        idx = raw_bytes.find(b"<?xml")
+        if idx >= 0:
+            try:
+                loaded = plistlib.loads(raw_bytes[idx:])
+                if isinstance(loaded, dict):
+                    parsed = dict(loaded)
+            except Exception:
+                parsed = {}
+    cleaned: dict[str, object] = {}
+    for k, v in parsed.items():
+        ks = str(k)
+        if ks in _TEAM_BOUND_PLIST_KEYS or ks.startswith("com.apple.developer."):
+            continue
+        cleaned[ks] = v
+    cleaned["com.apple.security.get-task-allow"] = True
+    cleaned["com.apple.security.cs.disable-library-validation"] = True
+    cleaned["com.apple.security.cs.allow-jit"] = True
+    cleaned["com.apple.security.cs.allow-unsigned-executable-memory"] = True
+    return cleaned
+
+
+def _refresh_bundle_executable_inode(
+    app: Path,
+    executable_name: str,
+    sudo_prefix: list[str],
+    runner: Callable[..., subprocess.CompletedProcess],
+) -> None:
+    exe_path = app / "Contents" / "MacOS" / executable_name
+    if not exe_path.is_file():
+        return
+    tmp_exe = app / "Contents" / "MacOS" / f".{executable_name}.resign_tmp"
+    try:
+        shutil.copy2(exe_path, tmp_exe)
+        os.replace(tmp_exe, exe_path)
+        return
+    except OSError:
+        try:
+            tmp_exe.unlink(missing_ok=True)
+        except OSError:
+            pass
+    cp_res = runner([*sudo_prefix, "cp", "-p", str(exe_path), str(tmp_exe)], capture_output=True, text=True, check=False)
+    if cp_res.returncode == 0:
+        runner([*sudo_prefix, "mv", "-f", str(tmp_exe), str(exe_path)], capture_output=True, text=True, check=False)
+
+
+def _stash_embedded_provision_profile(
+    app: Path,
+    sudo_prefix: list[str],
+    runner: Callable[..., subprocess.CompletedProcess],
+) -> None:
+    prov = app / "Contents" / "embedded.provisionprofile"
+    bak = app / "Contents" / ".embedded.provisionprofile.bak"
+    if not prov.is_file():
+        return
+    try:
+        os.replace(prov, bak)
+        return
+    except OSError:
+        pass
+    runner([*sudo_prefix, "mv", "-f", str(prov), str(bak)], capture_output=True, text=True, check=False)
+
+
+
+def _heal_adhoc_damaged_nested_bundles(
+    app: Path,
+    sudo_prefix: list[str],
+    runner: Callable[..., subprocess.CompletedProcess],
+) -> None:
+    """Repair only nested .app/.xpc helpers that were previously damaged by an old `--deep` ad-hoc run,
+    leaving official Apple/Tencent Developer-ID-signed helpers untouched.
+    """
+    contents = app / "Contents"
+    if not contents.is_dir():
+        return
+    nested: list[Path] = []
+    for ext in ("*.app", "*.xpc"):
+        for item in contents.rglob(ext):
+            if item.is_dir() and not item.is_symlink():
+                nested.append(item)
+    # Deepest nested bundles first
+    nested.sort(key=lambda x: len(x.parts), reverse=True)
+    for sub in nested:
+        dv = runner(["codesign", "-dv", "--verbose=4", str(sub)], capture_output=True, text=True, check=False)
+        dv_out = f"{dv.stdout or ''}\n{dv.stderr or ''}"
+        if "Signature=adhoc" not in dv_out:
+            continue
+        ent_d = runner(["codesign", "-d", "--entitlements", "-", "--xml", str(sub)], capture_output=True, text=True, check=False)
+        ent_raw = f"{ent_d.stdout or ''}\n{ent_d.stderr or ''}"
+        if "com.apple.developer." not in ent_raw and "com.apple.application-identifier" not in ent_raw:
+            continue
+        clean_sub_ent = build_local_bundle_entitlements(ent_raw)
+        sub_info = detect_installed_wechat(sub)
+        _stash_embedded_provision_profile(sub, sudo_prefix, runner)
+        _refresh_bundle_executable_inode(sub, str(sub_info.get("executable") or sub.stem), sudo_prefix, runner)
+        tmp_d = Path(tempfile.mkdtemp(prefix="wx_sub_ent_"))
+        tmp_d.chmod(0o755)
+        tmp_p = tmp_d / "sub_ent.plist"
+        tmp_p.write_bytes(plistlib.dumps(clean_sub_ent))
+        tmp_p.chmod(0o644)
+        try:
+            runner(
+                [*sudo_prefix, "codesign", "--force", "--sign", "-", "--entitlements", str(tmp_p), str(sub)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            shutil.rmtree(tmp_d, ignore_errors=True)
+
+
+def _current_process_has_developer_group() -> bool:
+    if sys.platform != "darwin":
+        return True
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    try:
+        import grp
+
+        dev_gid = grp.getgrnam("_developer").gr_gid
+        return dev_gid in set(os.getgroups())
+    except Exception:
+        return True
+
+
+def _refresh_sudo_ticket_interactive() -> bool:
+    if sys.platform != "darwin":
+        return True
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty_fp:
+            print("准备挂载调试器提取微信数据库密钥，若提示 Password: 请输入 Mac 锁屏密码...")
+            res = subprocess.run(["sudo", "-v"], stdin=tty_fp, stdout=tty_fp, stderr=tty_fp, check=False)
+            return res.returncode == 0
+    except OSError:
+        return False
+
+
+def _default_wait_for_debugger_ready(
+    proc: subprocess.Popen,
+    *,
+    timeout: float = 12.0,
+    startup_delay: float = 0.0,
+) -> bool:
+    if sys.platform != "darwin" or not isinstance(proc, _ORIG_SUBPROCESS_POPEN):
+        if startup_delay > 0:
+            time.sleep(startup_delay)
+        return proc.poll() is None
+    deadline = time.monotonic() + max(2.0, float(timeout))
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        chk = subprocess.run(
+            ["pgrep", "-f", "debugserver.*WeChat"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.returncode == 0 and (chk.stdout or "").strip():
+            time.sleep(0.3)
+            return proc.poll() is None
+        time.sleep(0.2)
+    return proc.poll() is None
+
+
+def detect_active_running_wechat_account(db_root: Path | None = None) -> str:
+    """Return the `xwechat_files/<account_dir>` currently held open by a running WeChat process on macOS."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        res = subprocess.run(
+            ["lsof", "-a", "-c", "WeChat", "-Fn"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        return ""
+    if res.returncode != 0 or not res.stdout:
+        return ""
+    roots = [str(r) for r in iter_xwechat_roots(db_root)]
+    matched_dirs: dict[str, Path] = {}
+    for raw_line in res.stdout.splitlines():
+        if not raw_line.startswith("n"):
+            continue
+        fpath = raw_line[1:].strip()
+        for r_str in roots:
+            prefix = r_str.rstrip("/") + "/"
+            if fpath.startswith(prefix):
+                rest = fpath[len(prefix) :]
+                acc_name = rest.split("/", 1)[0].strip()
+                if acc_name and acc_name not in _SKIP_ACCOUNT_DIRS and not acc_name.startswith("."):
+                    matched_dirs.setdefault(acc_name, Path(r_str) / acc_name)
+    if not matched_dirs:
+        return ""
+    if len(matched_dirs) == 1:
+        return next(iter(matched_dirs.keys()))
+
+    def _dir_mtime(item: tuple[str, Path]) -> float:
+        _name, apath = item
+        for rel in ("db_storage/session/session.db-wal", "db_storage/session/session.db", "db_storage"):
+            cand = apath / rel
+            try:
+                if cand.exists():
+                    return cand.stat().st_mtime
+            except OSError:
+                continue
+        return 0.0
+
+    best_name, _ = max(matched_dirs.items(), key=_dir_mtime)
+    return best_name
+
+
+def parse_keyed_wx_cli_accounts(key_list_stdout: str) -> set[str]:
+    keyed: set[str] = set()
+    for line in (key_list_stdout or "").splitlines():
+        stripped = line.strip()
+        if "raw=yes" not in stripped:
+            continue
+        first_tok = stripped.split()[0] if stripped.split() else ""
+        if first_tok:
+            keyed.add(first_tok)
+    return keyed
+
+
 def check_wechat_signature(
     app_path: Path = DEFAULT_WECHAT_APP,
     *,
@@ -537,6 +779,16 @@ def quit_wechat_gracefully(
             check=False,
         )
         if check.returncode != 0:
+            if sys.platform == "darwin":
+                helper_chk = runner(
+                    ["pgrep", "-f", "/WeChat.app/Contents/"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if helper_chk.returncode == 0 and (helper_chk.stdout or "").strip():
+                    time.sleep(0.4)
+                    continue
             return True
         time.sleep(0.4)
     return False
@@ -595,13 +847,25 @@ def prepare_wechat_for_lldb(
     sig = check_wechat_signature(app, runner=runner)
     if sig.get("ready_for_lldb"):
         verify_existing = runner(
-            ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+            ["codesign", "--verify", "--strict", "--verbose=2", str(app)],
             capture_output=True,
             text=True,
             check=False,
         )
         if verify_existing.returncode == 0:
-            return {"ok": True, "status": "already_ready", "signature": sig}
+            ent_chk = runner(
+                ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            ent_out = f"{ent_chk.stdout or ''}\n{ent_chk.stderr or ''}"
+            has_stale_team_ent = (
+                "com.apple.developer.team-identifier" in ent_out
+                or "com.apple.security.get-task-allow" not in ent_out
+            )
+            if not has_stale_team_ent:
+                return {"ok": True, "status": "already_ready", "signature": sig}
 
     if interactive:
         print("准备执行一次性微信本机调试准备（全程保持 SIP 开启，不修改任何聊天记录）：")
@@ -652,25 +916,47 @@ def prepare_wechat_for_lldb(
     # Clear FinderInfo / quarantine extended attributes dragged from DMG so codesign never fails with detritus error.
     runner([*sudo_prefix, "xattr", "-cr", str(app)], capture_output=True, text=True, check=False)
 
-    sign_res = runner(
-        [
-            *sudo_prefix,
-            "codesign",
-            "--force",
-            "--deep",
-            "--sign",
-            "-",
-            "--preserve-metadata=identifier,entitlements",
-            str(app),
-        ],
+    _heal_adhoc_damaged_nested_bundles(app, sudo_prefix, runner)
+
+    ent_dump = runner(
+        ["codesign", "-d", "--entitlements", "-", "--xml", str(app)],
         capture_output=True,
         text=True,
         check=False,
     )
+    raw_ent_xml = f"{ent_dump.stdout or ''}\n{ent_dump.stderr or ''}" if ent_dump.returncode == 0 else ""
+    clean_ent = build_local_bundle_entitlements(raw_ent_xml)
+
+    _stash_embedded_provision_profile(app, sudo_prefix, runner)
+    _refresh_bundle_executable_inode(app, str(info.get("executable") or "WeChat"), sudo_prefix, runner)
+
+    ent_tmp_dir = Path(tempfile.mkdtemp(prefix="wx_ent_"))
+    ent_tmp_dir.chmod(0o755)
+    ent_plist_path = ent_tmp_dir / "wechat_local_entitlements.plist"
+    ent_plist_path.write_bytes(plistlib.dumps(clean_ent))
+    ent_plist_path.chmod(0o644)
+    try:
+        sign_res = runner(
+            [
+                *sudo_prefix,
+                "codesign",
+                "--force",
+                "--sign",
+                "-",
+                "--entitlements",
+                str(ent_plist_path),
+                str(app),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        shutil.rmtree(ent_tmp_dir, ignore_errors=True)
     if sign_res.returncode != 0:
         sign_err = (sign_res.stderr or sign_res.stdout or "").strip()
         if "Operation not permitted" in sign_err:
-            if sys.platform == "darwin":
+            if sys.platform == "darwin" and runner is _ORIG_SUBPROCESS_RUN:
                 runner(
                     ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles"],
                     capture_output=True,
@@ -692,7 +978,7 @@ def prepare_wechat_for_lldb(
         }
 
     verify = runner(
-        ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+        ["codesign", "--verify", "--strict", "--verbose=2", str(app)],
         capture_output=True,
         text=True,
         check=False,
@@ -754,6 +1040,7 @@ def _run_single_lldb_capture_attempt(
     timeout: float,
     lldb_startup_delay: float,
     popen_fn: Callable[..., subprocess.Popen],
+    wait_debugger_fn: Callable[..., bool],
     launch_fn: Callable[[Path], object],
     quit_fn: Callable[[], bool],
 ) -> dict[str, object]:
@@ -838,8 +1125,7 @@ def _run_single_lldb_capture_attempt(
         return None
 
     try:
-        if lldb_startup_delay > 0:
-            time.sleep(lldb_startup_delay)
+        wait_debugger_fn(proc, startup_delay=lldb_startup_delay)
         launched = launch_fn(resolved_app)
         if isinstance(launched, subprocess.CompletedProcess) and launched.returncode != 0:
             detail = (launched.stderr or launched.stdout or "").strip()
@@ -978,13 +1264,14 @@ def capture_raw_key_via_lldb(
     allow_sudo_fallback: bool = True,
     lldb_startup_delay: float = 0.0,
     popen_fn: Callable[..., subprocess.Popen] = subprocess.Popen,
+    wait_debugger_fn: Callable[..., bool] = _default_wait_for_debugger_ready,
     launch_fn: Callable[[Path], object] = open_wechat_for_console_user,
     quit_fn: Callable[[], bool] = quit_wechat_gracefully,
 ) -> dict[str, object]:
     """Attach LLDB to WeChat startup, capture CCKeyDerivationPBKDF raw key, verify page-1 HMAC-SHA512."""
     access = inspect_wechat_db_access(db_root)
     if access["status"] == "tcc_denied":
-        if sys.platform == "darwin":
+        if sys.platform == "darwin" and popen_fn is _ORIG_SUBPROCESS_POPEN:
             subprocess.run(
                 ["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"],
                 check=False,
@@ -1017,6 +1304,26 @@ def capture_raw_key_via_lldb(
 
     resolved_app = resolve_wechat_app_path(app_path)
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    is_real_popen = popen_fn is _ORIG_SUBPROCESS_POPEN
+    prefer_direct_sudo = (
+        is_real_popen and (not is_root) and allow_sudo_fallback and (not _current_process_has_developer_group())
+    )
+
+    if prefer_direct_sudo:
+        _refresh_sudo_ticket_interactive()
+        return _run_single_lldb_capture_attempt(
+            use_sudo_lldb=True,
+            by_salt=by_salt,
+            db_root=db_root,
+            resolved_app=resolved_app,
+            script_path=script_path,
+            timeout=timeout,
+            lldb_startup_delay=lldb_startup_delay,
+            popen_fn=popen_fn,
+            wait_debugger_fn=wait_debugger_fn,
+            launch_fn=launch_fn,
+            quit_fn=quit_fn,
+        )
 
     first = _run_single_lldb_capture_attempt(
         use_sudo_lldb=False,
@@ -1027,20 +1334,21 @@ def capture_raw_key_via_lldb(
         timeout=timeout,
         lldb_startup_delay=lldb_startup_delay,
         popen_fn=popen_fn,
+        wait_debugger_fn=wait_debugger_fn,
         launch_fn=launch_fn,
         quit_fn=quit_fn,
     )
     if first.get("ok") or is_root or not allow_sudo_fallback:
         return first
 
-    # If non-sudo LLDB exited immediately before setting up the breakpoint (e.g., fresh `_developer`
-    # group membership not yet active in the current login session), retry once with `sudo /usr/bin/lldb`.
     diag_joined = " ".join(str(x) for x in (first.get("diagnostics") or [])).lower()
     attach_rejected = (not first.get("saw_wxready")) or any(
         kw in diag_joined for kw in ("attach failed", "not allowed", "operation not permitted", "_developer", "permission")
     )
     if attach_rejected and first.get("status") == "capture_failed":
-        print("检测到当前终端会话尚未刷新 _developer 调试组令牌，正在自动通过 sudo 权限重新挂载 LLDB（请再次在弹出的微信窗口点击「进入微信」）...")
+        print("检测到当前终端会话尚未刷新 _developer 调试组令牌，正在通过 sudo 权限重新挂载 LLDB（请再次在弹出的微信窗口点击「进入微信」）...")
+        if is_real_popen:
+            _refresh_sudo_ticket_interactive()
         return _run_single_lldb_capture_attempt(
             use_sudo_lldb=True,
             by_salt=by_salt,
@@ -1050,6 +1358,7 @@ def capture_raw_key_via_lldb(
             timeout=timeout,
             lldb_startup_delay=lldb_startup_delay,
             popen_fn=popen_fn,
+            wait_debugger_fn=wait_debugger_fn,
             launch_fn=launch_fn,
             quit_fn=quit_fn,
         )
@@ -1121,13 +1430,16 @@ def configure_wx_cli_key(
 def probe_wx_cli_has_account(
     wx_cli_bin: Path,
     *,
-    timeout_seconds: float = 12.0,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    db_root: Path | None = None,
+    timeout_seconds: float = 45.0,
+    runner: Callable[..., subprocess.CompletedProcess] = _ORIG_SUBPROCESS_RUN,
+    active_account_fn: Callable[[Path | None], str] | None = None,
 ) -> bool:
-    """Return True only if wx-cli has a saved raw key AND can decrypt/probe at least one local WeChat account."""
+    """Return True only if wx-cli has a saved raw key covering the active running WeChat (if any) and decrypts >=1 account."""
     binary = Path(wx_cli_bin)
     if not binary.is_file():
         return False
+    keyed_accounts: set[str] = set()
     try:
         key_list = runner(
             [str(binary), "key", "list"],
@@ -1136,10 +1448,22 @@ def probe_wx_cli_has_account(
             check=False,
             timeout=5,
         )
-        if key_list.returncode == 0 and "raw=yes" not in (key_list.stdout or ""):
-            return False
+        if key_list.returncode == 0:
+            if "raw=yes" not in (key_list.stdout or ""):
+                return False
+            keyed_accounts = parse_keyed_wx_cli_accounts(key_list.stdout or "")
     except Exception:
         return False
+
+    eff_active_fn = active_account_fn
+    if eff_active_fn is None and runner is _ORIG_SUBPROCESS_RUN:
+        eff_active_fn = detect_active_running_wechat_account
+    active_acc = (eff_active_fn(db_root) or "").strip() if eff_active_fn is not None else ""
+    if active_acc and keyed_accounts:
+        if active_acc not in keyed_accounts and not any(
+            k == active_acc or k.startswith(f"{active_acc}_") or active_acc.startswith(f"{k}_") for k in keyed_accounts
+        ):
+            return False
 
     try:
         src_dir = Path(__file__).resolve().parents[1] / "src"
@@ -1219,6 +1543,15 @@ def auto_extract_and_configure_key(
         wxid=target_account,
         db_root=db_root,
     )
+    if sys.platform == "darwin" and Path(wx_cli_bin).is_file():
+        print("密钥校验通过并已写入本地配置，正在预热微信数据库缓存（大聊天记录首次约需 10~30 秒）...")
+        subprocess.run(
+            [str(wx_cli_bin), "decrypt", "--incremental"],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
     summary = {
         "ok": True,
         "status": "key_configured",

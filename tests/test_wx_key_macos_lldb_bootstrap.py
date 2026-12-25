@@ -158,6 +158,13 @@ def test_check_signature_and_prepare_wechat_for_lldb_guards(tmp_path: Path):
             )
         if cmd[:2] == ["codesign", "--verify"]:
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:3] == ["codesign", "-d", "--entitlements"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>',
+                "",
+            )
         raise AssertionError(f"Unexpected command: {cmd}")
 
     res_ready = mod.prepare_wechat_for_lldb(app, runner=runner_adhoc, interactive=False)
@@ -218,7 +225,7 @@ def test_check_signature_and_prepare_wechat_for_lldb_guards(tmp_path: Path):
     res_prep = mod.prepare_wechat_for_lldb(app, runner=runner_resign, interactive=False)
     assert res_prep["ok"] is True and res_prep["status"] == "prepared"
     assert any("DevToolsSecurity" in c for c in calls)
-    assert any("codesign" in c and "--preserve-metadata=identifier,entitlements" in c for c in calls)
+    assert any("codesign" in c and "--entitlements" in c and "--deep" not in c for c in calls)
 
 
 def test_capture_raw_key_via_lldb_existing_and_virgin_first_login(tmp_path: Path):
@@ -751,3 +758,305 @@ def test_lldb_capture_watchdog_interrupts_blocking_continue_on_stop_file(tmp_pat
     assert elapsed < 2.5
     assert proc.detached is True
     assert "WXDETACHED|1" in out_buf.getvalue()
+
+
+def test_non_deep_bundle_resign_filters_team_plist_keys_and_refreshes_inode(tmp_path: Path):
+    import plistlib
+
+    mod = _load_wx_key_module()
+    app = tmp_path / "WeChat.app"
+    macos_dir = app / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    exe = macos_dir / "WeChat"
+    exe.write_bytes(b"\xcf\xfa\xed\xfe" + b"0" * 64)
+    exe.chmod(0o755)
+    old_inode = exe.stat().st_ino
+    prov = app / "Contents" / "embedded.provisionprofile"
+    prov.write_bytes(b"team-profile")
+    (app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "4.2.1.12", "CFBundleExecutable": "WeChat"})
+    )
+
+    raw_ent = plistlib.dumps(
+        {
+            "com.apple.security.app-sandbox": True,
+            "com.apple.security.network.client": True,
+            "com.apple.security.device.camera": True,
+            "com.apple.developer.team-identifier": "5A4RE8SF68",
+            "com.apple.application-identifier": "5A4RE8SF68.com.tencent.xinWeChat",
+            "keychain-access-groups": ["5A4RE8SF68.com.tencent.xinWeChat"],
+            "com.apple.developer.associated-domains": ["applinks:weixin.qq.com"],
+            "aps-environment": "production",
+        }
+    )
+
+    filtered = mod.build_local_bundle_entitlements(raw_ent)
+    assert filtered["com.apple.security.app-sandbox"] is True
+    assert filtered["com.apple.security.network.client"] is True
+    assert filtered["com.apple.security.get-task-allow"] is True
+    assert filtered["com.apple.security.cs.disable-library-validation"] is True
+    assert "com.apple.developer.team-identifier" not in filtered
+    assert "com.apple.application-identifier" not in filtered
+    assert "keychain-access-groups" not in filtered
+    assert "aps-environment" not in filtered
+
+    sign_cmds: list[list[str]] = []
+    dv_n = 0
+
+    def fake_runner(cmd, **_kw):
+        nonlocal dv_n
+        if cmd[:2] == ["xcrun", "--find"]:
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
+        if cmd[:2] == ["codesign", "-dv"]:
+            dv_n += 1
+            if dv_n == 1:
+                return subprocess.CompletedProcess(cmd, 0, "", "CodeDirectory v=20500 size=100 flags=0x10000(runtime)\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\nCodeDirectory v=20400 size=100 flags=0x2(adhoc)\n")
+        if cmd[:3] == ["codesign", "-d", "--entitlements"]:
+            return subprocess.CompletedProcess(cmd, 0, raw_ent.decode("utf-8"), "")
+        if cmd[:2] == ["pgrep", "-x"] or cmd[:2] == ["pgrep", "-f"]:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if "codesign" in cmd and "--sign" in cmd:
+            sign_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res = mod.prepare_wechat_for_lldb(app, runner=fake_runner, interactive=False)
+    assert res["ok"] is True
+    assert len(sign_cmds) == 1
+    assert "--deep" not in sign_cmds[0]
+    assert "--preserve-metadata=identifier,entitlements" not in sign_cmds[0]
+    assert "--entitlements" in sign_cmds[0]
+    assert not prov.exists()
+    assert (app / "Contents" / ".embedded.provisionprofile.bak").is_file()
+    assert exe.stat().st_ino != old_inode
+
+
+def test_probe_ready_detects_unkeyed_active_running_account_on_multi_account_mac(tmp_path: Path, monkeypatch):
+    mod = _load_wx_key_module()
+    fake_bin = tmp_path / "wx-cli"
+    fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    import wechat_agent.collector_daemon.cli as daemon_cli
+
+    monkeypatch.setattr(
+        daemon_cli,
+        "discover_local_wechat_candidates",
+        lambda **_kw: [{"wxid": "wxid_personal", "nickname": "私人号"}],
+    )
+
+    # Personal account has raw=yes, but currently active running WeChat is wxid_work_9999 (unkeyed!)
+    ready = mod.probe_wx_cli_has_account(
+        fake_bin,
+        runner=lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 0, "wxid_personal_1111 (v4.2.1, raw=yes enc=0 img=no)\n", ""
+        ),
+        active_account_fn=lambda _root=None: "wxid_work_9999",
+    )
+    assert ready is False
+
+    # Once active running account wxid_work_9999 also has raw=yes -> ready is True
+    ready2 = mod.probe_wx_cli_has_account(
+        fake_bin,
+        runner=lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            "wxid_personal_1111 (v4.2.1, raw=yes enc=0 img=no)\nwxid_work_9999 (v4.2.1, raw=yes enc=0 img=no)\n",
+            "",
+        ),
+        active_account_fn=lambda _root=None: "wxid_work_9999",
+    )
+    assert ready2 is True
+
+
+def test_capture_waits_for_debugger_ready_before_launching_wechat_and_x86_64_abi(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    mod = _load_wx_key_module()
+    db_dir = tmp_path / "wxid_x86_1a2b" / "db_storage" / "session"
+    db_dir.mkdir(parents=True)
+    raw_key = bytes.fromhex("34" * 32)
+    salt = bytes.fromhex("56" * 16)
+    page1 = _make_encrypted_page1(raw_key, salt)
+    (db_dir / "session.db").write_bytes(page1)
+    fake_script = tmp_path / "wx_lldb_capture.py"
+    fake_script.write_text("# stub\n", encoding="utf-8")
+
+    order: list[str] = []
+
+    def fake_popen(_cmd, **_kw):
+        order.append("popen")
+        p = MagicMock()
+        p.stdin = io.StringIO()
+        p.stdout = io.StringIO(f"WXREADY|1|0\nWXKEY|1|256000|{raw_key.hex()}|{salt.hex()}\nWXDETACHED|1\n")
+        p.poll.return_value = 0
+        p.returncode = 0
+        p.wait.return_value = 0
+        return p
+
+    def fake_wait_debugger(_proc, **_kw):
+        order.append("wait_debugger")
+        return True
+
+    def fake_launch(_app):
+        order.append("launch_wechat")
+        return subprocess.CompletedProcess(["open"], 0, "", "")
+
+    res = mod.capture_raw_key_via_lldb(
+        db_root=tmp_path,
+        app_path=tmp_path / "WeChat.app",
+        lldb_script=fake_script,
+        timeout=10.0,
+        popen_fn=fake_popen,
+        wait_debugger_fn=fake_wait_debugger,
+        launch_fn=fake_launch,
+        quit_fn=lambda: True,
+    )
+    assert res["ok"] is True
+    assert order == ["popen", "wait_debugger", "launch_wechat"]
+
+    # Also verify x86_64 SysV ABI support in wx_lldb_capture.py
+    cand_file = tmp_path / "cands_x86.json"
+    import json
+
+    cand_file.write_text(json.dumps([{"account": "wxid_x86_1a2b", "salt": salt.hex(), "page1_hex": page1.hex()}]))
+    monkeypatch.setenv("WECHAT_AGENT_CANDIDATES_FILE", str(cand_file))
+
+    fake_lldb = types.ModuleType("lldb")
+    fake_lldb.eStateStopped = 5
+    fake_lldb.eStateExited = 10
+    fake_lldb.eStateCrashed = 8
+    fake_lldb.eStateDetached = 9
+
+    class FakeSBError:
+        def Success(self):
+            return True
+
+    fake_lldb.SBError = FakeSBError
+    monkeypatch.setitem(sys.modules, "lldb", fake_lldb)
+
+    spec = importlib.util.spec_from_file_location("wx_lldb_x86_test", REPO_ROOT / "scripts/wx_lldb_capture.py")
+    cap_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cap_mod)
+
+    class FakeReg:
+        def __init__(self, v):
+            self._v = v
+
+        def GetValueAsUnsigned(self):
+            return self._v
+
+    class FakeProcX86:
+        def __init__(self):
+            self._state = 5
+            self.detached = False
+
+        def IsValid(self):
+            return True
+
+        def GetState(self):
+            return self._state
+
+        def ReadMemory(self, ptr, length, _err):
+            if ptr == 0x1000:
+                return raw_key
+            if ptr == 0x2000:
+                return salt
+            if ptr == 0x7FFF0008 and length == 4:
+                return struct.pack("<I", 256000)
+            raise AssertionError(f"unexpected read {ptr:#x} len={length}")
+
+        def Continue(self):
+            regs = {"rsi": 0x1000, "rdx": 32, "rcx": 0x2000, "r8": 16, "rsp": 0x7FFF0000}
+            t = MagicMock()
+            t.GetProcess.return_value = self
+            f = MagicMock()
+            f.GetThread.return_value = t
+            f.FindRegister.side_effect = lambda name: FakeReg(regs[name])
+            assert cap_mod.pbkdf_callback(f, None, None) is True
+            return FakeSBError()
+
+        def Detach(self):
+            self.detached = True
+            self._state = 9
+
+    px = FakeProcX86()
+    tgt = MagicMock()
+    tgt.GetTriple.return_value = "x86_64-apple-macosx14.0.0"
+    bp = MagicMock()
+    bp.IsValid.return_value = True
+    bp.GetID.return_value = 1
+    bp.GetNumLocations.return_value = 0
+    tgt.BreakpointCreateByName.return_value = bp
+    tgt.GetProcess.return_value = px
+    dbg = MagicMock()
+    dbg.GetSelectedTarget.return_value = tgt
+
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    cap_mod.setup(dbg, "", None, {})
+    assert f"WXKEY|1|256000|{raw_key.hex()}|{salt.hex()}" in out.getvalue()
+    assert px.detached is True
+
+
+def test_prepare_heals_previously_deep_damaged_nested_helper_but_skips_official_helper(tmp_path: Path):
+    import plistlib
+
+    mod = _load_wx_key_module()
+    app = tmp_path / "WeChat.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    (app / "Contents" / "MacOS" / "WeChat").write_bytes(b"\xcf\xfa\xed\xfe" + b"1" * 32)
+    (app / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "4.2.1", "CFBundleExecutable": "WeChat"})
+    )
+
+    damaged_helper = app / "Contents" / "Frameworks" / "WeChatAppEx.app"
+    (damaged_helper / "Contents" / "MacOS").mkdir(parents=True)
+    (damaged_helper / "Contents" / "MacOS" / "WeChatAppEx").write_bytes(b"\xcf\xfa\xed\xfe" + b"2" * 32)
+    (damaged_helper / "Contents" / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleExecutable": "WeChatAppEx"})
+    )
+
+    official_helper = app / "Contents" / "Frameworks" / "OfficialHelper.app"
+    (official_helper / "Contents" / "MacOS").mkdir(parents=True)
+    (official_helper / "Contents" / "MacOS" / "OfficialHelper").write_bytes(b"\xcf\xfa\xed\xfe" + b"3" * 32)
+
+    toxic_ent = plistlib.dumps(
+        {
+            "com.apple.security.app-sandbox": True,
+            "com.apple.developer.team-identifier": "5A4RE8SF68",
+        }
+    ).decode("utf-8")
+
+    signed_targets: list[str] = []
+    outer_dv = 0
+
+    def runner(cmd, **_kw):
+        nonlocal outer_dv
+        target = cmd[-1]
+        if cmd[:2] == ["xcrun", "--find"]:
+            return subprocess.CompletedProcess(cmd, 0, "/usr/bin/lldb\n", "")
+        if cmd[:2] == ["codesign", "-dv"]:
+            if target == str(damaged_helper):
+                return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\nflags=0x2(adhoc)\n")
+            if target == str(official_helper):
+                return subprocess.CompletedProcess(cmd, 0, "", "Authority=Developer ID Application: Tencent\n")
+            outer_dv += 1
+            if outer_dv == 1:
+                return subprocess.CompletedProcess(cmd, 0, "", "flags=0x10000(runtime)\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "Signature=adhoc\nflags=0x2(adhoc)\n")
+        if cmd[:3] == ["codesign", "-d", "--entitlements"]:
+            return subprocess.CompletedProcess(cmd, 0, "", toxic_ent)
+        if cmd[:2] in (["pgrep", "-x"], ["pgrep", "-f"]):
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if "codesign" in cmd and "--sign" in cmd:
+            signed_targets.append(target)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    res = mod.prepare_wechat_for_lldb(app, runner=runner, interactive=False)
+    assert res["ok"] is True
+    assert str(damaged_helper) in signed_targets
+    assert str(official_helper) not in signed_targets
+    assert signed_targets[-1] == str(app)
